@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.8.0'
+$script:AppVersion = '2.9.0'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -1069,7 +1069,7 @@ function Get-Diagnosis {
     $diskless = Test-Diskless $Data
     if ($diskless) {
         $hasBb = @(Get-Arr (Get-Prop $Data 'Blackbox')).Count -gt 0
-        & $find $(if ($hasBb) { 'info' } else { 'warn' }) 'META' '노하드(네트워크 부팅) PC 로 보임' $(if ($hasBb) { '재부팅하면 Windows 기록이 사라지는 환경입니다. 아래 블랙박스 기록을 기준으로 판단하세요.' } else { '재부팅하면 Windows 기록이 사라져, 기록이 깨끗해도 문제가 없다는 뜻이 아닙니다. USB 를 꽂고 정밀 검사 → 블랙박스 기록(단계별 자동 테스트)을 실행하세요.' }) 0
+        & $find $(if ($hasBb) { 'info' } else { 'warn' }) 'META' '노하드(네트워크 부팅) PC 로 보임' $(if ($hasBb) { '재부팅하면 Windows 기록이 사라지는 환경입니다. 아래 블랙박스 기록을 기준으로 판단하세요.' } else { '재부팅하면 Windows 기록이 사라져, 기록이 깨끗해도 문제가 없다는 뜻이 아닙니다. USB 를 꽂고 정밀 검사 원클릭(단계별 자동 테스트·자동 기록)을 실행하세요.' }) 0
     }
 
     if ($isVM) { & $find 'info' 'META' '가상 머신에서 실행됨' '가상 머신은 실제 하드웨어 정보를 보여 주지 않아 RAM/온도/그래픽카드 진단이 제한됩니다.' 0 }
@@ -1382,7 +1382,7 @@ function Get-PassCertificateHtml($Data) {
     $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([int](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
     return "<h2>정밀 테스트 통과 확인서</h2><div class='card cmp ok'><p><b>$(HtmlEnc "이 PC 는 $end 에 끝난 단계별 정밀 테스트($min 분)를 모두 통과했습니다.")</b></p>" +
         "<p>$(HtmlEnc '대기 → CPU(연산 검증) → RAM 검사 → GPU·VRAM → 전체 부하 → 전력 출렁임 단계를 꺼짐·오류 없이 마쳤습니다.')</p><p>$(HtmlEnc $err)</p>" +
-        (Get-BlackboxStageTable $p) + "$(if ($shop) { "<p>$(HtmlEnc "점검: $shop")</p>" })<p class='sub'>$(HtmlEnc '확인자 서명: ____________________')</p></div>"
+        (Get-BlackboxStageTable $p) + (Get-RecommendationCheckHtml $p) + "$(if ($shop) { "<p>$(HtmlEnc "점검: $shop")</p>" })<p class='sub'>$(HtmlEnc '확인자 서명: ____________________')</p></div>"
 }
 function Get-BlackboxStageTable($A) {
     # 단계별 최고값 표 (단계별 정밀 테스트 기록일 때)
@@ -1640,7 +1640,7 @@ $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','
 <details class="sec"><summary>저장장치<span class="cnt">$($diskRows.Count)</span></summary><div>
 $(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고온도','마모','읽기오류','쓰기오류','사용시간(h)'))
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
-$(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
+$(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
 <details class="sec"><summary>그래픽 드라이버 설치 이력 · 자주 충돌한 프로그램</summary><div>
 $(ConvertTo-HtmlTable (Get-Prop $Data 'DriverInstalls') @('T','Msg') @('시간','내용') '기간 내 설치 기록 없음')
 <h4>자주 충돌한 프로그램</h4>$(ConvertTo-HtmlTable (Get-Prop $Data 'AppCrashes') @('App','Count') @('프로그램','횟수'))</div></details>
@@ -1800,12 +1800,13 @@ function Save-Results {
 $script:BlackboxColsV1 = 'Time,CpuPct,MemPct,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,CpuStress,GpuStress,Event'
 $script:BlackboxCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,Event'
 
-# 단계별 자동 정밀 테스트 (꺼진 단계로 원인을 좁힘)
+# 단계별 자동 정밀 테스트 (꺼진 단계로 원인을 좁힘). 시간은 각 도구 제작사 권장에 맞춤 (정밀검사-권장방법-점검.md):
+#  CPU 10분 = Prime95 '짧은 점검 10~15분', RAM 은 MemTest86 기본 4회 반복까지(최대 20분 더), GPU 7분 = memtest_vulkan '최소 6분'
 $script:StagePlan = @(
     @{ Key = 'idle';  Name = '대기 (기준값)';        Sec = 120; Cpu = $false; Gpu = $false; Ram = $false; Pulse = $false }
-    @{ Key = 'cpu';   Name = 'CPU 단독 부하';        Sec = 360; Cpu = $true;  Gpu = $false; Ram = $false; Pulse = $false }
-    @{ Key = 'ram';   Name = 'RAM 검사';             Sec = 360; Cpu = $false; Gpu = $false; Ram = $true;  Pulse = $false }
-    @{ Key = 'gpu';   Name = 'GPU·VRAM 단독 부하';    Sec = 360; Cpu = $false; Gpu = $true;  Ram = $false; Pulse = $false }
+    @{ Key = 'cpu';   Name = 'CPU 단독 부하';        Sec = 600; Cpu = $true;  Gpu = $false; Ram = $false; Pulse = $false }
+    @{ Key = 'ram';   Name = 'RAM 검사';             Sec = 360; Cpu = $false; Gpu = $false; Ram = $true;  Pulse = $false; MinPasses = 4; MaxExtraSec = 1200 }
+    @{ Key = 'gpu';   Name = 'GPU·VRAM 단독 부하';    Sec = 420; Cpu = $false; Gpu = $true;  Ram = $false; Pulse = $false }
     @{ Key = 'full';  Name = '전체 부하 (CPU+GPU)';   Sec = 480; Cpu = $true;  Gpu = $true;  Ram = $false; Pulse = $false }
     @{ Key = 'pulse'; Name = '전력 출렁임 (10초 간격)'; Sec = 240; Cpu = $true;  Gpu = $true;  Ram = $false; Pulse = $true }
 )
@@ -1817,7 +1818,59 @@ function Get-EtaText([double]$RemainSec, [datetime]$Now = (Get-Date)) {
 function Get-QuickPlan {
     # 빠른 자동 테스트 (약 10분): 같은 6단계를 짧게 — 매장 1차 점검용. 원인 판정 방식은 같음
     $sec = @{ idle = 60; cpu = 120; ram = 120; gpu = 120; full = 120; pulse = 60 }
-    return @($script:StagePlan | ForEach-Object { $c = $_.Clone(); $c.Sec = $sec[$_.Key]; $c })
+    return @($script:StagePlan | ForEach-Object { $c = $_.Clone(); $c.Sec = $sec[$_.Key]; if ($c.Key -eq 'ram') { $c.MinPasses = 1; $c.MaxExtraSec = 300 }; $c })
+}
+function Get-LongPlan {
+    # 장시간 테스트 (약 2시간): OCCT 안정성 인증 최소 기준(브론즈 1시간)만큼 전체 부하, Prime95 짧은 점검 최대치(15분), memtest_vulkan 15분
+    $sec = @{ idle = 120; cpu = 900; ram = 600; gpu = 900; full = 3600; pulse = 600 }
+    return @($script:StagePlan | ForEach-Object { $c = $_.Clone(); $c.Sec = $sec[$_.Key]; if ($c.Key -eq 'ram') { $c.MaxExtraSec = 1800 }; $c })
+}
+function Get-TestPlan([int]$Index) {
+    # 정밀 검사 창의 '시간' 선택: 0=표준, 1=빠른(1차 점검, 권장 시간 미달), 2=장시간
+    switch ($Index) { 1 { return @(Get-QuickPlan) } 2 { return @(Get-LongPlan) } default { return @($script:StagePlan | ForEach-Object { $_.Clone() }) } }
+}
+function Get-PlanMinutes($Plan) { $t = 0; foreach ($p in $Plan) { $t += $p.Sec }; return [int][math]::Round($t / 60) }
+function Get-StageHold($Plan, [double]$Elapsed, [double]$Hold, [long]$Passes) {
+    # MemTest86 처럼 RAM 검사를 정해진 횟수만큼 반복: RAM 단계가 끝나는 순간 반복이 모자라면 (최대 MaxExtraSec 까지) 그 단계에 머묾
+    $t = 0.0
+    foreach ($st in $Plan) {
+        $t += $st.Sec
+        if ($st.Key -ne 'ram' -or -not $st.MinPasses) { continue }
+        $eff = $Elapsed - $Hold
+        if ($eff -ge $t -and $eff -lt $t + 5 -and $Passes -lt [long]$st.MinPasses) {
+            $nh = $Elapsed - $t + 0.5
+            if ($nh -le [double]$st.MaxExtraSec) { return $nh }
+        }
+    }
+    return $Hold
+}
+function Get-RecommendationCheck($A) {
+    # 이번 정밀 검사가 각 도구 제작사가 권장하는 방법(시간·반복 횟수)을 채웠는지 (보고서·확인서·완료 안내에 표시)
+    $sec = @{}; foreach ($s in @(Get-Arr (Get-Prop $A 'Stages'))) { $sec[[string](Get-Prop $s 'Key')] = [double](Get-Num (Get-Prop $s 'Rows')) }
+    $m = { param($v) "$([int][math]::Floor($v / 60)) 분" }
+    $out = @()
+    if ($sec.ContainsKey('cpu')) { $out += [ordered]@{ Test = 'CPU 부하 (연산 검증)'; Ref = 'Prime95'; Need = '짧은 점검 10~15분 (완전한 안정성 확인은 6~24시간)'; Got = (& $m $sec['cpu']); Ok = ($sec['cpu'] -ge 590) } }
+    if ($sec.ContainsKey('ram')) { $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = "$p 회 반복"; Ok = ($p -ge 4) } }
+    if ($sec.ContainsKey('gpu')) { $vp = [bool](Get-Prop $A 'VramPassed'); $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })"; Ok = ($vp -or $sec['gpu'] -ge 360) } }
+    if ($sec.ContainsKey('full')) { $fl = $sec['full'] + [double]$sec['pulse']; $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = (& $m $fl); Ok = ($fl -ge 3540) } }
+    if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
+    return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
+}
+function Get-RecommendationCheckHtml($A) {
+    $c = @(Get-RecommendationCheck $A); if (-not $c.Count) { return '' }
+    return "<h4>$(HtmlEnc '제조사 권장 방법 대비')</h4>" + (ConvertTo-HtmlTable $c @('Test', 'Ref', 'Need', 'Got', 'Result') @('검사 항목', '기준 도구', '권장 방법', '이번 테스트', '판정'))
+}
+function Get-RecommendationCheckText($A) {
+    # 완료 안내용 한 줄: 권장 미달 항목만
+    $c = @(Get-RecommendationCheck $A); if (-not $c.Count) { return '' }
+    $bad = @($c | Where-Object { -not $_.Ok })
+    if (-not $bad.Count) { return "제조사 권장 방법 충족 ($($c.Count)/$($c.Count))" }
+    return "제조사 권장 미달: " + (($bad | ForEach-Object { "$($_.Test) $($_.Got) (권장 $($_.Ref): $($_.Need))" }) -join ' / ')
+}
+function Get-VramPlan {
+    # VRAM 단독 검사 (정밀 검사 → 그래픽카드 VRAM 검사): memtest_vulkan 만 정해진 시간 동안, 상태는 블랙박스처럼 기록
+    $g = ($script:StagePlan | Where-Object { $_.Key -eq 'gpu' } | Select-Object -First 1).Clone()
+    return @($g)
 }
 function Get-StageAt($Plan, [double]$Elapsed) {
     # 경과 시간(초)에 해당하는 단계와 그 순간 켜야 할 부하
@@ -2226,6 +2279,8 @@ function Start-Blackbox {
                     # memtest_vulkan 출력에서 VRAM 오류·장치 끊김·시작 실패를 읽어 기록
                     $g = Get-GpuLoadStatus $sync.GpuLog
                     $gpuErr = $g.Errors; $sync.GpuErrors = $g.Errors
+                    # memtest_vulkan 이 '표준 5분 테스트 PASSed' 를 내면 (제작사 기준 통과) 한 번 기록
+                    if ($g.Passed -and $sync.GpuSeen -notmatch 'VRAMPASS') { $sync.GpuSeen += ' VRAMPASS'; $ev = ($ev + ' ; VRAMPASS').Trim(' ;') }
                     foreach ($k in 'GPUFAIL', 'GPULOST') {
                         if ((($k -eq 'GPUFAIL' -and $g.InitFailed) -or ($k -eq 'GPULOST' -and $g.DeviceLost)) -and $sync.GpuSeen -notmatch $k) { $sync.GpuSeen += " $k"; $ev = ($ev + ' ; ' + $k).Trim(' ;') }
                     }
@@ -2433,6 +2488,7 @@ function Get-BlackboxDoneText([string]$Path) {
     try { $a = Read-BlackboxAnalysis $Path } catch { return '단계별 정밀 테스트를 모두 마쳤습니다. 다시 검사하면 결과가 보고서에 나옵니다.' }
     $t = "단계별 정밀 테스트를 모두 마쳤습니다.`n결과: $($a.Title)"
     if ($a.Level -ne 'ok' -and $a.Detail) { $t += "`n$($a.Detail)" }
+    if ($rc = Get-RecommendationCheckText $a) { $t += "`n$rc" }
     return "$t`n(검사 시작을 누르면 보고서에도 반영됩니다)"
 }
 function Get-BlackboxCloseQuestion($State) {
@@ -2528,6 +2584,7 @@ function Read-BlackboxAnalysis([string]$Path) {
     # 단계별 요약
     $stageNames = @{}; foreach ($p in $script:StagePlan) { $stageNames[$p.Key] = $p.Name }
     $stageNames['manual'] = '직접 설정'   # 직접 설정 모드 기록
+    $stageNames['external'] = '외부 도구 테스트 (기록만)'   # OCCT 등 다른 프로그램으로 부하를 건 동안의 기록
     $order = New-Object System.Collections.Generic.List[string]; $byStage = @{}
     foreach ($r in $rows) { $k = [string]$r['Stage']; if (-not $k) { continue }; if (-not $byStage.ContainsKey($k)) { $order.Add($k); $byStage[$k] = New-Object System.Collections.Generic.List[object] }; $byStage[$k].Add($r) }
     foreach ($k in $order) {
@@ -2548,9 +2605,11 @@ function Read-BlackboxAnalysis([string]$Path) {
         if ($r['CpuStress'] -eq '1' -or $r['GpuStress'] -eq '1') { $stress = $true }
     }
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
-    $evText = (($events.Keys | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
+    # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
+    $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = $events.ContainsKey('VRAMPASS')
+    $evText = (($events.Keys | Where-Object { $_ -notin 'RAMPASS', 'VRAMPASS' } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     # 도구 상태 표시(GPUFAIL·RAMFAIL·LOGERR)는 하드웨어 오류가 아님 — '테스트 중 오류'로 세어 디스크 등으로 오판하지 않게
-    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR' })
+    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR', 'RAMPASS', 'VRAMPASS' })
     $hwEvText = (($hwEvKeys | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     $ramFail = $events.ContainsKey('RAMFAIL')
 
@@ -2686,25 +2745,30 @@ function Find-BlackboxFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME
 }
 
 function Show-BlackboxDialog {
-    param([switch]$SmokeTest, [double]$SimScale = 1.0)
+    # 정밀 검사 창: 어떤 테스트든 1초마다 상태를 기록(블랙박스). Preset: auto=단계별 자동, vram=VRAM 단독, record=부하 없이 기록만(OCCT 등 외부 도구용)
+    param([switch]$SmokeTest, [double]$SimScale = 1.0, [ValidateSet('auto', 'vram', 'record')][string]$Preset = 'auto', [switch]$AutoStart)
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $s = $SimScale
     $font = New-Object Drawing.Font('Malgun Gothic', (10 * $s)); $bold = New-Object Drawing.Font('Malgun Gothic', (10.5 * $s), [Drawing.FontStyle]::Bold)
     $f = New-Object Windows.Forms.Form
-    $f.Text = '블랙박스 기록 (재현 테스트)'; $f.Font = $font; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+    $f.Text = '정밀 검사 (자동 기록)'; $f.Font = $font; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
     $f.AutoScaleMode = 'None'; $f.ClientSize = New-Object Drawing.Size([int](560 * $s), [int](478 * $s))
     $u = { param([double]$v) [int][math]::Round($v * $s) }
     $mk = { param($type, $text, $x, $y, $w, $h) $c = New-Object $type; $c.Text = $text; $c.SetBounds((& $u $x), (& $u $y), (& $u $w), (& $u $h)); $f.Controls.Add($c); $c }
     $def = Get-BlackboxDefaultDir
-    $note = & $mk Windows.Forms.Label '노하드 PC 는 재부팅하면 기록이 사라지므로 USB 에 저장하세요. PC 가 꺼지면 다시 켠 뒤 이 프로그램으로 검사하면 기록을 자동으로 분석합니다.' 16 12 528 42
+    $note = & $mk Windows.Forms.Label '모든 정밀 검사는 1초마다 USB(없으면 바탕화면)에 기록됩니다. 테스트 중 PC 가 꺼지면 다시 켠 뒤 이 프로그램으로 검사하면 기록을 자동으로 분석합니다.' 16 12 528 42
     $note.ForeColor = [Drawing.Color]::DimGray
     $dirLbl = & $mk Windows.Forms.Label '저장 위치' 16 66 90 22
     $dirBox = & $mk Windows.Forms.TextBox $def.Dir 108 63 330 26
     $browse = & $mk Windows.Forms.Button '찾아보기' 446 61 98 30
     $warn = & $mk Windows.Forms.Label $(if ($def.Removable) { 'USB 가 선택되었습니다.' } else { '(주의) USB 가 없습니다. 노하드라면 USB 를 꽂고 다시 여세요.' }) 108 94 436 22
     $warn.ForeColor = $(if ($def.Removable) { [Drawing.Color]::SeaGreen } else { [Drawing.Color]::DarkOrange })
-    $autoR = & $mk Windows.Forms.RadioButton '단계별 자동 정밀 테스트 (약 32분, 권장)' 16 124 340 26
-    $quickChk = & $mk Windows.Forms.CheckBox '빠른 테스트 (약 10분)' 364 124 180 26
+    $autoR = & $mk Windows.Forms.RadioButton '단계별 자동 정밀 테스트 (권장)' 16 124 300 26
+    # 시간 선택: 표준(제조사 권장 최소 시간) · 빠른(매장 1차 점검, 권장 미달) · 장시간(OCCT 인증 기준 1시간 부하)
+    $lenBox = & $mk Windows.Forms.ComboBox '' 324 123 220 26
+    $lenBox.DropDownStyle = 'DropDownList'
+    foreach ($o in @("표준 (약 $(Get-PlanMinutes (Get-TestPlan 0))분)", "빠른 (약 $(Get-PlanMinutes (Get-TestPlan 1))분)", "장시간 (약 $(Get-PlanMinutes (Get-TestPlan 2))분)")) { [void]$lenBox.Items.Add((Tr $o)) }
+    $lenBox.SelectedIndex = 0
     $autoTip = & $mk Windows.Forms.Label '대기 → CPU → RAM 검사 → GPU·VRAM → 전체 부하 → 전력 출렁임 순서로 자동 진행. 꺼진 단계로 원인을 좁힙니다.' 34 150 510 42
     $autoTip.ForeColor = [Drawing.Color]::DimGray
     $manR = & $mk Windows.Forms.RadioButton '직접 설정' 16 196 528 26
@@ -2715,11 +2779,18 @@ function Show-BlackboxDialog {
     foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $false }
     $live = & $mk Windows.Forms.Label '대기 중' 16 310 528 92
     $live.Font = $bold
-    $startB = & $mk Windows.Forms.Button '기록 시작' 16 416 170 44
+    $startB = & $mk Windows.Forms.Button '테스트 시작' 16 416 170 44
     $stopB = & $mk Windows.Forms.Button '중지' 196 416 170 44
     $anaB = & $mk Windows.Forms.Button '기록 파일 분석' 376 416 168 44
     $stopB.Enabled = $false
-    $st = @{ Box = $null; Cpu = $null; Gpu = $null; Ram = $false; Start = $null; Auto = $false; GpuFailed = $false; Hot = 0; Plan = $script:StagePlan }
+    $st = @{ Box = $null; Cpu = $null; Gpu = $null; Ram = $false; Start = $null; Auto = $false; GpuFailed = $false; Hot = 0; Plan = $script:StagePlan; PresetPlan = $null; Hold = 0.0 }
+    if ($Preset -ne 'auto') {
+        # VRAM 단독: 정해진 시간 동안 memtest_vulkan 만 (권장 시간), 기록만: 부하 없이 상태 기록 (OCCT 같은 외부 테스트용)
+        $manR.Checked = $true; $cpuChk.Checked = $false; $ramChk.Checked = $false; $gpuChk.Checked = ($Preset -eq 'vram')
+        foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $true }; $lenBox.Enabled = $false
+        if ($Preset -eq 'vram') { $st.PresetPlan = Get-VramPlan; $live.Text = "VRAM 단독 검사 (memtest_vulkan, 약 $([int]((Get-VramPlan)[0].Sec / 60)) 분)" }
+        else { $live.Text = "기록만 합니다 (부하 없음). OCCT 에서 테스트를 실행하세요 — 'Power' 중 꺼지면 파워, 'VRAM' 오류면 그래픽카드 문제. OCCT 안정성 인증 기준은 1시간 이상입니다. 끝나면 중지를 누르세요." }
+    }
     $t = New-Object Windows.Forms.Timer; $t.Interval = 1000
     $setLoad = {
         param([bool]$cpu, [bool]$gpu, [bool]$ram)
@@ -2746,10 +2817,10 @@ function Show-BlackboxDialog {
         if ($st.Gpu) { Stop-GpuLoad $st.Gpu; $st.Gpu = $null }
         if ($st.Ram) { Stop-RamTest; $st.Ram = $false }
         if ($st.Box) { Stop-Blackbox $st.Box; $st.Box = $null }
-        $startB.Enabled = $true; $stopB.Enabled = $false; $autoR.Enabled = $true; $manR.Enabled = $true; $quickChk.Enabled = $autoR.Checked
+        $startB.Enabled = $true; $stopB.Enabled = $false; $autoR.Enabled = $true; $manR.Enabled = $true; $lenBox.Enabled = $autoR.Checked
         foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $manR.Checked }
     }
-    $manR.Add_CheckedChanged({ foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $manR.Checked }; $quickChk.Enabled = -not $manR.Checked })
+    $manR.Add_CheckedChanged({ foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $manR.Checked }; $lenBox.Enabled = -not $manR.Checked })
     $t.Add_Tick({
         try {
             if (-not $st.Box) { return }
@@ -2765,6 +2836,9 @@ function Show-BlackboxDialog {
             }
             $head = ''
             if ($st.Auto) {
+                # RAM 검사 반복 횟수가 권장(MemTest86 4회)에 못 미치면 RAM 단계를 늘림 (최대치까지)
+                if ($st.Ram -and $sy.GpuSeen -notmatch 'RAMFAIL') { $st.Hold = Get-StageHold $st.Plan $el $st.Hold ([long](Get-RamTestState).Passes) }
+                $el = $el - $st.Hold
                 $g = Get-StageAt $st.Plan $el
                 if ($g.Done) {
                     $p = $sy.Path; & $stopAll
@@ -2781,10 +2855,12 @@ function Show-BlackboxDialog {
             $txt = $head
             if ($l) { $txt += "`nCPU $($l.CpuPct)%$(if ($null -ne $l.CpuPerfPct) { " (클럭 $($l.CpuPerfPct)%)" }) · GPU $(if ($null -ne $l.GpuTempC) { "$($l.GpuTempC) °C" } else { '-' })$(if ($null -ne $l.GpuPowerW) { " $($l.GpuPowerW) W" })$(if ($l.GpuThrottle) { " [$($l.GpuThrottle)]" })" }
             $rt = Get-RamTestState
+            # RAM 검사 1회 반복이 끝날 때마다 기록 (권장 반복 횟수를 채웠는지 나중에 확인)
+            if ($st.Box -and [long]$rt.Passes -gt [long]$st.RamPassSeen) { for ($q = [long]$st.RamPassSeen; $q -lt [long]$rt.Passes; $q++) { Add-BlackboxEvent $st.Box.Sync 'RAMPASS' }; $st.RamPassSeen = [long]$rt.Passes }
             $ce = Get-CpuStressErrors $st.Cpu
             if ($st.Box -and $ce -gt [long]$st.CpuErrSeen) { Add-BlackboxEvent $st.Box.Sync 'CPUERR'; $st.CpuErrSeen = $ce }
             if ($st.Ram -and $st.Box -and $st.Box.Sync.GpuSeen -notmatch 'RAMFAIL' -and (Test-RamTestStalled $rt ((Get-Date) - $st.RamStart).TotalSeconds)) { Add-BlackboxEvent $st.Box.Sync 'RAMFAIL'; $st.Box.Sync.GpuSeen += ' RAMFAIL' }
-            if ($rt.TestedMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.TestedMB / 1024, 1)) GB, 오류 $($rt.Errors) 건" }
+            if ($rt.TestedMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.TestedMB / 1024, 1)) GB, 반복 $($rt.Passes) 회, 오류 $($rt.Errors) 건" }
             if ($ce -gt 0) { $txt += " · CPU 연산 오류 $ce 건" }
             if ($sy.Events) { $txt += " · 오류 $($sy.Events) 건" }
             $txt += Get-BlackboxWarnText $sy
@@ -2798,8 +2874,10 @@ function Show-BlackboxDialog {
         if ($st.Box -or -not $startB.Enabled) { return }
         $startB.Enabled = $false
         try {
-            $st.Auto = $autoR.Checked; $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0
-            $st.Plan = $(if ($quickChk.Checked) { Get-QuickPlan } else { $script:StagePlan })
+            # VRAM 단독 설정을 그대로 두었으면 정해진 시간 테스트로 (바꿨으면 직접 설정대로)
+            $useVram = ($st.PresetPlan -and $manR.Checked -and $gpuChk.Checked -and -not $cpuChk.Checked -and -not $ramChk.Checked)
+            $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.Hold = 0.0
+            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = 0
             if ($st.Auto -or $gpuChk.Checked) {
                 # GPU 부하 도구를 미리 준비 (노하드는 재부팅마다 지워지므로 매번 받음). 실패하면 바로 알림
                 $live.Text = Tr 'GPU 부하 도구 준비 중...'; [Windows.Forms.Application]::DoEvents()
@@ -2811,9 +2889,9 @@ function Show-BlackboxDialog {
             }
             $st.Box = Start-Blackbox -Dir $dirBox.Text
             if ($st.GpuFailed) { Add-BlackboxEvent $st.Box.Sync 'GPUFAIL'; $st.Box.Sync.GpuSeen = ' GPUFAIL' }
-            if (-not $st.Auto) { & $setLoad $cpuChk.Checked $gpuChk.Checked $ramChk.Checked; $st.Box.Sync.Stage = 'manual' }
+            if (-not $st.Auto) { & $setLoad $cpuChk.Checked $gpuChk.Checked $ramChk.Checked; $st.Box.Sync.Stage = $(if ($cpuChk.Checked -or $gpuChk.Checked -or $ramChk.Checked) { 'manual' } else { 'external' }) }
             $st.Start = Get-Date; $t.Start()
-            $startB.Enabled = $false; $stopB.Enabled = $true; $autoR.Enabled = $false; $manR.Enabled = $false; $quickChk.Enabled = $false
+            $startB.Enabled = $false; $stopB.Enabled = $true; $autoR.Enabled = $false; $manR.Enabled = $false; $lenBox.Enabled = $false
             foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $false }
         } catch { & $stopAll; [void][Windows.Forms.MessageBox]::Show($f, (Tr "기록을 시작하지 못했습니다.`n$($_.Exception.Message)"), (Tr $script:AppName), 'OK', 'Error') }
     })
@@ -2837,6 +2915,8 @@ function Show-BlackboxDialog {
         & $stopAll
     })
     if ($script:UiLang -eq 'en') { $f.Text = Tr $f.Text; foreach ($c in $f.Controls) { if ($c.Text) { $c.Text = Tr $c.Text } } }
+    # 원클릭: 창이 뜨자마자 테스트 시작 (설정을 바꾸려면 중지 후 다시 시작)
+    if ($AutoStart -and -not $SmokeTest) { $f.Add_Shown({ $startB.PerformClick() }) }
     if ($SmokeTest) {
         $f.CreateControl()
         $issues = @(Test-GuiLayout $f)
@@ -2931,17 +3011,18 @@ function Install-BlueScreenView {
 }
 function Start-BlueScreenView { Start-Process (Install-BlueScreenView) }
 
+# 정밀 검사는 모두 블랙박스처럼 1초마다 USB(없으면 바탕화면)에 기록됨 — 따로 '블랙박스 기록' 버튼은 두지 않음
 $script:ExternalTools = @(
-    @{ Key = 'vram';  Label = '그래픽카드 VRAM 검사';  Desc = 'memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel'; Help = "새 창에서 엔터를 누르면 시작합니다.`n최소 5~10분 실행 후 'PASSed' 가 나오면 정상, 'error' 가 보이면 VRAM 불량 의심입니다.`n끝내려면 그 창에서 Ctrl+C.`n테스트 중 PC 가 꺼지면 파워/그래픽카드 전원 문제일 가능성이 큽니다."; Run = { Start-MemtestVulkan } ; Fallback = 'https://github.com/GpuZelenograd/memtest_vulkan/releases' }
+    @{ Key = 'auto';  Label = '정밀 검사 원클릭';     Desc = 'CPU·RAM·GPU·VRAM·전력 단계별 자동 테스트 (모든 과정을 USB 에 실시간 기록)'; Help = ''; Run = { Show-BlackboxDialog -AutoStart }; Fallback = $null }
+    @{ Key = 'vram';  Label = '그래픽카드 VRAM 검사';  Desc = 'memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel · 자동 기록'; Help = ''; Run = { Show-BlackboxDialog -Preset vram -AutoStart } ; Fallback = 'https://github.com/GpuZelenograd/memtest_vulkan/releases' }
     @{ Key = 'bsv';   Label = '블루스크린 원인 드라이버'; Desc = 'NirSoft BlueScreenView'; Help = "아래쪽 목록에서 빨간색으로 표시된 파일이 원인 후보입니다.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=하드웨어/RAM 가능성."; Run = { Start-BlueScreenView }; Fallback = 'https://www.nirsoft.net/utils/blue_screen_of_death_viewer.html' }
-    @{ Key = 'ram';   Label = 'RAM 검사 (재부팅)';     Desc = 'Windows 메모리 진단 (기본 내장)'; Help = "작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n결과는 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다."; Run = { Start-Process "$env:SystemRoot\System32\MdSched.exe" }; Fallback = $null }
+    @{ Key = 'ram';   Label = 'RAM 검사 (재부팅)';     Desc = 'Windows 메모리 진단 (기본 내장)'; Help = "작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n기본은 Standard 2회 반복(Microsoft 기본값)입니다. 더 정밀하게는 검사 화면에서 F1 → Extended 선택 → F10.`n결과는 Windows 가 기록하며, 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다."; Run = { Start-Process "$env:SystemRoot\System32\MdSched.exe" }; Fallback = $null }
     @{ Key = 'monitor'; Label = '실시간 온도 모니터';     Desc = 'CPU·GPU 온도·사용률·전력 (설치 없이 프로그램 안에서)'; Help = ''; Run = { Show-MonitorDialog }; Fallback = 'https://www.hwinfo.com/download/' }
-    @{ Key = 'blackbox'; Label = '블랙박스 기록 (노하드용)'; Desc = '부하 테스트 중 상태를 USB 에 실시간 기록'; Help = ''; Run = { Show-BlackboxDialog }; Fallback = $null }
-    @{ Key = 'occt';  Label = '파워·GPU 부하 테스트';    Desc = 'OCCT 공식 사이트'; Help = "'Power' 테스트 10~20분 중 꺼지면 파워 문제, 'VRAM' 테스트에서 오류면 그래픽카드 문제입니다."; Run = { Start-Process 'https://www.ocbase.com/download' }; Fallback = $null }
+    @{ Key = 'occt';  Label = '파워·GPU 부하 테스트';    Desc = 'OCCT 공식 사이트 · 테스트 중 상태 자동 기록'; Help = ''; Run = { Start-Process 'https://www.ocbase.com/download'; Show-BlackboxDialog -Preset record -AutoStart }; Fallback = $null }
 )
 
 function Get-RecommendedTool($Dx) {
-    # 1순위 원인(점수 30 이상)에 맞는 다음 정밀 검사. 원인이 없지만 노하드면 블랙박스
+    # 1순위 원인(점수 30 이상)에 맞는 다음 정밀 검사. 원인이 없지만 노하드면 원클릭 정밀 검사(자동 기록)
     $top = @($Dx.Causes) | Select-Object -First 1
     if ($top -and $top.Score -ge 30) {
         switch ($top.Key) {
@@ -2949,10 +3030,10 @@ function Get-RecommendedTool($Dx) {
             'GPU_HW' { return 'vram' } 'RAM' { return 'ram' }
             'GPU_DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return 'vram' } }
             'DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return '' } }
-            'PSU' { return 'blackbox' } 'THERMAL' { return 'blackbox' } 'CPU_OC' { return 'blackbox' } 'DISK' { return '' }
+            'PSU' { return 'auto' } 'THERMAL' { return 'auto' } 'CPU_OC' { return 'auto' } 'DISK' { return '' }
         }
     }
-    if (@($Dx.Findings) | Where-Object { $_.Title -match '노하드' }) { return 'blackbox' }
+    if (@($Dx.Findings) | Where-Object { $_.Title -match '노하드' }) { return 'auto' }
     return ''
 }
 function Get-RecommendedToolLabel($Dx) {
@@ -3075,7 +3156,9 @@ function Show-Gui {
     $folder = New-Object Windows.Forms.Button; $folder.Text = '저장 폴더 열기'; $folder.Enabled = $false
     $copyB = New-Object Windows.Forms.Button; $copyB.Text = '요약 복사'; $copyB.Enabled = $false
 
-    $grp = New-Object Windows.Forms.GroupBox; $grp.Text = '정밀 검사 (공식 출처에서 받아 실행)'
+    $grp = New-Object Windows.Forms.GroupBox; $grp.Text = '정밀 검사 (테스트 중 상태를 USB 에 자동 기록)'
+    # 원클릭 정밀 검사 버튼은 눈에 띄게 (검사 시작과 같은 파란색)
+    $styleAuto = { param($b) $b.BackColor = [Drawing.Color]::FromArgb(36, 87, 197); $b.ForeColor = [Drawing.Color]::White; $b.FlatStyle = 'Flat'; $b.FlatAppearance.BorderSize = 0; $b.Font = $bold }
     $toolBtns = New-Object System.Collections.ArrayList
     foreach ($t in $script:ExternalTools) {
         $b = New-Object Windows.Forms.Button
@@ -3089,6 +3172,7 @@ function Show-Gui {
             if ($r.Ok) { if ($r.Help) { & $notify $r.Help 'Information' $sender.Text } }
             else { & $notify "실행하지 못했습니다.`n$($r.Error)" 'Warning' $sender.Text }
         })
+        if ($t.Key -eq 'auto') { & $styleAuto $b }
         $grp.Controls.Add($b); [void]$toolBtns.Add($b)
     }
 
@@ -3138,7 +3222,8 @@ function Show-Gui {
             # 다음에 할 정밀 검사 버튼 강조
             $recKey = Get-RecommendedTool $dx
             foreach ($tb in $toolBtns) {
-                if ($recKey -and $tb.Tag -eq $recKey) { $tb.BackColor = [Drawing.Color]::FromArgb(255, 236, 179); $tb.Font = $bold; $tip.SetToolTip($tb, (Tr '추천: 이 검사로 원인을 확인하세요')) }
+                if ($recKey -and $tb.Tag -eq $recKey) { $tb.BackColor = [Drawing.Color]::FromArgb(255, 236, 179); $tb.ForeColor = [Drawing.Color]::Black; $tb.FlatStyle = 'Standard'; $tb.Font = $bold; $tip.SetToolTip($tb, (Tr '추천: 이 검사로 원인을 확인하세요')) }
+                elseif ($tb.Tag -eq 'auto') { & $styleAuto $tb }
                 else { $tb.UseVisualStyleBackColor = $true; $tb.Font = $font }
             }
             if (-not $state.Headless) { Start-Process $state.Result.Html }
@@ -3585,6 +3670,25 @@ $script:EnPairs = @(
     @('RE: · 남은 (\d+) 분 \(전체 (\d+)/(\d+) 분\)', ' · $1 min left (total $2/$3 min)'),
     @('RE: \(클럭 (\d+)%\)', ' (clock $1%)'),
     @('RE: · RAM 검사 ([\d\.]+) GB, 오류 (\d+) 건', ' · RAM test $1 GB, errors $2'),
+    @('RE: · RAM 검사 ([\d\.]+) GB, 반복 (\d+) 회, 오류 (\d+) 건', ' · RAM test $1 GB, $2 passes, errors $3'),
+    @('RE:^표준 \(약 (\d+)분\)$', 'Standard (~$1 min)'), @('RE:^빠른 \(약 (\d+)분\)$', 'Quick (~$1 min)'), @('RE:^장시간 \(약 (\d+)분\)$', 'Long (~$1 min)'),
+    @('RE:VRAM 단독 검사 \(memtest_vulkan, 약 (\d+) 분\)', 'VRAM-only test (memtest_vulkan, ~$1 min)'),
+    @('RE:(\d+) 회 반복', '$1 passes'), @('RE:제조사 권장 방법 충족 \((\d+)/(\d+)\)', 'Meets the vendors'' recommended methods ($1/$2)'), @('RE:\(권장 ([^:()]+): ', '(recommended by $1: '),
+    @('제조사 권장 미달: ', 'Below vendor recommendation: '), @('제조사 권장 방법 대비', 'Compared with vendor-recommended methods'), @('권장 미달', 'Below recommendation'), @('RE:^충족$', 'Met'),
+    @('기준 도구', 'Reference tool'), @('이번 테스트', 'This test'), @('검사 항목', 'Test'), @('권장 방법', 'Recommended'),
+    @('CPU 부하 (연산 검증)', 'CPU load (computation check)'), @('짧은 점검 10~15분 (완전한 안정성 확인은 6~24시간)', 'short check 10-15 min (full stability check 6-24 h)'),
+    @('RAM 검사 (Windows 안)', 'RAM test (inside Windows)'), @('전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)', '4 full passes (an in-Windows test skips memory in use - boot MemTest86 from USB to be sure)'),
+    @('VRAM 검사', 'VRAM test'), @('6분 이상 (표준 5분 테스트 PASSed)', '6+ min (standard 5-minute test PASSed)'),
+    @('전체 부하 (CPU+GPU·전력)', 'Full load (CPU+GPU, power)'), @('안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)', 'stability certificate needs 1+ hour (free edition: max 1 hour per test)'), @('안정성 인증 최소 1시간', 'stability certificate needs 1+ hour'),
+    @('외부 도구 테스트 (기록만)', 'External tool test (logging only)'),
+    @('정밀 검사 (테스트 중 상태를 USB 에 자동 기록)', 'Detailed tests (status is logged to USB during each test)'), @('정밀 검사 원클릭', 'One-click detailed test'),
+    @('CPU·RAM·GPU·VRAM·전력 단계별 자동 테스트 (모든 과정을 USB 에 실시간 기록)', 'Staged automatic CPU, RAM, GPU, VRAM and power test (everything is logged live to USB)'),
+    @('memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel · 자동 기록', 'memtest_vulkan (GitHub open source) · NVIDIA/AMD/Intel · logged automatically'),
+    @('OCCT 공식 사이트 · 테스트 중 상태 자동 기록', 'OCCT official site · status logged during the test'),
+    @("작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n기본은 Standard 2회 반복(Microsoft 기본값)입니다. 더 정밀하게는 검사 화면에서 F1 → Extended 선택 → F10.`n결과는 Windows 가 기록하며, 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다.", "Save your work, then choose 'Restart now and check for problems'.`nThe default is Standard with 2 passes (Microsoft default). For a deeper test, press F1 on the test screen, choose Extended, then F10.`nWindows records the result; run this program again after the reboot to see it in the report."),
+    @('정밀 검사 (자동 기록)', 'Detailed test (auto logging)'), @('테스트 시작', 'Start test'), @('단계별 자동 정밀 테스트 (권장)', 'Staged auto test (recommended)'),
+    @('모든 정밀 검사는 1초마다 USB(없으면 바탕화면)에 기록됩니다. 테스트 중 PC 가 꺼지면 다시 켠 뒤 이 프로그램으로 검사하면 기록을 자동으로 분석합니다.', 'Every detailed test is logged to USB (or the desktop) every second. If the PC shuts off during a test, turn it back on and run a scan; the log is analyzed automatically.'),
+    @("기록만 합니다 (부하 없음). OCCT 에서 테스트를 실행하세요 — 'Power' 중 꺼지면 파워, 'VRAM' 오류면 그래픽카드 문제. OCCT 안정성 인증 기준은 1시간 이상입니다. 끝나면 중지를 누르세요.", "Logging only (no load). Run a test in OCCT - a shutdown during 'Power' points to the PSU, 'VRAM' errors to the graphics card. OCCT's stability certificate needs 1+ hour. Press Stop when done."),
     @('블랙박스: 전력 출렁임 단계에서 꺼짐 (파워 품질·노후 의심)', 'Black box: shut off during the power-swing stage (PSU quality/aging suspected)'),
     @('블랙박스: 전체 부하 단계에서 꺼짐 (파워 용량 부족 의심)', 'Black box: shut off at full load (insufficient PSU capacity suspected)'),
     @('블랙박스: GPU 단독 부하에서 꺼짐 (그래픽카드·보조전원 의심)', 'Black box: shut off with GPU-only load (graphics card or its power cables suspected)'),
@@ -3613,7 +3717,7 @@ $script:EnPairs = @(
     @('RE:테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 \(최고 (.+?)\)\. 팬·먼지·써멀을 점검한 뒤 다시 시험하세요\.', 'The graphics card stayed at 95 °C or more during the test, so the load was stopped to protect the hardware (max $1). Check fans, dust and thermal paste, then test again.'),
     @('노하드(네트워크 부팅) PC 로 보임', 'Looks like a diskless (network-boot) PC'),
     @('재부팅하면 Windows 기록이 사라지는 환경입니다. 아래 블랙박스 기록을 기준으로 판단하세요.', 'Windows records are lost on reboot here. Judge by the black box records below.'),
-    @('재부팅하면 Windows 기록이 사라져, 기록이 깨끗해도 문제가 없다는 뜻이 아닙니다. USB 를 꽂고 정밀 검사 → 블랙박스 기록(단계별 자동 테스트)을 실행하세요.', 'Windows records are lost on reboot, so clean records do not mean there is no problem. Plug in a USB drive and run Detailed tests → Black box recorder (automatic staged test).'), @('메모:', 'Note:'), @('메모', 'Note'), @('단계별 최고값', 'Peak values by stage'), @('여기서 꺼짐', 'shut off here'), @('통과', 'passed'), @('GPU 온도', 'GPU temp'), @('GPU 전력', 'GPU power'), @('CPU 사용률', 'CPU usage'), @('결과', 'Result'), @('단계', 'Stage'),
+    @('재부팅하면 Windows 기록이 사라져, 기록이 깨끗해도 문제가 없다는 뜻이 아닙니다. USB 를 꽂고 정밀 검사 원클릭(단계별 자동 테스트·자동 기록)을 실행하세요.', 'Windows records are lost on reboot, so clean records do not mean there is no problem. Plug in a USB drive and run the one-click detailed test (automatic staged test with logging).'), @('메모:', 'Note:'), @('메모', 'Note'), @('단계별 최고값', 'Peak values by stage'), @('여기서 꺼짐', 'shut off here'), @('통과', 'passed'), @('GPU 온도', 'GPU temp'), @('GPU 전력', 'GPU power'), @('CPU 사용률', 'CPU usage'), @('결과', 'Result'), @('단계', 'Stage'),
     @('RE:권장 파워 용량: (\d+)W 이상', 'Recommended PSU: $1 W or more'),
     @('RE:최대 소비전력 약 (\d+)W \(그래픽카드 (\d+)W·(.+?) \+ CPU (\d+)W \+ 기타 (\d+)W\)\. 순간 전력 급증을 고려해 정격 (\d+)W 이상, 80 PLUS 인증 제품을 권장합니다\. 파워 라벨의 정격 출력과 비교해 보세요\.', 'Estimated peak draw about $1 W (graphics card $2 W · $3 + CPU $4 W + other $5 W). Allowing for power spikes, a rated $6 W or higher 80 PLUS certified PSU is recommended. Compare with the rated output on your PSU label.'),
     @('전력 제한값', 'power limit'), @('블랙박스 측정', 'black box measurement'), @('모델 대표값', 'typical for model'), @('일반 그래픽카드 가정', 'assumed typical card'), @('블랙박스 기록 그래프', 'Black box record chart'), @('기록 끊김', 'recording cut off'),
@@ -3685,7 +3789,7 @@ $script:EnPairs = @(
     @('최고 GPU', 'Max GPU'), @('CPU 최고', 'max CPU'),
     @('블랙박스 기록 (실시간 테스트)', 'Black box records (live test)'), @('갑자기 끊김', 'cut off'), @('정상 종료', 'stopped normally'),
     @('GPU 최고', 'Max GPU'), @('판정', 'Verdict'), @('시작', 'Start'), @('길이', 'Length'), @('끝', 'End'),
-    @('블랙박스 기록 (노하드용)', 'Black box recorder'), @('부하 테스트 중 상태를 USB 에 실시간 기록', 'Logs live status to USB during a load test'),
+    
     @('블랙박스 기록 (재현 테스트)', 'Black box recorder (reproduce test)'), @('블랙박스 기록', 'Black box records'),
     @('노하드 PC 는 재부팅하면 기록이 사라지므로 USB 에 저장하세요. PC 가 꺼지면 다시 켠 뒤 이 프로그램으로 검사하면 기록을 자동으로 분석합니다.', 'Diskless PCs lose records on reboot, so save to USB. If the PC shuts off, turn it back on and run a scan: the record is analyzed automatically.'),
     @('저장 위치', 'Save to'), @('찾아보기', 'Browse'), @('USB 가 선택되었습니다.', 'USB drive selected.'),
@@ -3768,7 +3872,7 @@ if (-not $script:IsWin) { Write-Error 'Windows 에서만 검사할 수 있습니
 
 if ($Mode -eq 'Gui') {
     try {
-        if ($GuiSmokeTest) { foreach ($lg in 'ko', 'en') { $script:UiLang = $lg; foreach ($s in 1.0, 1.25, 1.5, 2.0) { Write-Output "[$lg] 배율 $([int]($s * 100))%"; Show-Gui -Days $Days -OutDir $OutDir -SmokeTest -SimScale $s; $bi = @(Show-BlackboxDialog -SmokeTest -SimScale $s) + @(Show-MonitorDialog -SmokeTest -SimScale $s); foreach ($i in $bi) { Write-Output "BLACKBOX LAYOUT ISSUE: $i" }; if ($bi.Count) { throw "블랙박스 창 레이아웃 문제 $($bi.Count) 건" } } } }
+        if ($GuiSmokeTest) { foreach ($lg in 'ko', 'en') { $script:UiLang = $lg; foreach ($s in 1.0, 1.25, 1.5, 2.0) { Write-Output "[$lg] 배율 $([int]($s * 100))%"; Show-Gui -Days $Days -OutDir $OutDir -SmokeTest -SimScale $s; $bi = @(Show-BlackboxDialog -SmokeTest -SimScale $s) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset vram) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset record) + @(Show-MonitorDialog -SmokeTest -SimScale $s); foreach ($i in $bi) { Write-Output "BLACKBOX LAYOUT ISSUE: $i" }; if ($bi.Count) { throw "블랙박스 창 레이아웃 문제 $($bi.Count) 건" } } } }
         else { Show-Gui -Days $Days -OutDir $OutDir -Note $Note }
         return
     }

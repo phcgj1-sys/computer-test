@@ -828,14 +828,14 @@ It '권장 파워 용량: 측정값 우선, 모델 대표값, 파워 의심 시 
 It '다음 정밀 검사 추천 (원인별 도구, 노하드면 블랙박스)' {
     Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data (New-Scenario $scenarios['VRAM 불량: Xid 48/63 + TDR 블루스크린'].Data))) 'vram' 'VRAM'
     Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data (New-Scenario $scenarios['RAM 불량: 메모리 진단 실패 + 다양한 블루스크린'].Data))) 'ram' 'RAM'
-    Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data (New-Scenario $scenarios['파워 부족: 블루스크린 없이 반복 꺼짐 + 그래픽 오류 직후'].Data))) 'blackbox' '파워'
+    Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data (New-Scenario $scenarios['파워 부족: 블루스크린 없이 반복 꺼짐 + 그래픽 오류 직후'].Data))) 'auto' '파워'
     Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data (New-Scenario @{}))) '' '정상 PC 는 추천 없음'
     Assert-Eq (Get-RecommendedTool ([pscustomobject]@{ Causes = @([pscustomobject]@{ Key = 'DRIVER'; Score = 40 }); Counts = @{ Bsod = 0 }; Findings = @() })) '' '블루스크린 없으면 BlueScreenView 추천 안 함'
     Assert-Eq (Get-RecommendedTool ([pscustomobject]@{ Causes = @([pscustomobject]@{ Key = 'DRIVER'; Score = 40 }); Counts = @{ Bsod = 2 }; Findings = @() })) 'bsv' '블루스크린 있으면 추천'
     Assert-Eq (Get-RecommendedTool ([pscustomobject]@{ Causes = @([pscustomobject]@{ Key = 'GPU_DRIVER'; Score = 40 }); Counts = @{ Bsod = 0 }; Findings = @() })) 'vram' 'TDR 만 있으면 VRAM 검사'
     $dl = New-Scenario @{ Disks = @([ordered]@{ Name = 'iSCSI'; Bus = 'iSCSI'; Health = 'Healthy' }) }
-    Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data $dl)) 'blackbox' '노하드'
-    foreach ($k in 'vram', 'ram', 'blackbox', 'bsv') { Assert (@($script:ExternalTools | Where-Object { $_.Key -eq $k }).Count -eq 1) "도구 존재: $k" }
+    Assert-Eq (Get-RecommendedTool (Get-Diagnosis -Data $dl)) 'auto' '노하드'
+    foreach ($k in 'vram', 'ram', 'auto', 'bsv') { Assert (@($script:ExternalTools | Where-Object { $_.Key -eq $k }).Count -eq 1) "도구 존재: $k" }
 }
 
 Write-Host "`n[유틸]" -ForegroundColor Cyan
@@ -1670,7 +1670,7 @@ It '빠른 자동 테스트: 같은 6단계를 약 10분으로, 원래 계획은
     Assert-Eq (($q | ForEach-Object { $_.Key }) -join ',') (($script:StagePlan | ForEach-Object { $_.Key }) -join ',') '같은 단계'
     # 5.1 의 Measure-Object -Property 는 해시 테이블 키를 읽지 못하므로 직접 합산
     $sq = 0; foreach ($p in $q) { $sq += $p.Sec }; Assert-Eq $sq 600 '10분'
-    $sp = 0; foreach ($p in $script:StagePlan) { $sp += $p.Sec }; Assert-Eq $sp 1920 '원래 계획 32분 유지 (복사본 사용)'
+    $sp = 0; foreach ($p in $script:StagePlan) { $sp += $p.Sec }; Assert-Eq $sp 2220 '원래 계획 37분 유지 (복사본 사용)'
     $g = Get-StageAt $q 70; Assert-Eq $g.Key 'cpu' '70초면 CPU 단계'
     $g = Get-StageAt $q 590; Assert-Eq $g.Key 'pulse' '마지막 출렁임'; Assert (Get-StageAt $q 601).Done '끝'
 }
@@ -1716,12 +1716,12 @@ It '-HideName: 새 블랙박스 기록 파일 이름·머리말에도 실제 PC 
 It '단계 계획: 경과 시간별 단계와 출렁임 부하' {
     $g = Get-StageAt $script:StagePlan 0; Assert-Eq $g.Key 'idle' '시작'; Assert (-not $g.Cpu) '대기는 부하 없음'
     $g = Get-StageAt $script:StagePlan 130; Assert-Eq $g.Key 'cpu' 'CPU'; Assert $g.Cpu 'CPU 켬'
-    $g = Get-StageAt $script:StagePlan (120 + 360 + 10); Assert-Eq $g.Key 'ram' 'RAM'; Assert $g.Ram 'RAM 켬'
-    $pulse0 = 120 + 360 * 3 + 480
+    $g = Get-StageAt $script:StagePlan (120 + 600 + 10); Assert-Eq $g.Key 'ram' 'RAM'; Assert $g.Ram 'RAM 켬'
+    $pulse0 = 120 + 600 + 360 + 420 + 480
     Assert (Get-StageAt $script:StagePlan ($pulse0 + 1)).Cpu '출렁임 켬'
     Assert (-not (Get-StageAt $script:StagePlan ($pulse0 + 11)).Cpu) '출렁임 끔'
     Assert (Get-StageAt $script:StagePlan 99999).Done '완료'
-    Assert-Eq (Get-StageAt $script:StagePlan 0).TotalSec 1920 '전체 32분'
+    Assert-Eq (Get-StageAt $script:StagePlan 0).TotalSec 2220 '전체 37분'
 }
 It '단계별: 출렁임에서 꺼짐 → 파워 품질 / 전체 부하 → 파워 용량 / GPU 단독 → 그래픽카드' {
     $rows = (Rep 5 @('idle', 3, 100, 40, 1, 30, '', 0, '')) + (Rep 5 @('cpu', 100, 98, 45, 1, 35, '', 0, '')) + (Rep 5 @('full', 100, 97, 70, 99, 280, 'PWRCAP', 0, '')) + (Rep 5 @('pulse', 100, 97, 72, 99, 290, '', 0, ''))
@@ -2084,6 +2084,65 @@ It '날짜 형식은 지역 설정(태국 불기 등)과 무관' {
     Assert (-not ($src -match '\{\d:yyyy')) '-f 날짜 서식 없음'
     $bad = @([regex]::Matches($src, "ToString\('[yMdHms:_ -]+'\)") | ForEach-Object { $_.Value })
     Assert-Eq $bad.Count 0 "InvariantCulture 없는 날짜 ToString: $($bad -join ', ')"
+}
+It '정밀 검사 원클릭: 블랙박스 버튼 없음, 원클릭·VRAM·OCCT 는 모두 기록 창(자동 시작)으로' {
+    $keys = @($script:ExternalTools | ForEach-Object { $_.Key })
+    Assert ($keys -notcontains 'blackbox') "블랙박스 버튼 없음: $($keys -join ',')"; Assert-Eq $keys[0] 'auto' '원클릭이 첫 버튼'; Assert-Eq $keys.Count 6 '3x2 배치 유지'
+    foreach ($k in 'auto', 'vram', 'occt') { $t = $script:ExternalTools | Where-Object { $_.Key -eq $k }; Assert ("$($t.Run)" -match 'Show-BlackboxDialog .*-AutoStart') "$k 는 기록 창 자동 시작: $($t.Run)" }
+    Assert ("$(($script:ExternalTools | Where-Object { $_.Key -eq 'vram' }).Run)" -match '-Preset vram') 'VRAM 단독 설정'
+    Assert ("$(($script:ExternalTools | Where-Object { $_.Key -eq 'occt' }).Run)" -match '-Preset record') 'OCCT 는 기록만'
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match "Add_Shown\(\{ \`$startB\.PerformClick\(\) \}\)") '창이 뜨면 바로 시작'
+}
+It '테스트 계획: 표준·빠른·장시간 시간과 제조사 권장 시간' {
+    Assert-Eq (Get-PlanMinutes (Get-TestPlan 0)) 37 '표준 37분'; Assert-Eq (Get-PlanMinutes (Get-TestPlan 1)) 10 '빠른 10분'; Assert-Eq (Get-PlanMinutes (Get-TestPlan 2)) 112 '장시간 112분'
+    $long = Get-TestPlan 2; Assert-Eq (($long | Where-Object { $_.Key -eq 'full' }).Sec) 3600 'OCCT 인증 최소 1시간 부하'
+    $std = Get-TestPlan 0; Assert (($std | Where-Object { $_.Key -eq 'cpu' }).Sec -ge 600) 'Prime95 짧은 점검 10분'; Assert (($std | Where-Object { $_.Key -eq 'gpu' }).Sec -ge 360) 'memtest_vulkan 6분 이상'
+    Assert-Eq (($std | Where-Object { $_.Key -eq 'ram' }).MinPasses) 4 'MemTest86 기본 4회'
+    Assert-Eq (((Get-TestPlan 1) | Where-Object { $_.Key -eq 'ram' }).MinPasses) 1 '빠른 테스트는 1회'
+    Assert-Eq (($script:StagePlan | Where-Object { $_.Key -eq 'ram' }).MinPasses) 4 '원래 계획은 그대로 (복사본)'
+    $v = @(Get-VramPlan); Assert-Eq $v.Count 1 'VRAM 단독 한 단계'; Assert-Eq $v[0].Key 'gpu' 'gpu 단계'; Assert ($v[0].Sec -ge 360) 'memtest_vulkan 최소 6분'
+}
+It 'RAM 반복 횟수가 모자라면 RAM 단계를 늘림 (최대치까지)' {
+    $p = Get-TestPlan 0; $end = 120 + 600 + 360
+    $h = Get-StageHold $p ($end + 0.2) 0 1; Assert ($h -gt 0) "늘림 $h"; Assert-Eq (Get-StageAt $p ($end + 0.2 - $h)).Key 'ram' '여전히 RAM'
+    Assert-Eq (Get-StageHold $p ($end + 0.2) 0 4) 0 '4회 채우면 그대로'
+    Assert-Eq (Get-StageHold $p 500 0 0) 0 '다른 단계는 영향 없음'
+    $h = 0.0; foreach ($el in $end..($end + 1500)) { $h = Get-StageHold $p $el $h 0 }
+    Assert ($h -le 1200) "최대 20분 $h"; Assert-Eq (Get-StageAt $p (($end + 1500) - $h)).Key 'gpu' '최대치 뒤 다음 단계로'
+    $q = Get-TestPlan 1; $qe = 60 + 120 + 120
+    Assert-Eq (Get-StageHold $q ($qe + 0.1) 0 1) 0 '빠른 테스트는 1회면 충분'
+}
+It '권장 방법 대비: 반복·통과 기록을 읽고 오류로 세지 않음, 표·안내 (영어 번역)' {
+    $rows = (Rep 3 @('cpu', 100, 99, 45, 1, 35, '', 0, '')) + (Rep 4 @('ram', 20, 99, 40, 1, 30, '', 0, 'RAMPASS')) + (Rep 2 @('gpu', 5, 99, 70, 99, 200, '', 0, 'VRAMPASS'))
+    $a = Read-BlackboxAnalysis (New-Bb2File 'bb_rc.csv' $rows -Stop)
+    Assert-Eq $a.RamPasses 4 'RAM 반복 4회'; Assert $a.VramPassed 'VRAM PASSed'; Assert-Eq $a.Level 'ok' "오류 아님: $($a.Title)"
+    $c = @(Get-RecommendationCheck $a)
+    Assert-Eq (($c | ForEach-Object { $_.Ref }) -join ',') 'Prime95,MemTest86,memtest_vulkan' '있는 단계만'
+    Assert (-not $c[0].Ok) 'CPU 3초는 미달'; Assert $c[1].Ok 'RAM 4회 충족'; Assert $c[2].Ok 'VRAM PASSed 충족'
+    $full = [ordered]@{ Stages = @(@{ Key = 'cpu'; Rows = 600 }, @{ Key = 'ram'; Rows = 400 }, @{ Key = 'gpu'; Rows = 420 }, @{ Key = 'full'; Rows = 3600 }, @{ Key = 'pulse'; Rows = 600 }); RamPasses = 4; VramPassed = $false }
+    Assert (@(Get-RecommendationCheck $full | Where-Object { -not $_.Ok }).Count -eq 0) '장시간 계획은 모두 충족'
+    Assert ((Get-RecommendationCheckText $full) -match '충족 \(4/4\)') (Get-RecommendationCheckText $full)
+    $std = [ordered]@{ Stages = @(@{ Key = 'full'; Rows = 480 }, @{ Key = 'pulse'; Rows = 240 }) }
+    Assert ((Get-RecommendationCheckText $std) -match '권장 미달: 전체 부하') '표준은 OCCT 1시간 미달 표시'
+    Assert ((Get-RecommendationCheckHtml $a) -match '제조사 권장 방법 대비') '표'
+    Assert-Eq (Get-RecommendationCheckHtml ([ordered]@{ Stages = @() })) '' '단계 없으면 표 없음'
+    Assert ((Get-BlackboxDoneText (New-Bb2File 'bb_rc2.csv' $rows -Stop)) -match '제조사 권장') '완료 안내에 포함'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @((Get-RecommendationCheckText $a), (Get-RecommendationCheckText $full), (Get-RecommendationCheckHtml $a))) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        foreach ($o in 0, 1, 2) { $e = Tr "$(@('표준', '빠른', '장시간')[$o]) (약 $(Get-PlanMinutes (Get-TestPlan $o))분)"; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        $e = Tr "VRAM 단독 검사 (memtest_vulkan, 약 7 분)"; Assert ($e -notmatch '[가-힣]') "영어: $e"
+    } finally { $script:UiLang = $old }
+}
+It '보고서·확인서에 권장 방법 대비 표' {
+    $rows = (Rep 3 @('idle', 3, 100, 40, 1, 30, '', 0, '')) + (Rep 3 @('cpu', 100, 99, 45, 1, 35, '', 0, '')) + (Rep 3 @('ram', 20, 99, 40, 1, 30, '', 0, 'RAMPASS')) + (Rep 3 @('gpu', 5, 99, 70, 99, 200, '', 0, '')) + (Rep 3 @('full', 100, 99, 70, 99, 250, '', 0, '')) + (Rep 3 @('pulse', 100, 99, 70, 99, 250, '', 0, ''))
+    $a = Read-BlackboxAnalysis (New-Bb2File 'bb_rc3.csv' $rows -Stop)
+    Assert ($a.Title -match '전 단계 통과') $a.Title
+    $d = New-Scenario @{ Blackbox = @($a) }
+    $h = New-HtmlReport -Data $d -Dx (Get-Diagnosis -Data $d)
+    Assert ($h -match '제조사 권장 방법 대비') '보고서 표'; Assert ($h -match '권장 미달') '짧은 기록은 미달 표시'
+    Assert ((Get-PassCertificateHtml (RoundTrip $d)) -match '제조사 권장 방법 대비') '확인서 (JSON 왕복 후)'
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

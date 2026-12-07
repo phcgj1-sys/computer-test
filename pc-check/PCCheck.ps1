@@ -3032,6 +3032,7 @@ function Start-BlueScreenView { Start-Process (Install-BlueScreenView) }
 #  순서: 프로그램 옆 occt.txt 첫 줄(바로가기·실행 파일 경로) → 매장 바로가기 → OCCT 기본 설치 위치
 $script:OcctCandidates = @(
     'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk'
+    'D:\Util\하드웨어 테스트\GPU\OCCT.exe'        # 위 바로가기의 대상 (바로가기가 없어져도 실행)
     '%ProgramFiles%\OCBASE\OCCT\OCCT.exe'
     '%ProgramFiles(x86)%\Steam\steamapps\common\OCCT\OCCT.exe'
     '%ProgramFiles%\Steam\steamapps\common\OCCT\OCCT.exe'

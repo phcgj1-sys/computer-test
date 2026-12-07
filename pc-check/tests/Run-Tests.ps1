@@ -2155,6 +2155,8 @@ It 'OCCT 자동 실행: occt.txt → 매장 바로가기 → 기본 설치 위�
     [IO.File]::WriteAllText((Join-Path $d 'occt.txt'), "# 주석`r`n`"$other`"`r`n")
     Assert-Eq (Find-OcctLauncher $d @($lnk)) $other 'occt.txt 첫 줄이 먼저 (따옴표·주석 무시)'
     Assert ($script:OcctCandidates -contains 'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk') '매장 바로가기 기본 후보'
+    Assert-Eq ([array]::IndexOf($script:OcctCandidates, 'D:\Util\하드웨어 테스트\GPU\OCCT.exe')) 1 '바로가기 다음은 그 대상 OCCT.exe'
+    Assert-Eq ((Get-ExternalWatchNames 'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk' ([pscustomobject]@{ Target = 'D:\Util\하드웨어 테스트\GPU\OCCT.exe'; Args = '' })) -join ',') 'OCCT' '매장 바로가기 → OCCT 를 지켜봄'
     $old = $env:PCCHECK_T; $env:PCCHECK_T = $d
     try { Assert ((Find-OcctLauncher (Join-Path $d 'x') @('%PCCHECK_T%\OCCT.exe')) -like "$d*OCCT.exe") '환경 변수 경로' } finally { $env:PCCHECK_T = $old }
 }

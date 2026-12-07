@@ -2144,6 +2144,51 @@ It '보고서·확인서에 권장 방법 대비 표' {
     Assert ($h -match '제조사 권장 방법 대비') '보고서 표'; Assert ($h -match '권장 미달') '짧은 기록은 미달 표시'
     Assert ((Get-PassCertificateHtml (RoundTrip $d)) -match '제조사 권장 방법 대비') '확인서 (JSON 왕복 후)'
 }
+It 'OCCT 자동 실행: occt.txt → 매장 바로가기 → 기본 설치 위치 순서로 찾고, 없으면 빈 값' {
+    $d = Join-Path $OutDir ('occt_' + [guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($d)
+    $lnk = Join-Path $d '2.그래픽테스트.lnk'; [IO.File]::WriteAllText($lnk, 'x')
+    $exe = Join-Path $d 'OCCT.exe'; [IO.File]::WriteAllText($exe, 'x')
+    Assert-Eq (Find-OcctLauncher $d @((Join-Path $d 'none.lnk'), $lnk, $exe)) $lnk '바로가기가 있으면 바로가기'
+    Assert-Eq (Find-OcctLauncher $d @((Join-Path $d 'none.lnk'), $exe)) $exe '없으면 다음 후보'
+    Assert-Eq (Find-OcctLauncher $d @((Join-Path $d 'none.lnk'))) '' '아무것도 없으면 빈 값 (공식 사이트)'
+    $other = Join-Path $d 'my occt.exe'; [IO.File]::WriteAllText($other, 'x')
+    [IO.File]::WriteAllText((Join-Path $d 'occt.txt'), "# 주석`r`n`"$other`"`r`n")
+    Assert-Eq (Find-OcctLauncher $d @($lnk)) $other 'occt.txt 첫 줄이 먼저 (따옴표·주석 무시)'
+    Assert ($script:OcctCandidates -contains 'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk') '매장 바로가기 기본 후보'
+    Assert-Eq ([array]::IndexOf($script:OcctCandidates, 'D:\Util\하드웨어 테스트\GPU\OCCT.exe')) 1 '바로가기 다음은 그 대상 OCCT.exe'
+    Assert-Eq ((Get-ExternalWatchNames 'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk' ([pscustomobject]@{ Target = 'D:\Util\하드웨어 테스트\GPU\OCCT.exe'; Args = '' })) -join ',') 'OCCT' '매장 바로가기 → OCCT 를 지켜봄'
+    $old = $env:PCCHECK_T; $env:PCCHECK_T = $d
+    try { Assert ((Find-OcctLauncher (Join-Path $d 'x') @('%PCCHECK_T%\OCCT.exe')) -like "$d*OCCT.exe") '환경 변수 경로' } finally { $env:PCCHECK_T = $old }
+}
+It 'OCCT 자동 실행: 지켜볼 프로세스 이름과 끝 판정 (잠깐 사라지는 것은 기다림)' {
+    Assert-Eq ((Get-ExternalWatchNames 'D:\a\2.그래픽테스트.lnk' ([pscustomobject]@{ Target = 'C:\OCCT\OCCT.exe' })) -join ',') 'OCCT' '대상이 OCCT'
+    Assert-Eq ((Get-ExternalWatchNames 'D:\a\gpu.lnk' ([pscustomobject]@{ Target = 'C:\FurMark\FurMark.exe' })) -join ',') 'FurMark' '다른 도구도 대상 이름으로'
+    Assert-Eq ((Get-ExternalWatchNames 'C:\x\OCCT_v13.exe' $null) -join ',') 'OCCT_v13,OCCT' '실행 파일 + OCCT'
+    $s = @{}; $t0 = Get-Date '2026-12-07T10:00:00'
+    Assert (-not (Test-ExternalTestDone $s @() $t0)) '아직 안 뜸 → 계속 기록'
+    Assert (-not (Test-ExternalTestDone $s @() $t0.AddSeconds(60))) '오래 안 떠도 끝내지 않음'
+    Assert (-not (Test-ExternalTestDone $s @('OCCT') $t0.AddSeconds(61))) '실행 중'
+    Assert (-not (Test-ExternalTestDone $s @() $t0.AddSeconds(62))) '방금 사라짐'
+    Assert (-not (Test-ExternalTestDone $s @('OCCT') $t0.AddSeconds(65))) '다시 뜸 (재시작)'
+    Assert (-not (Test-ExternalTestDone $s @() $t0.AddSeconds(66))) '사라짐'
+    Assert (-not (Test-ExternalTestDone $s @() $t0.AddSeconds(70))) '4초'
+    Assert (Test-ExternalTestDone $s @() $t0.AddSeconds(77)) '10초 넘게 없으면 끝'
+    Assert-Eq @(Get-RunningNames @()).Count 0 '이름 없으면 빈 목록'
+}
+It 'OCCT 자동 실행: 버튼·창 연결, 시작 기록은 오류로 세지 않음 (영어 번역)' {
+    $t = $script:ExternalTools | Where-Object { $_.Key -eq 'occt' }
+    Assert ("$($t.Run)" -match 'Find-OcctLauncher') '먼저 이 PC 에서 찾음'; Assert ("$($t.Run)" -match '-ExternalPath \$l') '찾으면 기록 창이 실행'
+    Assert ("$($t.Run)" -match 'ocbase\.com') '없으면 공식 사이트'
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src.IndexOf('$st.Ext = Start-ExternalTest') -gt $src.IndexOf('$st.Box = Start-Blackbox -Dir')) '기록을 먼저 켠 뒤 실행'
+    $rows = (Rep 3 @('external', 100, 99, 70, 99, 250, '', 0, 'EXTSTART')) + (Rep 3 @('external', 100, 99, 70, 99, 250, '', 0, ''))
+    $a = Read-BlackboxAnalysis (New-Bb2File 'bb_ext.csv' $rows -Stop)
+    Assert-Eq $a.Level 'ok' "시작 표시는 오류 아님: $($a.Title)"; Assert-Eq (@(Get-RecommendationCheck $a)[0].Ref) 'OCCT' 'OCCT 1시간 기준 표시'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @('OCCT 을(를) 실행하고 기록합니다. 테스트가 끝나 프로그램을 닫으면 기록도 자동으로 끝납니다 (OCCT 안정성 인증 기준은 1시간 이상).', 'OCCT 이(가) 끝나 기록을 마쳤습니다.', 'OCCT 실행 중 · 기록 12 분 · 720 줄 (시작 기다리는 중)', "테스트 프로그램을 실행하지 못했습니다. 직접 실행하세요 (기록은 계속됩니다).`nx", $t.Desc)) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+    } finally { $script:UiLang = $old }
+}
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:fail) { exit 1 } else { exit 0 }   # 테스트 중 실행한 자식 프로세스의 종료 코드가 남지 않도록

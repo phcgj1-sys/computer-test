@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.9.0'
+$script:AppVersion = '2.10.0'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -2607,9 +2607,9 @@ function Read-BlackboxAnalysis([string]$Path) {
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
     # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
     $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = $events.ContainsKey('VRAMPASS')
-    $evText = (($events.Keys | Where-Object { $_ -notin 'RAMPASS', 'VRAMPASS' } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
+    $evText = (($events.Keys | Where-Object { $_ -notin 'RAMPASS', 'VRAMPASS', 'EXTSTART' } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     # 도구 상태 표시(GPUFAIL·RAMFAIL·LOGERR)는 하드웨어 오류가 아님 — '테스트 중 오류'로 세어 디스크 등으로 오판하지 않게
-    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR', 'RAMPASS', 'VRAMPASS' })
+    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR', 'RAMPASS', 'VRAMPASS', 'EXTSTART' })
     $hwEvText = (($hwEvKeys | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     $ramFail = $events.ContainsKey('RAMFAIL')
 
@@ -2746,7 +2746,7 @@ function Find-BlackboxFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME
 
 function Show-BlackboxDialog {
     # 정밀 검사 창: 어떤 테스트든 1초마다 상태를 기록(블랙박스). Preset: auto=단계별 자동, vram=VRAM 단독, record=부하 없이 기록만(OCCT 등 외부 도구용)
-    param([switch]$SmokeTest, [double]$SimScale = 1.0, [ValidateSet('auto', 'vram', 'record')][string]$Preset = 'auto', [switch]$AutoStart)
+    param([switch]$SmokeTest, [double]$SimScale = 1.0, [ValidateSet('auto', 'vram', 'record')][string]$Preset = 'auto', [switch]$AutoStart, [string]$ExternalPath)
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $s = $SimScale
     $font = New-Object Drawing.Font('Malgun Gothic', (10 * $s)); $bold = New-Object Drawing.Font('Malgun Gothic', (10.5 * $s), [Drawing.FontStyle]::Bold)
@@ -2789,6 +2789,7 @@ function Show-BlackboxDialog {
         $manR.Checked = $true; $cpuChk.Checked = $false; $ramChk.Checked = $false; $gpuChk.Checked = ($Preset -eq 'vram')
         foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $true }; $lenBox.Enabled = $false
         if ($Preset -eq 'vram') { $st.PresetPlan = Get-VramPlan; $live.Text = "VRAM 단독 검사 (memtest_vulkan, 약 $([int]((Get-VramPlan)[0].Sec / 60)) 분)" }
+        elseif ($ExternalPath) { $live.Text = "$([IO.Path]::GetFileNameWithoutExtension($ExternalPath)) 을(를) 실행하고 기록합니다. 테스트가 끝나 프로그램을 닫으면 기록도 자동으로 끝납니다 (OCCT 안정성 인증 기준은 1시간 이상)." }
         else { $live.Text = "기록만 합니다 (부하 없음). OCCT 에서 테스트를 실행하세요 — 'Power' 중 꺼지면 파워, 'VRAM' 오류면 그래픽카드 문제. OCCT 안정성 인증 기준은 1시간 이상입니다. 끝나면 중지를 누르세요." }
     }
     $t = New-Object Windows.Forms.Timer; $t.Interval = 1000
@@ -2851,6 +2852,16 @@ function Show-BlackboxDialog {
                 $sy.Stage = $g.Key
                 & $setLoad $g.Cpu $g.Gpu $g.Ram
                 $head = "단계 $($g.Index + 1)/$($g.Count) · $($g.Name) · 남은 $([math]::Ceiling($g.Remaining / 60)) 분 (전체 $([int]($el / 60))/$([int]($g.TotalSec / 60)) 분) · $(Get-EtaText ($g.TotalSec - $el))"
+            } elseif ($st.Ext) {
+                # 외부 테스트(OCCT 등)를 닫으면 기록을 마치고 결과를 바로 보여 줌
+                if (Test-ExternalTestDone $st @(Get-RunningNames $st.Ext.Names) (Get-Date)) {
+                    $p = $sy.Path; & $stopAll
+                    $msg = Get-BlackboxDoneText $p
+                    $live.Text = (Tr "$($st.Ext.Name) 이(가) 끝나 기록을 마쳤습니다.") + "`n" + (Tr $msg) + "`n" + $p
+                    if (-not $SmokeTest) { [void][Windows.Forms.MessageBox]::Show($f, (Tr $msg), (Tr $script:AppName), 'OK', 'Information') }
+                    return
+                }
+                $head = "$($st.Ext.Name) 실행 중 · 기록 $([int]($el / 60)) 분 · $($sy.Rows) 줄$(if (-not $st.ExtSeen) { ' (시작 기다리는 중)' })"
             } else { $head = "기록 중 · $([int]($el / 60)) 분 · $($sy.Rows) 줄" }
             $txt = $head
             if ($l) { $txt += "`nCPU $($l.CpuPct)%$(if ($null -ne $l.CpuPerfPct) { " (클럭 $($l.CpuPerfPct)%)" }) · GPU $(if ($null -ne $l.GpuTempC) { "$($l.GpuTempC) °C" } else { '-' })$(if ($null -ne $l.GpuPowerW) { " $($l.GpuPowerW) W" })$(if ($l.GpuThrottle) { " [$($l.GpuThrottle)]" })" }
@@ -2890,6 +2901,12 @@ function Show-BlackboxDialog {
             $st.Box = Start-Blackbox -Dir $dirBox.Text
             if ($st.GpuFailed) { Add-BlackboxEvent $st.Box.Sync 'GPUFAIL'; $st.Box.Sync.GpuSeen = ' GPUFAIL' }
             if (-not $st.Auto) { & $setLoad $cpuChk.Checked $gpuChk.Checked $ramChk.Checked; $st.Box.Sync.Stage = $(if ($cpuChk.Checked -or $gpuChk.Checked -or $ramChk.Checked) { 'manual' } else { 'external' }) }
+            # 기록만(외부 도구) + 이 PC 에 OCCT 바로가기가 있으면: 기록을 먼저 켠 뒤 실행 → 프로그램이 닫히면 기록 자동 종료
+            $st.Ext = $null; $st.ExtSeen = $false; $st.ExtGoneAt = $null
+            if ($ExternalPath -and $st.Box.Sync.Stage -eq 'external') {
+                try { $st.Ext = Start-ExternalTest $ExternalPath; Add-BlackboxEvent $st.Box.Sync 'EXTSTART' }
+                catch { Write-PCLog "external test: $($_.Exception.Message)"; [void][Windows.Forms.MessageBox]::Show($f, (Tr "테스트 프로그램을 실행하지 못했습니다. 직접 실행하세요 (기록은 계속됩니다).`n$($_.Exception.Message)"), (Tr $script:AppName), 'OK', 'Warning') }
+            }
             $st.Start = Get-Date; $t.Start()
             $startB.Enabled = $false; $stopB.Enabled = $true; $autoR.Enabled = $false; $manR.Enabled = $false; $lenBox.Enabled = $false
             foreach ($c in $cpuChk, $gpuChk, $ramChk) { $c.Enabled = $false }
@@ -3011,6 +3028,66 @@ function Install-BlueScreenView {
 }
 function Start-BlueScreenView { Start-Process (Install-BlueScreenView) }
 
+# ---- 이 PC 에 있는 외부 부하 테스트(OCCT 등)를 바로 실행하고, 끝나면 기록도 자동으로 마침
+#  순서: 프로그램 옆 occt.txt 첫 줄(바로가기·실행 파일 경로) → 매장 바로가기 → OCCT 기본 설치 위치
+$script:OcctCandidates = @(
+    'D:\Util\하드웨어 테스트\2.그래픽테스트.lnk'
+    '%ProgramFiles%\OCBASE\OCCT\OCCT.exe'
+    '%ProgramFiles(x86)%\Steam\steamapps\common\OCCT\OCCT.exe'
+    '%ProgramFiles%\Steam\steamapps\common\OCCT\OCCT.exe'
+)
+function Find-OcctLauncher([string]$Dir, [string[]]$Candidates = $script:OcctCandidates) {
+    if (-not $Dir) { $Dir = $(if ($PSScriptRoot) { $PSScriptRoot } else { [AppDomain]::CurrentDomain.BaseDirectory }) }
+    $list = @()
+    $cfg = Join-Path $Dir 'occt.txt'
+    if (Test-Path -LiteralPath $cfg) { try { $list += @((Read-TextAnyEncoding $cfg) -split '\r?\n' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -and -not $_.StartsWith('#') } | Select-Object -First 1) } catch {} }
+    $list += @($Candidates)
+    foreach ($c in $list) {
+        $p = [Environment]::ExpandEnvironmentVariables([string]$c)
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
+    }
+    return ''
+}
+function Resolve-ShortcutTarget([string]$Path) {
+    # .lnk 바로가기의 대상·인수·작업 폴더 (읽기만). 읽지 못하면 $null → 바로가기 자체를 실행
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        $l = $sh.CreateShortcut($Path)
+        if (-not $l.TargetPath) { return $null }
+        return [pscustomobject]@{ Target = [string]$l.TargetPath; Args = [string]$l.Arguments; Dir = [string]$l.WorkingDirectory }
+    } catch { return $null }
+}
+function Get-ExternalWatchNames([string]$Path, $Shortcut) {
+    # 끝났는지 지켜볼 프로세스 이름: 바로가기 대상(또는 실행 파일) 이름 + OCCT (OCCT 실행 파일은 압축을 풀어 다른 이름으로 다시 뜰 수 있음)
+    $n = @()
+    $exe = $(if ($Shortcut -and $Shortcut.Target) { $Shortcut.Target } else { $Path })
+    if ($exe -match '(?i)\.exe$') { $n += (($exe -split '[\\/]')[-1] -replace '(?i)\.exe$', '') }
+    if ("$Path $exe" -match '(?i)occt') { $n += 'OCCT' }
+    return @($n | Where-Object { $_ } | Select-Object -Unique)
+}
+function Start-ExternalTest([string]$Path) {
+    # 바로가기에 미리 넣어 둔 인수(자동 시작 설정 등)를 그대로 써서 실행
+    $sc = $null; if ($Path -match '(?i)\.lnk$') { $sc = Resolve-ShortcutTarget $Path }
+    if ($sc) {
+        $a = @{ FilePath = $sc.Target; PassThru = $true }
+        if ($sc.Args) { $a.ArgumentList = $sc.Args }
+        if ($sc.Dir -and (Test-Path -LiteralPath $sc.Dir)) { $a.WorkingDirectory = $sc.Dir }
+        $p = Start-Process @a
+    } else { $p = Start-Process -FilePath $Path -PassThru }
+    return [pscustomobject]@{ Path = $Path; Proc = $p; Names = @(Get-ExternalWatchNames $Path $sc); Name = [IO.Path]::GetFileNameWithoutExtension($Path) }
+}
+function Get-RunningNames([string[]]$Names) {
+    if (-not $Names) { return @() }
+    return @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $Names -contains $_.ProcessName } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+}
+function Test-ExternalTestDone([hashtable]$State, [string[]]$Running, [datetime]$Now, [double]$GraceSec = 10) {
+    # 외부 테스트 프로그램이 떴다가(한 번이라도 보임) GraceSec 초 넘게 보이지 않으면 끝난 것 (재시작·압축 풀기 중 잠깐 사라지는 것은 기다림)
+    if (@($Running).Count) { $State.ExtSeen = $true; $State.ExtGoneAt = $null; return $false }
+    if (-not $State.ExtSeen) { return $false }
+    if (-not $State.ExtGoneAt) { $State.ExtGoneAt = $Now; return $false }
+    return (($Now - [datetime]$State.ExtGoneAt).TotalSeconds -ge $GraceSec)
+}
+
 # 정밀 검사는 모두 블랙박스처럼 1초마다 USB(없으면 바탕화면)에 기록됨 — 따로 '블랙박스 기록' 버튼은 두지 않음
 $script:ExternalTools = @(
     @{ Key = 'auto';  Label = '정밀 검사 원클릭';     Desc = 'CPU·RAM·GPU·VRAM·전력 단계별 자동 테스트 (모든 과정을 USB 에 실시간 기록)'; Help = ''; Run = { Show-BlackboxDialog -AutoStart }; Fallback = $null }
@@ -3018,7 +3095,7 @@ $script:ExternalTools = @(
     @{ Key = 'bsv';   Label = '블루스크린 원인 드라이버'; Desc = 'NirSoft BlueScreenView'; Help = "아래쪽 목록에서 빨간색으로 표시된 파일이 원인 후보입니다.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=하드웨어/RAM 가능성."; Run = { Start-BlueScreenView }; Fallback = 'https://www.nirsoft.net/utils/blue_screen_of_death_viewer.html' }
     @{ Key = 'ram';   Label = 'RAM 검사 (재부팅)';     Desc = 'Windows 메모리 진단 (기본 내장)'; Help = "작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n기본은 Standard 2회 반복(Microsoft 기본값)입니다. 더 정밀하게는 검사 화면에서 F1 → Extended 선택 → F10.`n결과는 Windows 가 기록하며, 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다."; Run = { Start-Process "$env:SystemRoot\System32\MdSched.exe" }; Fallback = $null }
     @{ Key = 'monitor'; Label = '실시간 온도 모니터';     Desc = 'CPU·GPU 온도·사용률·전력 (설치 없이 프로그램 안에서)'; Help = ''; Run = { Show-MonitorDialog }; Fallback = 'https://www.hwinfo.com/download/' }
-    @{ Key = 'occt';  Label = '파워·GPU 부하 테스트';    Desc = 'OCCT 공식 사이트 · 테스트 중 상태 자동 기록'; Help = ''; Run = { Start-Process 'https://www.ocbase.com/download'; Show-BlackboxDialog -Preset record -AutoStart }; Fallback = $null }
+    @{ Key = 'occt';  Label = '파워·GPU 부하 테스트';    Desc = 'OCCT (이 PC 에 있으면 바로 실행, 없으면 공식 사이트) · 테스트 중 상태 자동 기록, OCCT 를 닫으면 자동 종료'; Help = ''; Run = { $l = Find-OcctLauncher; if ($l) { Show-BlackboxDialog -Preset record -AutoStart -ExternalPath $l } else { Start-Process 'https://www.ocbase.com/download'; Show-BlackboxDialog -Preset record -AutoStart } }; Fallback = $null }
 )
 
 function Get-RecommendedTool($Dx) {
@@ -3673,6 +3750,11 @@ $script:EnPairs = @(
     @('RE: · RAM 검사 ([\d\.]+) GB, 반복 (\d+) 회, 오류 (\d+) 건', ' · RAM test $1 GB, $2 passes, errors $3'),
     @('RE:^표준 \(약 (\d+)분\)$', 'Standard (~$1 min)'), @('RE:^빠른 \(약 (\d+)분\)$', 'Quick (~$1 min)'), @('RE:^장시간 \(약 (\d+)분\)$', 'Long (~$1 min)'),
     @('RE:VRAM 단독 검사 \(memtest_vulkan, 약 (\d+) 분\)', 'VRAM-only test (memtest_vulkan, ~$1 min)'),
+    @('RE:(.+) 을\(를\) 실행하고 기록합니다\. 테스트가 끝나 프로그램을 닫으면 기록도 자동으로 끝납니다 \(OCCT 안정성 인증 기준은 1시간 이상\)\.', 'Started $1 with logging. When the test ends and you close the program, logging stops automatically (the OCCT stability certificate needs 1+ hour).'),
+    @('RE:(.+) 이\(가\) 끝나 기록을 마쳤습니다\.', '$1 has closed, so logging has stopped.'),
+    @('RE:(.+) 실행 중 · 기록 (\d+) 분 · (\d+) 줄', '$1 running · logged $2 min · $3 rows'), @(' (시작 기다리는 중)', ' (waiting for it to start)'),
+    @('테스트 프로그램을 실행하지 못했습니다. 직접 실행하세요 (기록은 계속됩니다).', 'Could not start the test program. Start it yourself (logging continues).'),
+    @('OCCT (이 PC 에 있으면 바로 실행, 없으면 공식 사이트) · 테스트 중 상태 자동 기록, OCCT 를 닫으면 자동 종료', 'OCCT (runs the local copy if found, otherwise opens the official site) · status logged during the test, stops when OCCT closes'),
     @('RE:(\d+) 회 반복', '$1 passes'), @('RE:제조사 권장 방법 충족 \((\d+)/(\d+)\)', 'Meets the vendors'' recommended methods ($1/$2)'), @('RE:\(권장 ([^:()]+): ', '(recommended by $1: '),
     @('제조사 권장 미달: ', 'Below vendor recommendation: '), @('제조사 권장 방법 대비', 'Compared with vendor-recommended methods'), @('권장 미달', 'Below recommendation'), @('RE:^충족$', 'Met'),
     @('기준 도구', 'Reference tool'), @('이번 테스트', 'This test'), @('검사 항목', 'Test'), @('권장 방법', 'Recommended'),
@@ -3684,7 +3766,6 @@ $script:EnPairs = @(
     @('정밀 검사 (테스트 중 상태를 USB 에 자동 기록)', 'Detailed tests (status is logged to USB during each test)'), @('정밀 검사 원클릭', 'One-click detailed test'),
     @('CPU·RAM·GPU·VRAM·전력 단계별 자동 테스트 (모든 과정을 USB 에 실시간 기록)', 'Staged automatic CPU, RAM, GPU, VRAM and power test (everything is logged live to USB)'),
     @('memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel · 자동 기록', 'memtest_vulkan (GitHub open source) · NVIDIA/AMD/Intel · logged automatically'),
-    @('OCCT 공식 사이트 · 테스트 중 상태 자동 기록', 'OCCT official site · status logged during the test'),
     @("작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n기본은 Standard 2회 반복(Microsoft 기본값)입니다. 더 정밀하게는 검사 화면에서 F1 → Extended 선택 → F10.`n결과는 Windows 가 기록하며, 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다.", "Save your work, then choose 'Restart now and check for problems'.`nThe default is Standard with 2 passes (Microsoft default). For a deeper test, press F1 on the test screen, choose Extended, then F10.`nWindows records the result; run this program again after the reboot to see it in the report."),
     @('정밀 검사 (자동 기록)', 'Detailed test (auto logging)'), @('테스트 시작', 'Start test'), @('단계별 자동 정밀 테스트 (권장)', 'Staged auto test (recommended)'),
     @('모든 정밀 검사는 1초마다 USB(없으면 바탕화면)에 기록됩니다. 테스트 중 PC 가 꺼지면 다시 켠 뒤 이 프로그램으로 검사하면 기록을 자동으로 분석합니다.', 'Every detailed test is logged to USB (or the desktop) every second. If the PC shuts off during a test, turn it back on and run a scan; the log is analyzed automatically.'),
@@ -3872,7 +3953,7 @@ if (-not $script:IsWin) { Write-Error 'Windows 에서만 검사할 수 있습니
 
 if ($Mode -eq 'Gui') {
     try {
-        if ($GuiSmokeTest) { foreach ($lg in 'ko', 'en') { $script:UiLang = $lg; foreach ($s in 1.0, 1.25, 1.5, 2.0) { Write-Output "[$lg] 배율 $([int]($s * 100))%"; Show-Gui -Days $Days -OutDir $OutDir -SmokeTest -SimScale $s; $bi = @(Show-BlackboxDialog -SmokeTest -SimScale $s) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset vram) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset record) + @(Show-MonitorDialog -SmokeTest -SimScale $s); foreach ($i in $bi) { Write-Output "BLACKBOX LAYOUT ISSUE: $i" }; if ($bi.Count) { throw "블랙박스 창 레이아웃 문제 $($bi.Count) 건" } } } }
+        if ($GuiSmokeTest) { foreach ($lg in 'ko', 'en') { $script:UiLang = $lg; foreach ($s in 1.0, 1.25, 1.5, 2.0) { Write-Output "[$lg] 배율 $([int]($s * 100))%"; Show-Gui -Days $Days -OutDir $OutDir -SmokeTest -SimScale $s; $bi = @(Show-BlackboxDialog -SmokeTest -SimScale $s) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset vram) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset record) + @(Show-BlackboxDialog -SmokeTest -SimScale $s -Preset record -ExternalPath 'C:\Util\2.그래픽테스트.lnk') + @(Show-MonitorDialog -SmokeTest -SimScale $s); foreach ($i in $bi) { Write-Output "BLACKBOX LAYOUT ISSUE: $i" }; if ($bi.Count) { throw "블랙박스 창 레이아웃 문제 $($bi.Count) 건" } } } }
         else { Show-Gui -Days $Days -OutDir $OutDir -Note $Note }
         return
     }

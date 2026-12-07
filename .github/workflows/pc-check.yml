@@ -5,6 +5,11 @@ on:
     paths:
       - 'pc-check/**'
       - '.github/workflows/pc-check.yml'
+  pull_request:
+    branches: [main, develop, 'release/**']
+    paths:
+      - 'pc-check/**'
+      - '.github/workflows/pc-check.yml'
   workflow_dispatch:
     inputs:
       release:
@@ -114,7 +119,8 @@ jobs:
   # Write access is limited to this job; the test job keeps read-only permissions.
   release:
     needs: windows
-    if: startsWith(github.ref, 'refs/tags/pc-check-v') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    # Releases come only from main (main = deployable code; see BRANCHES in README.md)
+    if: startsWith(github.ref, 'refs/tags/pc-check-v') || (github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

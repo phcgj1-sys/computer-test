@@ -2273,7 +2273,7 @@ function Read-NvLogAnalysis([string]$Path) {
     $first = $null; $last = $null; $lastRow = $null; $lastStr = $null; $curHot = $false; $hotN = 0; $minDt = [double]::MaxValue; $span = 0.0
     $big = New-Object System.Collections.Generic.List[double]   # 15초 넘는 간격 (공백 후보)
     $tail = New-Object System.Collections.Generic.Queue[object]
-    $d = 0.0; $t = [datetime]::MinValue
+    $d = 0.0; $t = [datetime]::MinValue; $tp = [datetime]::MinValue
     $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     $sr = New-Object IO.StreamReader($fs)
     try {
@@ -2294,7 +2294,9 @@ function Read-NvLogAnalysis([string]$Path) {
             $v = $l.Split(','); if ($v.Count -lt $nCols) { continue }   # 쓰는 중인 마지막 줄 (반쯤 쓴 줄) 은 건너뜀
             $ts = $v[0]
             if ($ts -ne $lastStr) {
-                if (-not [datetime]::TryParseExact($ts.Trim(), $fmts, $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
+                # 따로 읽어 성공했을 때만 바꿈 (실패하면 out 값이 0001-01-01 이 되어, 같은 시각의 다음 줄이 그 값을 쓰게 됨)
+                if (-not [datetime]::TryParseExact($ts.Trim(), $fmts, $inv, [Globalization.DateTimeStyles]::None, [ref]$tp)) { continue }
+                $t = $tp
                 $lastStr = $ts
                 if ($null -eq $last) { $first = $t; $last = $t }
                 elseif ([math]::Abs(($t - $last).TotalSeconds) -ge 0.5) {   # 새 측정 (GPU 여러 장은 같은 측정의 여러 줄)

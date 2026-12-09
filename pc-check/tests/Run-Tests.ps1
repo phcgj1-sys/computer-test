@@ -2460,6 +2460,13 @@ It 'GPU 상시 기록: 기록 뒤 첫 꺼짐이 블루스크린·절전이면 �
     $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
     Assert ($src -match "Get-EventsSafe 'System' 109 'Microsoft-Windows-Kernel-Power'") '종료 시작 이벤트'; Assert ($src -match "Get-EventsSafe 'System' 27 'Microsoft-Windows-Kernel-Boot'") '부팅 이벤트'
 }
+It 'GPU 상시 기록 분석: 시각이 깨진 줄이 GPU 여러 장 측정 사이에 있어도 끝 시각이 그대로' {
+    $p = Join-Path $OutDir 'nv_badts.csv'
+    $row = { param($ts, $g) "$ts, $g, RTX, 60, 50, 100, 300.00, 1800, 2000, 12288, 40, P2, 0x0, 4, 16" }
+    [IO.File]::WriteAllLines($p, [string[]]@($script:NvHdr, (& $row '2026/12/09 10:00:02.000' 0), (& $row '2026/12/09 10:00:02.000' 1), (& $row '2026/12/09 10:00:04.000' 0), (& $row '2026/12/09 1?:00:04.000' 1), (& $row '2026/12/09 10:00:04.000' 1)))
+    $a = Read-NvLogAnalysis $p
+    Assert-Eq $a.End '2026-12-09T10:00:04' '끝 시각 (0001-01-01 아님)'; Assert-Eq $a.Rows 4 '깨진 줄만 건너뜀'; Assert-Eq $a.Last.Time '2026-12-09T10:00:04' '마지막 상태 시각'
+}
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:fail) { exit 1 } else { exit 0 }   # 테스트 중 실행한 자식 프로세스의 종료 코드가 남지 않도록

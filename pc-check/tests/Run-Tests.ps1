@@ -2422,7 +2422,7 @@ It 'GPU 상시 기록: 재부팅 뒤 이어서 기록이 별도 실행 공간에
         Assert-Eq ([IO.File]::ReadAllText($p)) "$($script:NvLogFieldSets[1])|$dir|3" '기억한 항목 목록·폴더 그대로 (다시 시험하지 않음)'
     } finally { $script:WorkDir = $oldWd; Set-Item function:script:Find-NvidiaSmi $oF; Set-Item function:script:Start-NvLog $oS }
     # 이어서 기록에 쓰는 함수들이 읽는 $script: 변수는 모두 실행 공간에 넘어가야 함 (빠지면 실행 공간에서 $null)
-    $fnames = @(Get-ChildItem function: | ForEach-Object { $_.Name }); $seen = @{}; $q = New-Object System.Collections.Queue; $q.Enqueue('Resume-NvLogIfEnabled')
+    $fnames = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1')), '(?m)^function ([\w-]+)') | ForEach-Object { $_.Groups[1].Value }); $seen = @{}; $q = New-Object System.Collections.Queue; $q.Enqueue('Resume-NvLogIfEnabled')   # 이 프로그램의 함수만 따라감 (Windows 의 Get-Disk 같은 기본 모듈 함수 제외)
     while ($q.Count) {
         $n = $q.Dequeue(); if ($seen.ContainsKey($n)) { continue }; $fi = Get-Item "function:$n" -ErrorAction SilentlyContinue; if (-not $fi) { continue }; $seen[$n] = $fi.Definition
         foreach ($m in [regex]::Matches($fi.Definition, '(?<![\w-])([A-Z][a-z]+-[A-Za-z]+)')) { if ($fnames -contains $m.Groups[1].Value) { $q.Enqueue($m.Groups[1].Value) } }

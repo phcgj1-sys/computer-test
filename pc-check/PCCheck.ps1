@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.11.0'
+$script:AppVersion = '2.11.1'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -242,7 +242,7 @@ function New-EmptyData {
         Meta = [ordered]@{ App = $script:AppName; Version = $script:AppVersion; Created = (Format-T (Get-Date)); Computer = $env:COMPUTERNAME; Days = 30; IsAdmin = $false; PS = "$($PSVersionTable.PSVersion)" }
         System = [ordered]@{}
         Gpus = @(); NvSmi = @(); Dimms = @(); Batteries = @()
-        Shutdowns = @(); Unexpected = @(); CleanShutdowns = @(); BugChecks = @(); Dumps = @()
+        Shutdowns = @(); Unexpected = @(); CleanShutdowns = @(); Boots = @(); BugChecks = @(); Dumps = @()
         GpuEvents = @(); Whea = @(); DiskEvents = @(); Disks = @(); MemDiag = @()
         DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @(); NvLogs = @()
 
@@ -485,7 +485,9 @@ function Invoke-Collect {
                 [ordered]@{ T = (Format-T $_.TimeCreated); Code = (Format-BugCode $code); PowerButton = [bool]($pb -ne 0); Sleep = [bool]($sl -ne 0) }
             })
             $D.Unexpected = @(Get-EventsSafe 'System' 6008 'EventLog' $since | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })
-            $D.CleanShutdowns = @(Get-EventsSafe 'System' 6006 'EventLog' $since | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })   # 정상 종료·재시작 (GPU 상시 기록이 끊긴 이유 구분)
+            # 정상 종료·재시작 (GPU 상시 기록이 끊긴 이유 구분): 이벤트 로그 서비스 중지(6006) + 종료 시작(Kernel-Power 109, 빠른 시작 종료도 남음)
+            $D.CleanShutdowns = @(@(Get-EventsSafe 'System' 6006 'EventLog' $since) + @(Get-EventsSafe 'System' 109 'Microsoft-Windows-Kernel-Power' $since) | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })
+            $D.Boots = @(Get-EventsSafe 'System' 27 'Microsoft-Windows-Kernel-Boot' $since | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })   # 부팅 (빠른 시작 포함)
         } }
         @{ Name = '블루스크린 기록';         Run = {
             $D.BugChecks = @(Get-EventsSafe 'System' 1001 $null $since | Where-Object { $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck' } | ForEach-Object {
@@ -1201,7 +1203,7 @@ function Get-Diagnosis {
     foreach ($nl in @(Get-Arr (Get-Prop $Data 'NvLogs'))) {
         $lvl = [string](Get-Prop $nl 'Level'); $cz = [string](Get-Prop $nl 'Cause'); $tt = [string](Get-Prop $nl 'Title'); $dt = [string](Get-Prop $nl 'Detail')
         if ($cz -and -not $script:Causes.Contains($cz)) { $cz = '' }
-        $sd = Get-NvLogShutdownMatch $nl (Get-Prop $Data 'Shutdowns') (Get-Prop $Data 'NvLogs') (Get-Prop $Data 'CleanShutdowns')
+        $sd = Get-NvLogShutdownMatch $nl (Get-Prop $Data 'Shutdowns') (Get-Prop $Data 'NvLogs') (Get-Prop $Data 'CleanShutdowns') (Get-Prop $Data 'Boots')
         if ($sd) {
             $ls = Get-Prop $nl 'Last'; $lt = Get-Num (Get-Prop $ls 'TempC'); $lp = Get-Num (Get-Prop $ls 'PowerW'); $lu = Get-Num (Get-Prop $ls 'UtilPct'); $mp = Get-Num (Get-Prop $nl 'MaxPowerW'); $lim = Get-Num (Get-Prop $nl 'LimitW')
             $st = "마지막 기록 $(([string](Get-Prop $nl 'End')).Replace('T', ' ')) · GPU $(if ($null -ne $lt) { "$lt °C" } else { '-' }) · $(if ($null -ne $lp) { "$lp W" } else { '-' }) · 사용률 $(if ($null -ne $lu) { "$lu%" } else { '-' })"
@@ -1917,7 +1919,7 @@ function Get-StageAt($Plan, [double]$Elapsed) {
 }
 
 # 별도 실행 공간(백그라운드 수집·블랙박스)에 넘겨야 하는 설정값 — 새 전역 설정을 만들면 여기에 추가
-$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs')
+$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs', 'NvLogFieldSets')   # 별도 실행 공간에서 쓰는 설정 (GPU 상시 기록 이어서 하기 포함)
 function New-PCRunspace {
     # 이 스크립트의 함수·설정을 그대로 가진 별도 실행 공간
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -2265,8 +2267,10 @@ function Read-NvLogAnalysis([string]$Path) {
         Throttle = @(); GpuLost = 0; Gaps = 0; PcieDrop = $false; Last = $null; Level = 'ok'; Cause = ''; Title = ''; Detail = ''; Notes = @() }
     $nCols = 0; $iT = -1; $iU = -1; $iP = -1; $iL = -1; $iM = -1; $iMT = -1; $iF = -1; $iW = -1; $iThr = -1; $iIdx = -1; $iName = -1
     $mxT = $null; $mxP = $null; $mxU = $null; $mxM = $null; $memT = $null; $mxF = $null; $lim = $null; $sumP = 0.0; $nP = 0
-    $thr = @{}; $thrMemo = @{}; $gpus = @{}; $maxWidth = @{}; $pcie = $false; $lost = 0; $hwPure = 0; $rows = 0; $name = ''
-    $first = $null; $last = $null; $lastStr = $null; $curHot = $false; $hotN = 0; $minDt = [double]::MaxValue
+    $thr = @{}; $thrMemo = @{}; $gpus = @{}; $maxWidth = @{}; $pcie = $false; $lost = 0; $rows = 0; $name = ''
+    # 감속 신호는 측정(시각) 단위로 셈 — GPU 여러 장이 같은 순간에 낸 신호를 여러 번으로 세지 않게
+    $nPB = 0; $nTH = 0; $nPure = 0; $sPB = $false; $sTH = $false; $sPure = $false
+    $first = $null; $last = $null; $lastRow = $null; $lastStr = $null; $curHot = $false; $hotN = 0; $minDt = [double]::MaxValue; $span = 0.0
     $big = New-Object System.Collections.Generic.List[double]   # 15초 넘는 간격 (공백 후보)
     $tail = New-Object System.Collections.Generic.Queue[object]
     $d = 0.0; $t = [datetime]::MinValue
@@ -2293,13 +2297,16 @@ function Read-NvLogAnalysis([string]$Path) {
                 if (-not [datetime]::TryParseExact($ts.Trim(), $fmts, $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
                 $lastStr = $ts
                 if ($null -eq $last) { $first = $t; $last = $t }
-                elseif (($t - $last).TotalSeconds -ge 0.5) {   # 새 측정 (GPU 여러 장은 같은 측정의 여러 줄)
-                    if ($curHot) { $hotN++ }; $curHot = $false
-                    $dt = ($t - $last).TotalSeconds; if ($dt -lt $minDt) { $minDt = $dt }; if ($dt -gt 15) { $big.Add($dt) }
+                elseif ([math]::Abs(($t - $last).TotalSeconds) -ge 0.5) {   # 새 측정 (GPU 여러 장은 같은 측정의 여러 줄)
+                    if ($curHot) { $hotN++ }; if ($sPB) { $nPB++ }; if ($sTH) { $nTH++ }; if ($sPure) { $nPure++ }
+                    $curHot = $false; $sPB = $false; $sTH = $false; $sPure = $false
+                    $dt = ($t - $last).TotalSeconds
+                    if ($dt -gt 0) { $span += $dt; if ($dt -lt $minDt) { $minDt = $dt }; if ($dt -gt 15) { $big.Add($dt) } }
+                    else { $tail.Clear() }   # 시계가 뒤로 감 (서머타임 끝·시간 동기화): 그 전 '마지막 10초'는 버림
                     $last = $t
                 }
             }
-            $rows++
+            $rows++; $lastRow = $t
             $g = '0'; if ($iIdx -ge 0) { $g = $v[$iIdx].Trim() }; $gpus[$g] = 1
             if (-not $name -and $iName -ge 0) { $name = $v[$iName].Trim() }
             $tc = $null; if ($iT -ge 0 -and [double]::TryParse($v[$iT], $nsF, $inv, [ref]$d)) { $tc = $d }
@@ -2316,8 +2323,9 @@ function Read-NvLogAnalysis([string]$Path) {
                 $hx = $v[$iThr]; $codes = $thrMemo[$hx]
                 if ($null -eq $codes) { $codes = [string[]]@(((ConvertFrom-NvThrottle $hx.Trim()) -split '\+') | Where-Object { $_ -and $_ -ne 'PWRCAP' }); $thrMemo[$hx] = $codes }
                 foreach ($x in $codes) { $thr[$x] = 1 + [int]$thr[$x] }
+                if ($codes -contains 'PBRAKE') { $sPB = $true }; if ($codes -contains 'HWTHERM') { $sTH = $true }
                 # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로
-                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE' -and ($null -eq $tc -or $tc -lt 85)) { $hwPure++ }
+                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE' -and ($null -eq $tc -or $tc -lt 85)) { $sPure = $true }
             }
             if ($iW -ge 0 -and [double]::TryParse($v[$iW], $nsF, $inv, [ref]$d)) {
                 $mw = $maxWidth[$g]
@@ -2328,7 +2336,7 @@ function Read-NvLogAnalysis([string]$Path) {
             while ($tail.Count -gt 1 -and ($t - $tail.Peek()[0]).TotalSeconds -gt 10) { [void]$tail.Dequeue() }
         }
     } finally { $sr.Dispose(); $fs.Dispose() }
-    if ($curHot) { $hotN++ }
+    if ($curHot) { $hotN++ }; if ($sPB) { $nPB++ }; if ($sTH) { $nTH++ }; if ($sPure) { $nPure++ }
     $res.Rows = $rows; $res.GpuLost = $lost; $res.GpuName = $name; $res.Gpus = $gpus.Count
     $res.MaxTempC = $mxT; $res.MaxPowerW = $mxP; $res.MaxUtilPct = $mxU; $res.MaxMemMB = $mxM; $res.MemTotalMB = $memT; $res.MaxFanPct = $mxF; $res.LimitW = $lim; $res.PcieDrop = $pcie
     if ($nP) { $res.AvgPowerW = [math]::Round($sumP / $nP, 1) }
@@ -2337,8 +2345,8 @@ function Read-NvLogAnalysis([string]$Path) {
     $gapSec = 0.0; foreach ($x in $big) { if ($x -gt [math]::Max(15.0, $interval * 5)) { $res.Gaps++; $gapSec += $x - $interval } }
     $res.HotSec = $hotN * $interval
     if ($rows) {
-        $res.Start = Format-T $first; $res.End = Format-T $last
-        $res.Minutes = [math]::Round([math]::Max(0.0, ($last - $first).TotalSeconds - $gapSec) / 60, 1)   # 절전 등 공백은 빼고
+        $res.Start = Format-T $first; $res.End = Format-T $lastRow   # 끝 = 파일의 마지막 줄 (시계가 뒤로 가도)
+        $res.Minutes = [math]::Round([math]::Max(0.0, $span - $gapSec) / 60, 1)   # 절전 등 공백은 빼고, 시계가 뒤로 간 구간은 더하지 않음
         $res.GapMin = [math]::Round($gapSec / 60)
         $lt = $null; $lp = $null; $lu = $null
         foreach ($r in $tail) {
@@ -2348,8 +2356,8 @@ function Read-NvLogAnalysis([string]$Path) {
     }
     $n = { param($x, $u) if ($null -eq $x) { '-' } else { "$x$u" } }
     $sum = "최고 $(& $n $mxT ' °C') · 최고 전력 $(& $n $mxP ' W') (평균 $(& $n $res.AvgPowerW ' W')) · 최고 사용률 $(& $n $mxU '%')"
-    $psuSig = ([int]$thr['PBRAKE'] -ge 2 -or $hwPure -ge 3)                                        # 한두 번 순간 신호는 무시
-    $hotSig = ($null -ne $mxT -and ($mxT -ge 90 -or [int]$thr['HWTHERM'] -ge 3))
+    $psuSig = ($nPB -ge 2 -or $nPure -ge 3)                                        # 한두 번 순간 신호는 무시 (측정 단위)
+    $hotSig = ($null -ne $mxT -and ($mxT -ge 90 -or $nTH -ge 3))
     if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
     if ($res.HotSec -ge 60) { $res.Notes += "88 °C 이상 약 $([int]($res.HotSec / 60)) 분" }
@@ -2377,21 +2385,23 @@ function Read-NvLogAnalysis([string]$Path) {
     }
     return $res
 }
-function Get-NvLogShutdownMatch($Log, $Shutdowns, $Logs = @(), $CleanShutdowns = @(), [int]$WithinMin = 30) {
+function Get-NvLogShutdownMatch($Log, $Shutdowns, $Logs = @(), $CleanShutdowns = @(), $Boots = @(), [int]$WithinMin = 30) {
     # 기록이 '# STOP' 없이 끝났고, 그 뒤 WithinMin 분 안에 '갑자기 꺼짐'(Kernel-Power 41, 다시 켤 때 기록됨)이 있으면 꺼지는 순간까지 기록된 것
-    #  - 블루스크린(코드 있음)·절전 중 꺼짐은 따로 분석하므로 제외 (전원 버튼으로 끈 것은 돌려주되 부르는 쪽에서 구분)
-    #  - 그 사이에 다른 기록이 시작·끝났거나 정상 종료(이벤트 6006)가 있으면 이 기록이 꺼지기 직전 기록이 아님 (꺼짐 하나에 기록 하나만)
+    #  - 기록이 끝난 뒤 첫 번째 41 만 봄 (41 은 다음 부팅 때 남으므로 그 뒤의 41 은 다른 부팅의 일).
+    #    그것이 블루스크린(코드 있음)·절전 중 꺼짐이면 따로 분석하므로 제외 (전원 버튼으로 끈 것은 돌려주되 부르는 쪽에서 구분)
+    #  - 그 사이에 다른 기록이 시작·끝났거나, 정상 종료(6006·종료 시작 109)나 다른 부팅(빠른 시작 포함)이 있으면 이 기록이 꺼지기 직전 기록이 아님
     if ([bool](Get-Prop $Log 'Clean') -or [bool](Get-Prop $Log 'Recording')) { return $null }
     $e = ConvertTo-Date (Get-Prop $Log 'End'); if (-not $e) { return $null }
     $file = [string](Get-Prop $Log 'File')
     foreach ($s in @(@(Get-Arr $Shutdowns) | Sort-Object { [string](Get-Prop $_ 'T') })) {
-        if ((Format-BugCode (Get-Prop $s 'Code')) -or [bool](Get-Prop $s 'Sleep')) { continue }
-        $t = ConvertTo-Date (Get-Prop $s 'T'); if (-not $t -or $t -lt $e -or ($t - $e).TotalMinutes -gt $WithinMin) { continue }
+        $t = ConvertTo-Date (Get-Prop $s 'T'); if (-not $t -or $t -lt $e) { continue }
+        if ((Format-BugCode (Get-Prop $s 'Code')) -or [bool](Get-Prop $s 'Sleep') -or ($t - $e).TotalMinutes -gt $WithinMin) { return $null }
         foreach ($o in @(Get-Arr $Logs)) {
             if ([string](Get-Prop $o 'File') -eq $file) { continue }
             foreach ($k in 'Start', 'End') { $x = ConvertTo-Date (Get-Prop $o $k); if ($x -and $x -gt $e -and $x -le $t) { return $null } }
         }
         foreach ($c in @(Get-Arr $CleanShutdowns)) { $x = ConvertTo-Date (Get-Prop $c 'T'); if ($x -and $x -ge $e -and $x -le $t) { return $null } }
+        foreach ($b in @(Get-Arr $Boots)) { $x = ConvertTo-Date (Get-Prop $b 'T'); if ($x -and $x -gt $e -and $x -lt $t.AddMinutes(-2)) { return $null } }   # 41 을 남긴 그 부팅(직전 1~2분)은 제외
         return $s
     }
     return $null

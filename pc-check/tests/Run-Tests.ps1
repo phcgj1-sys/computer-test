@@ -1101,7 +1101,7 @@ It '백그라운드 수집: 진행 상황 전달 후 데이터 반환' {
         $data = Complete-CollectAsync $job; $done = $true
         Assert ($null -eq $job.Sync.Error) "오류: $($job.Sync.Error)"
         Assert ($null -ne $data) '데이터 반환'
-        Assert-Eq $job.Sync.N 12 '단계 수 전달'
+        Assert-Eq $job.Sync.N 13 '단계 수 전달'
         Assert-Eq $data.Meta.Days 3 '기간 전달'
         [void](Get-Diagnosis -Data $data)
     } finally {   # 시간 초과·Assert 실패 때도 백그라운드 수집을 멈추고 정리 (프로세스 종료 때 남지 않게)
@@ -1441,11 +1441,11 @@ It '실시간 온도 모니터: CPU·GPU 온도·사용률·전력·VRAM 표시,
         $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
         Assert ($src -match 'Show-MonitorDialog -SmokeTest') 'GUI 자동 검사에서 창 배치 확인'
         # 111회 CI: 영어 'Open HWiNFO (voltages/fans)' 가 190px 에서 잘림 (198px 필요) — 버튼 폭과 겹침 확인
-        $btn = @([regex]::Matches([regex]::Match($src, '(?s)function Show-MonitorDialog.*?\n\}').Value, "Windows\.Forms\.Button '[^']+' (\d+) (\d+) (\d+) (\d+)") | ForEach-Object { , @([int]$_.Groups[1].Value, [int]$_.Groups[3].Value) })
-        Assert-Eq $btn.Count 4 '버튼 4개'
+        $btn = @([regex]::Matches([regex]::Match($src, '(?s)function Show-MonitorDialog.*?\n\}').Value, "Windows\.Forms\.Button '[^']+' (\d+) (\d+) (\d+) (\d+)") | ForEach-Object { , @([int]$_.Groups[1].Value, [int]$_.Groups[3].Value, [int]$_.Groups[2].Value) })
+        Assert-Eq $btn.Count 6 '버튼 6개 (상시 GPU 기록 2개 포함)'
         Assert ($btn[2][1] -ge 230) "HWiNFO 버튼 폭 $($btn[2][1])"
-        for ($i = 1; $i -lt $btn.Count; $i++) { Assert ($btn[$i][0] -ge $btn[$i - 1][0] + $btn[$i - 1][1]) "버튼 $i 겹침 없음" }
-        Assert (($btn[-1][0] + $btn[-1][1]) -le 644) '창 안에 들어감'
+        for ($i = 1; $i -lt $btn.Count; $i++) { if ($btn[$i][2] -eq $btn[$i - 1][2]) { Assert ($btn[$i][0] -ge $btn[$i - 1][0] + $btn[$i - 1][1]) "버튼 $i 겹침 없음" } }   # 같은 줄끼리
+        foreach ($b in $btn) { Assert (($b[0] + $b[1]) -le 644) "창 안에 들어감 $($b -join ',')" }
     } finally { $script:UiLang = $old }
 }
 It '보고서 온도 수집: 관리자 권한이 없어(ACPI 거부) 도 열 영역 카운터로 온도를 남김' {
@@ -2187,6 +2187,224 @@ It 'OCCT 자동 실행: 버튼·창 연결, 시작 기록은 오류로 세지 �
     $old = $script:UiLang; $script:UiLang = 'en'
     try {
         foreach ($x in @('OCCT 을(를) 실행하고 기록합니다. 테스트가 끝나 프로그램을 닫으면 기록도 자동으로 끝납니다 (OCCT 안정성 인증 기준은 1시간 이상).', 'OCCT 이(가) 끝나 기록을 마쳤습니다.', 'OCCT 실행 중 · 기록 12 분 · 720 줄 (시작 기다리는 중)', "테스트 프로그램을 실행하지 못했습니다. 직접 실행하세요 (기록은 계속됩니다).`nx", $t.Desc)) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+    } finally { $script:UiLang = $old }
+}
+$script:NvHdr = 'timestamp, index, name, temperature.gpu, utilization.gpu [%], power.draw [W], enforced.power.limit [W], clocks.gr [MHz], memory.used [MiB], memory.total [MiB], fan.speed [%], pstate, clocks_event_reasons.active, pcie.link.gen.current, pcie.link.width.current'
+function New-NvLogFile([string]$name, [object[]]$rows, [switch]$Stop, [string]$Header = $script:NvHdr, [int]$Step = 2, [string]$Dir = $OutDir) {
+    # 행: @(온도, 사용률, 전력, 감속 hex, PCIe 폭) 또는 문자열(그대로 한 줄). 2초 간격
+    $p = Join-Path $Dir $name; $l = @($Header); $t = Get-Date '2026-12-09T10:00:00'
+    foreach ($r in $rows) {
+        if ($r -is [string]) { $l += $r; continue }
+        $t = $t.AddSeconds($(if ($r.Count -gt 5) { $r[5] } else { $Step }))
+        $l += ('{0}, 0, NVIDIA GeForce RTX 3060, {1}, {2}, {3}, 170.00, 1800, 2000, 12288, 40, P2, {4}, 4, {5}' -f $t.ToString('yyyy/MM/dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture), $r[0], $r[1], $r[2], $r[3], $r[4])
+    }
+    if ($Stop) { $l += '# STOP,2026-12-09T11:00:00' }
+    [IO.File]::WriteAllLines($p, [string[]]$l); return $p
+}
+It 'GPU 상시 기록 분석: 정상 기록 (최고·평균, 정상 종료)' {
+    $rows = (Rep 5 @(50, 10, '30.50', '0x0000000000000000', 16)) + (Rep 5 @(75, 98, '210.25', '0x0000000000000004', 16))
+    $a = Read-NvLogAnalysis (New-NvLogFile 'nv_ok.csv' $rows -Stop)
+    Assert-Eq $a.Rows 10 '줄 수'; Assert $a.Clean '정상 종료'; Assert-Eq $a.MaxTempC 75 '최고 온도'; Assert-Eq $a.MaxPowerW 210.25 '최고 전력'; Assert-Eq $a.AvgPowerW 120.4 '평균 전력'
+    Assert-Eq $a.Level 'ok' $a.Title; Assert ($a.Title -match '이상 없음') $a.Title; Assert-Eq $a.Gpus 1 'GPU 1장'; Assert-Eq $a.GpuName 'NVIDIA GeForce RTX 3060' '이름'
+    Assert-Eq @($a.Throttle).Count 0 '전력 제한(PWRCAP)은 정상'; Assert-Eq $a.Minutes 0.3 '18초'
+    Assert-Eq $a.Last.UtilPct 98 '마지막 상태'
+    $e = Read-NvLogAnalysis (New-NvLogFile 'nv_empty.csv' @()); Assert-Eq $e.Level 'info' '빈 기록'
+}
+It 'GPU 상시 기록 분석: GPU 끊김·하드웨어 감속·고온·PCIe 폭 감소·기록 공백' {
+    $lost = Read-NvLogAnalysis (New-NvLogFile 'nv_lost.csv' ((Rep 3 @(70, 99, 200, '0x0', 16)) + @('Unable to determine the device handle for GPU 00000000:01:00.0: GPU is lost.  Reboot the system to recover this GPU')))
+    Assert-Eq $lost.Level 'bad' 'GPU 끊김'; Assert-Eq $lost.Cause 'GPU_HW' '그래픽카드'; Assert-Eq $lost.GpuLost 1 '횟수'; Assert (-not $lost.Clean) '기록 끊김'
+    $slow = Read-NvLogAnalysis (New-NvLogFile 'nv_slow.csv' (Rep 3 @(70, 99, 200, '0x0000000000000008', 16)))
+    Assert-Eq $slow.Level 'warn' '감속'; Assert-Eq $slow.Cause 'PSU' '전원'; Assert-Eq ($slow.Throttle -join ',') 'HWSLOW' '원인 코드'
+    $hot = Read-NvLogAnalysis (New-NvLogFile 'nv_hot.csv' (Rep 40 @(91, 99, 200, '0x0', 16)))
+    Assert-Eq $hot.Cause 'THERMAL' '고온'; Assert ($hot.Notes -match '88 °C 이상 약 1 분') "고온 시간 $($hot.Notes -join '/')"
+    $pc = Read-NvLogAnalysis (New-NvLogFile 'nv_pcie.csv' ((Rep 3 @(60, 10, 50, '0x0', 16)) + (Rep 3 @(65, 95, 200, '0x0', 8))))
+    Assert $pc.PcieDrop 'PCIe 폭 감소'; Assert-Eq $pc.Level 'warn' '경고'; Assert-Eq $pc.Cause 'GPU_HW' '슬롯·그래픽카드'
+    $gap = Read-NvLogAnalysis (New-NvLogFile 'nv_gap.csv' ((Rep 3 @(50, 5, 30, '0x0', 16)) + @(, @(50, 5, 30, '0x0', 16, 120)) + (Rep 2 @(50, 5, 30, '0x0', 16))))
+    Assert-Eq $gap.Gaps 1 '공백 1번'
+    $old = Read-NvLogAnalysis (New-NvLogFile 'nv_old.csv' @('2026/12/09 10:00:02.000, 0, GTX 1060, 60, 50, 90.1, 1500, 1000, 6144', '2026/12/09 10:00:04.000, 0, GTX 1060, 61, 51, 91.2, 1500, 1000, 6144') -Header 'timestamp, index, name, temperature.gpu, utilization.gpu [%], power.draw [W], clocks.gr [MHz], memory.used [MiB], memory.total [MiB]')
+    Assert-Eq $old.MaxTempC 61 '항목이 적은 옛 드라이버 기록'; Assert-Eq $old.Level 'ok' '감속 항목 없어도 정상'
+    $two = Read-NvLogAnalysis (New-NvLogFile 'nv_two.csv' @('2026/12/09 10:00:02.000, 0, A, 60, 50, 90, 0x0, 1500, 1000, 6144, 30, P2, 0x0, 4, 16', '2026/12/09 10:00:02.000, 1, B, 80, 90, 250, 0x0, 1500, 1000, 6144, 30, P2, 0x0, 4, 16'))
+    Assert-Eq $two.Gpus 2 '두 장'; Assert-Eq $two.MaxTempC 80 '뜨거운 카드 기준'
+}
+It 'GPU 상시 기록: 꺼지는 순간까지 기록됐으면 원인 분석에 반영 (정상 종료·한참 뒤 꺼짐은 제외, 영어)' {
+    $a = Read-NvLogAnalysis (New-NvLogFile 'nv_cut.csv' (Rep 5 @(72, 99, 230, '0x0', 16)))
+    $sd = @([ordered]@{ T = '2026-12-09T10:05:00'; Code = '0x00000000'; PowerButton = $false; Sleep = $false })
+    Assert (Get-NvLogShutdownMatch $a $sd) '10:00 끝 → 10:05 꺼짐 기록'
+    Assert (-not (Get-NvLogShutdownMatch $a @([ordered]@{ T = '2026-12-09T13:00:00' }))) '3시간 뒤는 무관'
+    Assert (-not (Get-NvLogShutdownMatch $a @([ordered]@{ T = '2026-12-09T09:00:00' }))) '그 전 꺼짐은 무관'
+    $c = Read-NvLogAnalysis (New-NvLogFile 'nv_clean.csv' (Rep 5 @(72, 99, 230, '0x0', 16)) -Stop)
+    Assert (-not (Get-NvLogShutdownMatch $c $sd)) '정상 종료한 기록은 제외'
+    $d = New-Scenario @{ NvLogs = @($a); Shutdowns = $sd }
+    $dx = Get-Diagnosis -Data $d
+    $f = @(@($dx.Findings) | Where-Object { $_.Title -match 'GPU 상시 기록: 그래픽카드 고부하 중 갑자기 꺼짐' })
+    Assert-Eq $f.Count 1 "발견 사항: $(@($dx.Findings | ForEach-Object { $_.Title }) -join ' / ')"; Assert ($f[0].Detail -match '230 W') '마지막 전력'
+    Assert-Eq (Top $dx) 'PSU' '파워 1순위'
+    $h = New-HtmlReport -Data (RoundTrip $d) -Dx (Get-Diagnosis -Data (RoundTrip $d))
+    Assert ($h -match 'GPU 상시 기록 \(nvidia-smi\)') '보고서 표'; Assert ($h -match 'nv_cut\.csv') '파일 이름'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($f[0].Title, $f[0].Detail, $a.Title, $a.Detail, (Read-NvLogAnalysis (New-NvLogFile 'nv_en.csv' (Rep 40 @(91, 99, 200, '0x0000000000000008', 8)))).Detail)) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        $lost = Read-NvLogAnalysis (New-NvLogFile 'nv_en2.csv' (@('GPU is lost') + (Rep 3 @(91, 99, 200, '0x0', 16)) + @(, @(50, 5, 30, '0x0', 16, 120))))
+        foreach ($x in @($lost.Title, $lost.Detail)) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        $e = Tr (New-HtmlReport -Data $d -Dx $dx); Assert ($e -match 'GPU continuous log \(nvidia-smi\)') '영어 보고서 제목'
+    } finally { $script:UiLang = $old }
+}
+It 'GPU 상시 기록: USB·바탕화면에서 이 PC 기록만 찾고, 기록 상태·시작 명령 확인' {
+    $oldWd = $script:WorkDir; $oldR = $script:BlackboxSearchRoots
+    $usb = Join-Path $OutDir ('nvusb_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $script:WorkDir = Join-Path $OutDir ('wdn_' + [guid]::NewGuid().ToString('N'))
+        $dir = Join-Path $usb 'PCCheck_blackbox'; [void][IO.Directory]::CreateDirectory($dir)
+        foreach ($n in 'GAME-01', 'GAME-02') { [void](New-NvLogFile "PCCheck_nvlog_$($n)_20261209_100000.csv" (Rep 3 @(50, 5, 30, '0x0', 16)) -Dir $dir) }
+        $script:BlackboxSearchRoots = @($usb)
+        Assert-Eq (@(Find-NvLogFiles 30 -PcName 'GAME-01' | ForEach-Object { $_.File }) -join ',') 'PCCheck_nvlog_GAME-01_20261209_100000.csv' '이 PC 기록만'
+        Assert-Eq @(Find-BlackboxFiles 30 -PcName 'GAME-01').Count 0 '블랙박스 기록과 섞이지 않음'
+        Assert (-not (Test-BlackboxFileForPc 'PCCheck_nvlog_GAME-02_20261209_100000.csv' 'GAME-01')) '다른 PC 제외'
+        Assert (-not (Get-NvLogState).Running) '상태 파일 없으면 기록 중 아님'
+        [void][IO.Directory]::CreateDirectory($script:WorkDir)
+        [IO.File]::WriteAllText((Get-NvLogStatePath), (ConvertTo-Json ([ordered]@{ Pid = $PID; Path = 'x.csv'; Start = (Format-T (Get-Date)) })))
+        $s = Get-NvLogState; Assert (-not $s.Running) 'nvidia-smi 가 아닌 프로그램은 기록 중으로 보지 않음'; Assert-Eq $s.Path 'x.csv' '경로'
+        [IO.File]::WriteAllText((Get-NvLogStatePath), 'broken'); Assert (-not (Get-NvLogState).Running) '깨진 상태 파일'
+        Resume-NvLogIfEnabled   # 켜 둔 적 없으면 아무것도 안 함 (예외 없음)
+    } finally { $script:WorkDir = $oldWd; $script:BlackboxSearchRoots = $oldR }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match '--format=csv,nounits -l \$IntervalSec -f') 'nvidia-smi 로깅 명령'
+    Assert ($src -match 'if \(-not \$SmokeTest\) \{ \$script:NvResumeJob = Start-NvLogResumeJob \}') '화면을 열 때 이어서 기록 — 화면과 따로 (화면 시험 제외)'
+    Assert-Eq $script:NvLogFieldSets.Count 3 '드라이버 버전별 항목 목록'; Assert ($script:NvLogFieldSets[1] -match 'clocks_throttle_reasons') '옛 드라이버용'
+}
+It 'GPU 상시 기록 분석: 하루치(4만 줄)도 빠르게' {
+    $p = Join-Path $OutDir 'nv_long.csv'; $sb = New-Object System.Text.StringBuilder; [void]$sb.AppendLine($script:NvHdr); $t = Get-Date '2026-12-09T00:00:00'
+    for ($i = 0; $i -lt 40000; $i++) { [void]$sb.AppendLine(('{0}, 0, RTX, 60, 50, 150.5, 170, 1800, 2000, 12288, 40, P2, 0x0000000000000000, 4, 16' -f $t.AddSeconds($i * 2).ToString('yyyy/MM/dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture))) }
+    [IO.File]::WriteAllText($p, $sb.ToString())
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $a = Read-NvLogAnalysis $p; $sw.Stop()
+    Assert-Eq $a.Rows 40000 '줄 수'; Assert ($sw.Elapsed.TotalSeconds -lt 60) "분석 시간 $([int]$sw.Elapsed.TotalSeconds)초"
+    Write-Host "      (4만 줄 분석 $([math]::Round($sw.Elapsed.TotalSeconds, 1))초)"
+}
+function New-NvMultiFile([string]$name, [int]$gpus, [int]$samples, [double]$temp) {
+    # GPU 여러 장: 같은 시각에 GPU 마다 한 줄씩 (nvidia-smi 와 같게)
+    $p = Join-Path $OutDir $name; $l = @($script:NvHdr); $t = Get-Date '2026-12-09T10:00:00'
+    for ($s = 0; $s -lt $samples; $s++) { $t = $t.AddSeconds(2); for ($g = 0; $g -lt $gpus; $g++) { $l += ('{0}, {1}, RTX, {2}, 90, 200, 300.00, 1800, 2000, 12288, 40, P2, 0x0, 4, 16' -f $t.ToString('yyyy/MM/dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture), $g, $temp) } }
+    [IO.File]::WriteAllLines($p, [string[]]$l); return $p
+}
+It 'GPU 상시 기록 분석: nvidia-smi 가 쓰는 중인 파일도 읽음 (반쯤 쓴 마지막 줄은 건너뜀)' {
+    $p = New-NvLogFile 'nv_live.csv' (Rep 3 @(60, 50, 100, '0x0', 16))
+    $w = New-Object IO.FileStream($p, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)   # nvidia-smi -f 처럼 쓰기로 열어 둔 상태
+    try {
+        $b = [Text.Encoding]::ASCII.GetBytes('2026/12/09 10:00:08.000, 0, NVI'); $w.Write($b, 0, $b.Length); $w.Flush()
+        $a = Read-NvLogAnalysis $p
+        Assert-Eq $a.Rows 3 '쓰는 중이어도 읽힘'; Assert-Eq $a.MaxTempC 60 '값'; Assert (-not $a.Clean) '아직 중지 안 함'
+    } finally { $w.Dispose() }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match '\[IO\.FileShare\]::ReadWrite -bor \[IO\.FileShare\]::Delete') '쓰기 공유로 열기'
+    Assert ($src -notmatch '\[IO\.File\]::ReadLines\(\$Path\)') 'File.ReadLines (쓰기 공유 안 함) 사용 안 함'
+}
+It "GPU 상시 기록 분석: 센서 하나의 '[Unknown Error]' 는 GPU 끊김이 아님, 끊김만 있는 기록은 '끊김'" {
+    $u = Read-NvLogAnalysis (New-NvLogFile 'nv_unk.csv' ((Rep 3 @(60, 50, 100, '0x0', 16)) + @('2026/12/09 10:00:08.000, 0, NVIDIA GeForce RTX 3060, 61, 50, [Unknown Error], 170.00, 1800, 2000, 12288, [Unknown Error], P2, 0x0, 4, 16')))
+    Assert-Eq $u.GpuLost 0 '끊김 아님'; Assert-Eq $u.Level 'ok' $u.Title; Assert-Eq $u.Rows 4 '줄은 그대로 셈'; Assert-Eq $u.MaxTempC 61 '다른 값은 읽음'; Assert-Eq $u.MaxPowerW 100 '못 읽은 전력은 건너뜀'
+    $only = Read-NvLogAnalysis (New-NvLogFile 'nv_lostonly.csv' @('Unable to determine the device handle for GPU 00000000:01:00.0: Unknown Error'))
+    Assert-Eq $only.Rows 0 '측정 줄 없음'; Assert-Eq $only.Level 'bad' '빈 기록이 아니라 끊김'; Assert-Eq $only.Cause 'GPU_HW' '그래픽카드'
+    $f = Read-NvLogAnalysis (New-NvLogFile 'nv_lostfield.csv' ((Rep 2 @(60, 50, 100, '0x0', 16)) + @('2026/12/09 10:00:06.000, 0, [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost], [GPU is lost]')))
+    Assert-Eq $f.GpuLost 1 "'[GPU is lost]' 값은 끊김"; Assert-Eq $f.Rows 2 '측정 줄에는 안 넣음'
+}
+It 'GPU 상시 기록 분석: 과열 때 함께 켜지는 HWSLOW 는 전원 문제로 보지 않고, 한 번 순간 신호는 무시' {
+    $th = Read-NvLogAnalysis (New-NvLogFile 'nv_hwtherm.csv' (Rep 5 @(91, 99, 200, '0x0000000000000048', 16)))
+    Assert-Eq $th.Cause 'THERMAL' "HWSLOW+HWTHERM 은 과열: $($th.Title)"
+    $th2 = Read-NvLogAnalysis (New-NvLogFile 'nv_hwtherm2.csv' (Rep 5 @(86, 99, 200, '0x0000000000000048', 16)))
+    Assert-Eq $th2.Cause 'THERMAL' "90 °C 아래여도 하드웨어 온도 감속이 이어지면 과열: $($th2.Title)"
+    $one = Read-NvLogAnalysis (New-NvLogFile 'nv_hwone.csv' ((Rep 20 @(60, 40, 100, '0x0', 16)) + @(, @(60, 40, 100, '0x0000000000000008', 16))))
+    Assert-Eq $one.Level 'ok' "한 번 순간 감속(클럭 변경 등)은 정상: $($one.Title)"; Assert ($one.Notes -match '하드웨어 감속 신호') '참고로는 남김'
+    $pb = Read-NvLogAnalysis (New-NvLogFile 'nv_pbrake.csv' ((Rep 5 @(60, 90, 150, '0x0', 16)) + (Rep 2 @(60, 90, 150, '0x0000000000000088', 16))))
+    Assert-Eq $pb.Cause 'PSU' "전원 브레이크 신호: $($pb.Title)"
+}
+It 'GPU 상시 기록 분석: 절전 공백만 있으면 이상 없음 (길이는 공백 빼고), GPU 여러 장은 시각 기준' {
+    $gap = Read-NvLogAnalysis (New-NvLogFile 'nv_gap2.csv' ((Rep 3 @(50, 5, 30, '0x0', 16)) + @(, @(50, 5, 30, '0x0', 16, 3600)) + (Rep 2 @(50, 5, 30, '0x0', 16))))
+    Assert-Eq $gap.Gaps 1 '공백 1번'; Assert-Eq $gap.Level 'ok' "절전 공백은 경고 아님: $($gap.Title)"; Assert ($gap.Title -match '이상 없음') $gap.Title
+    Assert-Eq $gap.Minutes 0.2 '공백(1시간)은 기록 길이에서 뺌'; Assert-Eq $gap.GapMin 60 '공백 길이'; Assert ($gap.Detail -match '기록 공백 1 번') '참고로 남김'
+    $d = New-Scenario @{ NvLogs = @($gap) }
+    Assert (-not @(@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match 'GPU 상시' -and $_.Level -ne 'info' }).Count) '진단 점수에 반영 안 함'
+    $two = Read-NvLogAnalysis (New-NvMultiFile 'nv_two_hot.csv' 2 30 90)
+    Assert-Eq $two.Gpus 2 '두 장'; Assert-Eq $two.HotSec 60 '고온 시간은 시각 기준 (두 장이어도 30번 × 2초)'; Assert-Eq $two.Minutes 1 '길이'
+    $three = Read-NvLogAnalysis (New-NvMultiFile 'nv_three.csv' 3 31 89)
+    Assert-Eq $three.HotSec 62 '세 장이어도 측정 간격 2초'; Assert-Eq $three.Rows 93 '줄 수'; Assert-Eq $three.Gaps 0 '공백 없음'
+}
+It 'GPU 상시 기록: 블루스크린·절전·전원 버튼 꺼짐은 파워 문제로 보지 않음' {
+    $a = Read-NvLogAnalysis (New-NvLogFile 'nv_cut3.csv' (Rep 5 @(72, 99, 230, '0x0', 16)))
+    Assert (-not (Get-NvLogShutdownMatch $a @([ordered]@{ T = '2026-12-09T10:05:00'; Code = '0x116'; PowerButton = $false; Sleep = $false }))) '블루스크린 (코드 있음) 은 따로'
+    Assert (-not (Get-NvLogShutdownMatch $a @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $false; Sleep = $true }))) '절전 중 꺼짐은 따로'
+    $pbs = @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $true; Sleep = $false })
+    Assert (Get-NvLogShutdownMatch $a $pbs) '전원 버튼 꺼짐은 찾되'
+    $dx = Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($a); Shutdowns = $pbs })
+    Assert (-not @(@($dx.Findings) | Where-Object { $_.Title -match 'GPU 상시 기록: .*갑자기 꺼짐' }).Count) '갑자기 꺼짐(파워)으로 보지 않음'
+    $f = @(@($dx.Findings) | Where-Object { $_.Title -eq 'GPU 상시 기록: 멈춘 뒤 전원 버튼으로 끈 기록' }); Assert-Eq $f.Count 1 '멈춤 후 강제 종료로 안내'; Assert-Eq $f[0].Level 'info' '참고'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in @($f[0].Title, $f[0].Detail)) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
+It 'GPU 상시 기록: 꺼짐 하나에는 꺼지기 직전 기록 하나만 (사이에 다른 기록·정상 종료가 있으면 제외, 기록 중인 파일 제외)' {
+    $a = Read-NvLogAnalysis (New-NvLogFile 'nv_cut4.csv' (Rep 5 @(72, 99, 230, '0x0', 16)))
+    $b = [ordered]@{ File = 'nv_later.csv'; Start = '2026-12-09T10:02:00'; End = '2026-12-09T10:03:00'; Clean = $false; Level = 'ok'; Title = 'GPU 상시 기록: 1 분 동안 이상 없음'; Last = [ordered]@{ TempC = 50; PowerW = 40; UtilPct = 5 }; MaxPowerW = 60; LimitW = 170 }
+    $sd = @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $false; Sleep = $false })
+    Assert (-not (Get-NvLogShutdownMatch $a $sd @($a, $b))) '그 뒤 다른 기록이 있으면 이 기록은 꺼지기 직전 기록이 아님'
+    Assert (Get-NvLogShutdownMatch $b $sd @($a, $b)) '마지막 기록만'
+    Assert (-not (Get-NvLogShutdownMatch $a $sd @($a) @([ordered]@{ T = '2026-12-09T10:01:00' }))) '그 사이 정상 종료(6006)가 있으면 재부팅으로 끝난 기록'
+    $r = [ordered]@{}; foreach ($k in $a.Keys) { $r[$k] = $a[$k] }; $r.Recording = $true
+    Assert (-not (Get-NvLogShutdownMatch $r $sd @($r))) '지금 기록 중인 파일은 끊긴 것이 아님'
+    Assert-Eq (Get-NvLogEndText $r) '지금 기록 중' '기록 중 표시'; Assert-Eq (Get-NvLogEndText $a) '기록 끊김' '끊김 표시'
+    $dx = Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($a, $b); Shutdowns = $sd })
+    $f = @(@($dx.Findings) | Where-Object { $_.Title -match 'GPU 상시 기록: .*갑자기 꺼짐' })
+    Assert-Eq $f.Count 1 "꺼짐 1번 = 발견 1건: $(@($f | ForEach-Object { $_.Title }) -join ' / ')"
+    Assert ($f[0].Title -match '낮은 부하') "전력 제한값 대비 낮은 전력(40/170 W)은 낮은 부하: $($f[0].Title)"
+    $h = Tr (New-HtmlReport -Data (New-Scenario @{ NvLogs = @($r) }) -Dx (Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($r) })))
+    Assert ($h -match '지금 기록 중') '보고서 표에 기록 중'
+    $old = $script:UiLang; $script:UiLang = 'en'; try { Assert-Eq (Tr '지금 기록 중') 'recording now' '영어' } finally { $script:UiLang = $old }
+    Assert ((New-EmptyData).Contains('CleanShutdowns')) '정상 종료 기록 수집'
+}
+It 'GPU 상시 기록: 고부하 판정은 카드 전력 제한값 기준 (내내 한가하던 기록은 낮은 부하)' {
+    $idle = Read-NvLogAnalysis (New-NvLogFile 'nv_idle.csv' (Rep 5 @(45, 8, 40, '0x0', 16)))
+    Assert-Eq $idle.LimitW 170 '전력 제한값 읽음'
+    $dx = Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($idle); Shutdowns = @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $false; Sleep = $false }) })
+    Assert (@(@($dx.Findings) | Where-Object { $_.Title -eq 'GPU 상시 기록: 낮은 부하에서 갑자기 꺼짐' }).Count) "내내 40 W 이던 기록: $(@($dx.Findings | ForEach-Object { $_.Title }) -join ' / ')"
+    $hv = Read-NvLogAnalysis (New-NvLogFile 'nv_heavy.csv' (Rep 5 @(70, 40, 150, '0x0', 16)))
+    $dx2 = Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($hv); Shutdowns = @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $false; Sleep = $false }) })
+    Assert (@(@($dx2.Findings) | Where-Object { $_.Title -match '고부하 중 갑자기 꺼짐' }).Count) '사용률이 낮아도 제한값의 75% 이상 전력이면 고부하'
+}
+It 'GPU 상시 기록: nvidia-smi 는 시간 제한을 두고 실행, 항목 시험·이어서 기록 설정' {
+    if ($env:OS -eq 'Windows_NT') { $ok = @("$env:SystemRoot\System32\cmd.exe", '/c "echo nvok& exit 3"'); $slow = @("$env:SystemRoot\System32\ping.exe", '-n 30 127.0.0.1') }
+    else { $ok = @('/bin/sh', '-c "echo nvok; exit 3"'); $slow = @('/bin/sleep', '30') }
+    $r = Invoke-NvSmiQuery $ok[0] $ok[1] 60000
+    Assert (-not $r.TimedOut) '제때 끝남'; Assert-Eq $r.ExitCode 3 '종료 코드'; Assert ($r.Out -match 'nvok') "출력: $($r.Out)"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $r2 = Invoke-NvSmiQuery $slow[0] $slow[1] 1500; $sw.Stop()
+    Assert $r2.TimedOut '응답 없으면 끝냄'; Assert ($sw.Elapsed.TotalSeconds -lt 15) "기다린 시간 $([int]$sw.Elapsed.TotalSeconds)초"
+    $orig = ${function:Invoke-NvSmiQuery}
+    try {
+        Set-Item function:script:Invoke-NvSmiQuery { param($Nv, $Arguments, $TimeoutMs) if ($Arguments -match 'clocks_event_reasons') { [pscustomobject]@{ TimedOut = $false; ExitCode = 2; Out = 'Field "clocks_event_reasons.active" is not a valid field to query.' } } else { [pscustomobject]@{ TimedOut = $false; ExitCode = 0; Out = '2026/12/09 10:00:00.000, 0, RTX' } } }
+        Assert-Eq (Get-NvLogFieldSet 'nv.exe') $script:NvLogFieldSets[1] '옛 드라이버는 다음 목록'
+        Set-Item function:script:Invoke-NvSmiQuery { param($Nv, $Arguments, $TimeoutMs) [pscustomobject]@{ TimedOut = $true; ExitCode = -1; Out = '' } }
+        $err = ''; try { [void](Get-NvLogFieldSet 'nv.exe') } catch { $err = $_.Exception.Message }; Assert ($err -match '응답하지 않습니다') "멈춘 드라이버: $err"
+        Set-Item function:script:Invoke-NvSmiQuery { param($Nv, $Arguments, $TimeoutMs) [pscustomobject]@{ TimedOut = $false; ExitCode = 9; Out = 'No devices were found' } }
+        $err = ''; try { [void](Get-NvLogFieldSet 'nv.exe') } catch { $err = $_.Exception.Message }; Assert ($err -match '읽지 못했습니다') "모두 실패하면 시작 안 함: $err"
+    } finally { Set-Item function:script:Invoke-NvSmiQuery $orig }
+    Assert-Eq (ConvertFrom-NvLogAuto 'E:\PCCheck_blackbox').Dir 'E:\PCCheck_blackbox' '옛 형식 (폴더 한 줄)'
+    $j = ConvertFrom-NvLogAuto (ConvertTo-Json ([ordered]@{ Dir = 'E:\x'; FieldSet = $script:NvLogFieldSets[2] }) -Compress); Assert-Eq $j.Dir 'E:\x' '새 형식'; Assert-Eq $j.FieldSet $script:NvLogFieldSets[2] '항목 기억'
+    Assert-Eq (ConvertFrom-NvLogAuto '{"Dir":"E:\\x","FieldSet":"timestamp\" & calc"}').FieldSet '' '모르는 항목 목록은 쓰지 않음 (명령줄에 들어가므로)'
+    $oldWd = $script:WorkDir; $oldR = $script:BlackboxSearchRoots
+    $usb = Join-Path $OutDir ('nvauto_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $script:WorkDir = Join-Path $OutDir ('wda_' + [guid]::NewGuid().ToString('N'))
+        $script:BlackboxSearchRoots = @($usb)
+        Assert-Eq (Get-NvLogAutoConfig) $null '켜 둔 적 없음'
+        $dir = Join-Path $usb 'PCCheck_blackbox'; [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir (Get-NvLogMarkerName)), (ConvertTo-Json ([ordered]@{ Dir = 'Z:\old'; FieldSet = $script:NvLogFieldSets[0] }) -Compress))
+        $c = Get-NvLogAutoConfig
+        Assert-Eq $c.Dir $dir '작업 폴더가 지워진 노하드 PC: USB 표시 파일로 (찾은 곳에)'; Assert-Eq $c.FieldSet $script:NvLogFieldSets[0] '항목'
+        [void][IO.Directory]::CreateDirectory($script:WorkDir); [IO.File]::WriteAllText((Get-NvLogAutoPath), 'D:\local')
+        Assert-Eq (Get-NvLogAutoConfig).Dir 'D:\local' '작업 폴더 설정이 먼저'
+    } finally { $script:WorkDir = $oldWd; $script:BlackboxSearchRoots = $oldR }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match "(?s)WaitForExit\(1500\).*?WriteAllText\(\(Get-NvLogStatePath\)") '바로 끝난 nvidia-smi 는 기록 중으로 저장하지 않음'
+    Assert ($src -match "New-Object Threading\.Mutex\(\`$false, 'Local\\PCCheck_nvlog'\)") '두 번 열어도 기록 하나'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @('nvidia-smi 가 응답하지 않습니다 (그래픽 드라이버 멈춤). 재부팅한 뒤 다시 시도하세요.', 'nvidia-smi 가 그래픽카드 정보를 읽지 못했습니다.', 'GPU 상시 기록을 시작하는 중입니다. 잠시 후 다시 시도하세요.', 'nvidia-smi 가 바로 종료되었습니다 (코드 1).', 'GPU 상시 기록: 부하 중 PCIe 연결 폭 줄어듦')) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
     } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })

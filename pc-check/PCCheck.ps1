@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.10.0'
+$script:AppVersion = '2.11.0'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -244,7 +244,7 @@ function New-EmptyData {
         Gpus = @(); NvSmi = @(); Dimms = @(); Batteries = @()
         Shutdowns = @(); Unexpected = @(); BugChecks = @(); Dumps = @()
         GpuEvents = @(); Whea = @(); DiskEvents = @(); Disks = @(); MemDiag = @()
-        DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @()
+        DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @(); NvLogs = @()
 
         Errors = @()
     }
@@ -539,6 +539,7 @@ function Invoke-Collect {
             })
         } }
         @{ Name = '블랙박스 기록';            Run = { $D.Blackbox = @(Find-BlackboxFiles $Days) } }
+        @{ Name = 'GPU 상시 기록';            Run = { $D.NvLogs = @(Find-NvLogFiles $Days) } }
         @{ Name = 'Windows 안정성 지수';      Run = {
             # 신뢰성 모니터의 시스템 안정성 지수 (1~10, 읽기 전용). 수집 작업이 꺼진 PC 에서는 비어 있음
             $since = [Management.ManagementDateTimeConverter]::ToDmtfDateTime((Get-Date).AddDays(-$Days))
@@ -1195,6 +1196,24 @@ function Get-Diagnosis {
             & $find 'warn' $(if ($cz) { $cz } else { 'META' }) $tt $bbDet 8
         } elseif ($tt) { & $find 'info' 'META' $tt ([string](Get-Prop $bb 'Detail')) 0 }
     }
+    # ---- GPU 상시 기록 (nvidia-smi) — 평소 사용 중 기록. '# STOP' 없이 끝나고 곧 '갑자기 꺼짐'이 있으면 꺼지는 순간의 그래픽카드 상태가 남은 것
+    foreach ($nl in @(Get-Arr (Get-Prop $Data 'NvLogs'))) {
+        $lvl = [string](Get-Prop $nl 'Level'); $cz = [string](Get-Prop $nl 'Cause'); $tt = [string](Get-Prop $nl 'Title'); $dt = [string](Get-Prop $nl 'Detail')
+        if ($cz -and -not $script:Causes.Contains($cz)) { $cz = '' }
+        $sd = Get-NvLogShutdownMatch $nl (Get-Prop $Data 'Shutdowns')
+        if ($sd) {
+            $ls = Get-Prop $nl 'Last'; $lt = Get-Num (Get-Prop $ls 'TempC'); $lp = Get-Num (Get-Prop $ls 'PowerW'); $lu = Get-Num (Get-Prop $ls 'UtilPct'); $mp = Get-Num (Get-Prop $nl 'MaxPowerW')
+            $st = "마지막 기록 $(([string](Get-Prop $nl 'End')).Replace('T', ' ')) · GPU $(if ($null -ne $lt) { "$lt °C" } else { '-' }) · $(if ($null -ne $lp) { "$lp W" } else { '-' }) · 사용률 $(if ($null -ne $lu) { "$lu%" } else { '-' })"
+            if ($null -ne $lt -and $lt -ge 88) { $c2 = 'THERMAL'; $t2 = 'GPU 상시 기록: 고온 상태에서 갑자기 꺼짐 (과열 의심)' }
+            elseif (($null -ne $lu -and $lu -ge 70) -or ($null -ne $lp -and $null -ne $mp -and $mp -gt 0 -and $lp -ge 0.8 * $mp)) { $c2 = 'PSU'; $t2 = 'GPU 상시 기록: 그래픽카드 고부하 중 갑자기 꺼짐 (파워 의심)' }
+            else { $c2 = 'PSU'; $t2 = 'GPU 상시 기록: 낮은 부하에서 갑자기 꺼짐' }
+            & $add $c2 30 $t2
+            & $find 'bad' $c2 $t2 "$st. 기록이 꺼지는 순간까지 이어졌습니다. 고부하에서 꺼졌다면 파워 용량·노후, 고온이면 쿨링을 먼저 점검하세요." 15
+        }
+        if ($lvl -eq 'bad') { if ($cz) { & $add $cz 30 $tt }; & $find 'bad' $(if ($cz) { $cz } else { 'META' }) $tt $dt 12 }
+        elseif ($lvl -eq 'warn') { if ($cz) { & $add $cz 12 $tt }; & $find 'warn' $(if ($cz) { $cz } else { 'META' }) $tt $dt 5 }
+        elseif ($tt -and -not $sd) { & $find 'info' 'META' $tt $dt 0 }
+    }
     $errs = @(Get-Arr (Get-Prop $Data 'Errors'))
     if (-not (Get-Prop $meta 'IsAdmin')) { & $find 'info' 'META' '관리자 권한 없이 실행됨' '일부 기록(덤프 파일 등)을 읽지 못했을 수 있습니다. 원클릭검사.bat 으로 실행하세요.' 0 }
     if ($errs.Count) { & $find 'info' 'META' "일부 항목 수집 실패 $($errs.Count) 건" (($errs | ForEach-Object { "$(Get-Prop $_ 'Step'): $(Get-Prop $_ 'Msg')" }) -join ' / ') 0 }
@@ -1641,6 +1660,7 @@ $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','
 $(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고온도','마모','읽기오류','쓰기오류','사용시간(h)'))
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
 $(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
+$(if (@(Get-Arr (Get-Prop $Data 'NvLogs')).Count) { '<details class="sec"><summary>GPU 상시 기록 (nvidia-smi)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'NvLogs')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Clean') { '정상 종료' } else { '기록 끊김' }); G = $(if ($null -ne (Get-Prop $_ 'MaxTempC')) { "$(Get-Prop $_ 'MaxTempC') °C" } else { '-' }); P = $(if ($null -ne (Get-Prop $_ 'MaxPowerW')) { "$(Get-Prop $_ 'MaxPowerW') W" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','P','V') @('파일','시작','길이','끝','GPU 최고','최고 전력','판정')) + "<p class='sub'>$(HtmlEnc '기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.')</p></div></details>" })
 <details class="sec"><summary>그래픽 드라이버 설치 이력 · 자주 충돌한 프로그램</summary><div>
 $(ConvertTo-HtmlTable (Get-Prop $Data 'DriverInstalls') @('T','Msg') @('시간','내용') '기간 내 설치 기록 없음')
 <h4>자주 충돌한 프로그램</h4>$(ConvertTo-HtmlTable (Get-Prop $Data 'AppCrashes') @('App','Count') @('프로그램','횟수'))</div></details>
@@ -2097,6 +2117,183 @@ function ConvertTo-MonitorCsvLine($Sample) {
     # 온도 모니터 기록 한 줄 (HWiNFO 로깅처럼 — 엑셀로 열어 그래프를 그릴 수 있게, 소수점은 항상 '.')
     return (@($script:MonitorCsvCols.Split(',') | ForEach-Object { ConvertTo-CsvField $Sample[$_] }) -join ',')
 }
+# =====================================================================
+#  GPU 상시 기록 (nvidia-smi 로깅) — PCCheck 를 닫아도 nvidia-smi 가 따로 돌며 2초마다 기록, 검사할 때 자동 분석
+#   기록 파일: <USB 또는 바탕화면>\PCCheck_blackbox\PCCheck_nvlog_<PC>_<날짜>_<시각>.csv (nvidia-smi 의 CSV 그대로)
+#   읽기 전용 조회만 함 (드라이버·설정 변경 없음). 중지하면 파일 끝에 '# STOP' 을 남겨 '정상 종료'와 '갑자기 끊김'을 구분
+# =====================================================================
+$script:NvLogFieldSets = @(
+    'timestamp,index,name,temperature.gpu,utilization.gpu,power.draw,enforced.power.limit,clocks.gr,memory.used,memory.total,fan.speed,pstate,clocks_event_reasons.active,pcie.link.gen.current,pcie.link.width.current'
+    'timestamp,index,name,temperature.gpu,utilization.gpu,power.draw,enforced.power.limit,clocks.gr,memory.used,memory.total,fan.speed,pstate,clocks_throttle_reasons.active,pcie.link.gen.current,pcie.link.width.current'
+    'timestamp,index,name,temperature.gpu,utilization.gpu,power.draw,clocks.gr,memory.used,memory.total'
+)
+function Find-NvidiaSmi {
+    foreach ($c in @("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe")) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+    return ''
+}
+function Get-NvLogFieldSet([string]$Nv) {
+    # 드라이버 버전에 따라 없는 항목이 있으면 nvidia-smi 가 통째로 실패하므로 한 번 시험해 보고 되는 목록을 고름
+    foreach ($fs in $script:NvLogFieldSets) {
+        try {
+            $o = @(& $Nv "--query-gpu=$fs" '--format=csv,noheader' 2>&1) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and $o -notmatch '(?i)not a valid field|invalid') { return $fs }
+        } catch {}
+    }
+    return $script:NvLogFieldSets[-1]
+}
+function Get-NvLogStatePath { return (Join-Path $script:WorkDir 'nvlog-state.json') }
+function Get-NvLogAutoPath { return (Join-Path $script:WorkDir 'nvlog-auto.txt') }
+function Get-NvLogState {
+    # 지금 상시 기록 중인지 (기록한 nvidia-smi 가 아직 살아 있는지 — 재부팅 뒤 같은 번호의 다른 프로그램과 헷갈리지 않게 시작 시각도 비교)
+    $p = Get-NvLogStatePath
+    $r = [pscustomobject]@{ Running = $false; Pid = 0; Path = ''; Start = '' }
+    if (-not (Test-Path -LiteralPath $p)) { return $r }
+    try { $j = ConvertFrom-Json ([IO.File]::ReadAllText($p)) } catch { return $r }
+    $r.Pid = [int]$j.Pid; $r.Path = [string]$j.Path; $r.Start = [string]$j.Start
+    try {
+        $pr = Get-Process -Id $r.Pid -ErrorAction Stop
+        $st = ConvertTo-Date $r.Start
+        $r.Running = ($pr.ProcessName -eq 'nvidia-smi' -and ($null -eq $st -or [math]::Abs(($pr.StartTime - $st).TotalSeconds) -lt 30))
+    } catch {}
+    return $r
+}
+function Start-NvLog([string]$Dir, [int]$IntervalSec = 2) {
+    $nv = Find-NvidiaSmi; if (-not $nv) { throw 'NVIDIA 그래픽카드 도구(nvidia-smi)를 찾지 못했습니다.' }
+    $cur = Get-NvLogState; if ($cur.Running) { return $cur }
+    if (-not $Dir) { $Dir = (Get-BlackboxDefaultDir).Dir }
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    Add-BlackboxDirMemory $Dir
+    $pcName = $(if ($script:HideName) { Get-AnonName $env:COMPUTERNAME } else { $env:COMPUTERNAME })
+    $path = Join-Path $Dir ("PCCheck_nvlog_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
+    $fs = Get-NvLogFieldSet $nv
+    $pr = Start-Process -FilePath $nv -ArgumentList "--query-gpu=$fs --format=csv,nounits -l $IntervalSec -f `"$path`"" -WindowStyle Hidden -PassThru
+    New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
+    $st = [ordered]@{ Pid = $pr.Id; Path = $path; Start = (Format-T $pr.StartTime) }
+    [IO.File]::WriteAllText((Get-NvLogStatePath), (ConvertTo-Json $st))
+    [IO.File]::WriteAllText((Get-NvLogAutoPath), $Dir)   # 다음에 프로그램을 열 때 (재부팅 뒤) 다시 이어서 기록
+    return (Get-NvLogState)
+}
+function Stop-NvLog {
+    $s = Get-NvLogState
+    if ($s.Running) {
+        try { Stop-Process -Id $s.Pid -Force -ErrorAction Stop; Wait-Process -Id $s.Pid -Timeout 5 -ErrorAction SilentlyContinue } catch { Write-PCLog "nvlog stop: $($_.Exception.Message)" }
+    }
+    if ($s.Path -and (Test-Path -LiteralPath $s.Path)) {
+        for ($i = 0; $i -lt 5; $i++) { try { Write-DurableLine $s.Path "# STOP,$(Format-T (Get-Date))"; break } catch { Start-Sleep -Milliseconds 300 } }
+    }
+    foreach ($p in (Get-NvLogStatePath), (Get-NvLogAutoPath)) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+}
+function Resume-NvLogIfEnabled {
+    # 상시 기록을 켜 둔 PC 는 프로그램을 열 때(재부팅 뒤 등) 자동으로 다시 기록
+    try {
+        $a = Get-NvLogAutoPath
+        if (-not (Test-Path -LiteralPath $a) -or (Get-NvLogState).Running -or -not (Find-NvidiaSmi)) { return }
+        $dir = ([IO.File]::ReadAllText($a)).Trim()
+        if (-not $dir -or -not (Test-Path -LiteralPath (Split-Path $dir -Parent))) { $dir = '' }   # USB 를 뺐으면 기본 위치
+        [void](Start-NvLog $dir)
+    } catch { Write-PCLog "nvlog resume: $($_.Exception.Message)" }
+}
+function Read-NvLogAnalysis([string]$Path) {
+    # nvidia-smi 상시 기록 분석 (순수 함수): 최고 온도·전력, 감속 원인, GPU 끊김, 기록 공백, 마지막 상태
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $num = { param($x) $d = 0.0; if ([double]::TryParse(([string]$x).Trim(), [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { $d } else { $null } }
+    $cols = @(); $ix = @{}; $rows = New-Object System.Collections.Generic.List[object]; $clean = $false; $lost = 0
+    foreach ($l in [IO.File]::ReadLines($Path)) {
+        if (-not $l) { continue }
+        if ($l.StartsWith('# STOP')) { $clean = $true; continue }
+        if ($l -match '(?i)GPU is lost|Unable to determine the device handle|Unknown Error') { $lost++ }
+        if ($l -match '^(?i)\s*timestamp\s*,') {
+            $cols = @($l -split ',' | ForEach-Object { ($_ -replace '\[.*?\]', '').Trim().ToLowerInvariant() }); $ix = @{}
+            for ($i = 0; $i -lt $cols.Count; $i++) { $ix[$cols[$i]] = $i }
+            continue
+        }
+        if (-not $cols.Count -or $l.StartsWith('#')) { continue }
+        $v = $l -split ','; if ($v.Count -lt $cols.Count) { continue }
+        $t = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($v[0].Trim(), [string[]]@('yyyy/MM/dd HH:mm:ss.fff', 'yyyy/MM/dd HH:mm:ss'), $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
+        $rows.Add(@{ T = $t; V = $v })
+    }
+    $res = [ordered]@{ File = [IO.Path]::GetFileName($Path); Rows = $rows.Count; Clean = $clean; Start = $null; End = $null; Minutes = 0; Gpus = 0; GpuName = ''
+        MaxTempC = $null; MaxPowerW = $null; AvgPowerW = $null; MaxUtilPct = $null; MaxMemMB = $null; MemTotalMB = $null; MaxFanPct = $null; HotSec = 0
+        Throttle = @(); GpuLost = $lost; Gaps = 0; PcieDrop = $false; Last = $null; Level = 'ok'; Cause = ''; Title = ''; Detail = ''; Notes = @() }
+    if ($rows.Count -eq 0) { $res.Title = 'GPU 상시 기록이 비어 있음'; $res.Level = 'info'; return $res }
+    $col = { param($r, $name) if ($ix.ContainsKey($name)) { & $num $r.V[$ix[$name]] } else { $null } }
+    $thrCol = $(if ($ix.ContainsKey('clocks_event_reasons.active')) { 'clocks_event_reasons.active' } else { 'clocks_throttle_reasons.active' })
+    $thr = @{}; $gpus = @{}; $sumP = 0.0; $nP = 0; $maxWidth = @{}; $prev = $null; $interval = 2.0
+    if ($rows.Count -ge 3) { $interval = [math]::Max(1.0, ($rows[2].T - $rows[1].T).TotalSeconds) }
+    foreach ($r in $rows) {
+        $g = $(if ($ix.ContainsKey('index')) { $r.V[$ix['index']].Trim() } else { '0' }); $gpus[$g] = 1
+        if (-not $res.GpuName -and $ix.ContainsKey('name')) { $res.GpuName = $r.V[$ix['name']].Trim() }
+        $tc = & $col $r 'temperature.gpu'; $pw = & $col $r 'power.draw'; $ut = & $col $r 'utilization.gpu'; $mm = & $col $r 'memory.used'; $mt = & $col $r 'memory.total'; $fn = & $col $r 'fan.speed'; $wd = & $col $r 'pcie.link.width.current'
+        if ($null -ne $tc) { if ($null -eq $res.MaxTempC -or $tc -gt $res.MaxTempC) { $res.MaxTempC = $tc }; if ($tc -ge 88) { $res.HotSec += $interval } }
+        if ($null -ne $pw) { if ($null -eq $res.MaxPowerW -or $pw -gt $res.MaxPowerW) { $res.MaxPowerW = $pw }; $sumP += $pw; $nP++ }
+        if ($null -ne $ut -and ($null -eq $res.MaxUtilPct -or $ut -gt $res.MaxUtilPct)) { $res.MaxUtilPct = $ut }
+        if ($null -ne $mm -and ($null -eq $res.MaxMemMB -or $mm -gt $res.MaxMemMB)) { $res.MaxMemMB = $mm }
+        if ($null -ne $mt) { $res.MemTotalMB = $mt }
+        if ($null -ne $fn -and ($null -eq $res.MaxFanPct -or $fn -gt $res.MaxFanPct)) { $res.MaxFanPct = $fn }
+        if ($ix.ContainsKey($thrCol)) { foreach ($x in ((ConvertFrom-NvThrottle $r.V[$ix[$thrCol]].Trim()) -split '\+')) { if ($x -and $x -ne 'PWRCAP') { $thr[$x] = 1 + [int]$thr[$x] } } }
+        if ($null -ne $wd) {
+            if ($null -eq $maxWidth[$g] -or $wd -gt $maxWidth[$g]) { $maxWidth[$g] = $wd }
+            if ($null -ne $ut -and $ut -ge 50 -and $wd -lt $maxWidth[$g]) { $res.PcieDrop = $true }
+        }
+        if ($prev -and ($r.T - $prev).TotalSeconds -gt [math]::Max(15, $interval * 5)) { $res.Gaps++ }
+        $prev = $r.T
+    }
+    $res.Gpus = $gpus.Count; $res.Start = Format-T $rows[0].T; $res.End = Format-T $rows[$rows.Count - 1].T
+    $res.Minutes = [math]::Round(($rows[$rows.Count - 1].T - $rows[0].T).TotalMinutes, 1)
+    if ($nP) { $res.AvgPowerW = [math]::Round($sumP / $nP, 1) }
+    $res.Throttle = @($thr.Keys | Sort-Object)
+    # 마지막 상태 (기록 끝 10초)
+    $tail = @($rows | Select-Object -Last ([math]::Max(1, [int][math]::Ceiling(10 / $interval))))   # int-ok: 정수 줄 수
+    $lt = $null; $lp = $null; $lu = $null
+    foreach ($r in $tail) { $a = & $col $r 'temperature.gpu'; $b = & $col $r 'power.draw'; $c = & $col $r 'utilization.gpu'
+        if ($null -ne $a -and ($null -eq $lt -or $a -gt $lt)) { $lt = $a }; if ($null -ne $b -and ($null -eq $lp -or $b -gt $lp)) { $lp = $b }; if ($null -ne $c -and ($null -eq $lu -or $c -gt $lu)) { $lu = $c } }
+    $res.Last = [ordered]@{ Time = $res.End; TempC = $lt; PowerW = $lp; UtilPct = $lu }
+    $n = { param($v, $u) if ($null -eq $v) { '-' } else { "$v$u" } }
+    $sum = "최고 $(& $n $res.MaxTempC ' °C') · 최고 전력 $(& $n $res.MaxPowerW ' W') (평균 $(& $n $res.AvgPowerW ' W')) · 최고 사용률 $(& $n $res.MaxUtilPct '%')"
+    if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
+    if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
+    if ($res.HotSec -ge 60) { $res.Notes += "88 °C 이상 약 $([int]($res.HotSec / 60)) 분" }
+    if ($res.PcieDrop) { $res.Notes += 'PCIe 연결 폭이 부하 중 줄어듦 (슬롯 접촉·라이저 케이블 의심)' }
+    if ($res.Gaps) { $res.Notes += "기록 공백 $($res.Gaps) 번 (절전·화면 멈춤·드라이버 재시작)" }
+    $noteText = $(if ($res.Notes.Count) { ' ' + ($res.Notes -join ' · ') + '.' } else { '' })
+    if ($lost -gt 0) {
+        $res.Level = 'bad'; $res.Cause = 'GPU_HW'; $res.Title = 'GPU 상시 기록: 그래픽카드 연결 끊김 (GPU is lost)'
+        $res.Detail = "nvidia-smi 가 그래픽카드를 찾지 못한 순간이 $lost 번 기록되었습니다. 그래픽카드 불량, 보조전원 케이블·파워, 슬롯 접촉을 점검하세요. $sum.$noteText"
+    } elseif ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) {
+        $res.Level = 'warn'; $res.Cause = 'PSU'; $res.Title = 'GPU 상시 기록: 하드웨어 감속 (전원 공급 불안정 의심)'
+        $res.Detail = "그래픽카드가 전원 이상 신호로 스스로 속도를 낮춘 기록이 있습니다. 보조전원 케이블·파워를 점검하세요. $sum.$noteText"
+    } elseif (($null -ne $res.MaxTempC -and $res.MaxTempC -ge 90) -or $thr.ContainsKey('HWTHERM')) {
+        $res.Level = 'warn'; $res.Cause = 'THERMAL'; $res.Title = "GPU 상시 기록: 그래픽카드 고온 (최고 $($res.MaxTempC) °C)"
+        $res.Detail = "평소 사용 중 그래픽카드 온도가 매우 높았습니다. 팬·먼지·써멀을 점검하세요. $sum.$noteText"
+    } else {
+        $res.Title = "GPU 상시 기록: $([math]::Round($res.Minutes)) 분 동안 이상 없음"
+        $res.Detail = "$sum.$noteText"
+        if ($res.Notes.Count) { $res.Level = 'warn'; if ($res.PcieDrop) { $res.Cause = 'GPU_HW' } }
+    }
+    return $res
+}
+function Get-NvLogShutdownMatch($Log, $Shutdowns, [int]$WithinMin = 30) {
+    # 기록이 '# STOP' 없이 끝났고, 그 뒤 WithinMin 분 안에 '갑자기 꺼짐'(Kernel-Power 41, 다시 켤 때 기록됨)이 있으면 꺼지는 순간까지 기록된 것
+    if ([bool](Get-Prop $Log 'Clean')) { return $null }
+    $e = ConvertTo-Date (Get-Prop $Log 'End'); if (-not $e) { return $null }
+    foreach ($s in @(Get-Arr $Shutdowns)) { $t = ConvertTo-Date (Get-Prop $s 'T'); if ($t -and $t -ge $e -and ($t - $e).TotalMinutes -le $WithinMin) { return $s } }
+    return $null
+}
+function Find-NvLogFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME) {
+    $since = (Get-Date).AddDays(-$Days)
+    $files = @(Get-BlackboxSearchDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'PCCheck_nvlog_*.csv' -ErrorAction SilentlyContinue } |
+        Where-Object { $_.LastWriteTime -ge $since -and (Test-BlackboxFileForPc $_.Name $PcName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 5)
+    return @($files | ForEach-Object { try { Read-NvLogAnalysis $_.FullName } catch { Write-PCLog "nvlog read: $($_.Exception.Message)" } })
+}
+function Show-NvLogAnalysisBox($Owner, [string]$InitialDir) {
+    $o = New-Object Windows.Forms.OpenFileDialog; $o.Filter = 'PCCheck GPU log (*.csv)|PCCheck_nvlog_*.csv|CSV (*.csv)|*.csv'
+    if ($InitialDir -and (Test-Path -LiteralPath $InitialDir)) { $o.InitialDirectory = $InitialDir }
+    if ($o.ShowDialog($Owner) -ne 'OK') { return }
+    try { $a = Read-NvLogAnalysis $o.FileName; [void][Windows.Forms.MessageBox]::Show($Owner, (Tr "$($a.Title)`n`n$($a.Detail)`n`n$(if ($a.Clean) { '정상 종료' } else { '기록 끊김 (꺼짐·재부팅·강제 종료)' }) · $($a.Start) ~ $($a.End)"), $a.File) }
+    catch { [void][Windows.Forms.MessageBox]::Show($Owner, (Tr "분석하지 못했습니다.`n$($_.Exception.Message)"), (Tr $script:AppName)) }
+}
+
 function Show-MonitorDialog {
     param([switch]$SmokeTest, [double]$SimScale = 1.0)
     # 실시간 온도 모니터: 기록·부하 없이 지금 상태만 2초마다 표시 (외부 프로그램·드라이버 설치 없음)
@@ -2105,7 +2302,7 @@ function Show-MonitorDialog {
     $font = New-Object Drawing.Font('Malgun Gothic', (10 * $s)); $big = New-Object Drawing.Font('Malgun Gothic', (11 * $s), [Drawing.FontStyle]::Bold)
     $f = New-Object Windows.Forms.Form
     $f.Text = '실시간 온도 모니터'; $f.Font = $font; $f.StartPosition = 'CenterParent'; $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
-    $f.AutoScaleMode = 'None'; $f.ClientSize = New-Object Drawing.Size([int](660 * $s), [int](380 * $s))
+    $f.AutoScaleMode = 'None'; $f.ClientSize = New-Object Drawing.Size([int](660 * $s), [int](434 * $s))
     $u = { param([double]$v) [int][math]::Round($v * $s) }
     $mk = { param($type, $text, $x, $y, $w, $h) $c = New-Object $type; $c.Text = $text; $c.SetBounds((& $u $x), (& $u $y), (& $u $w), (& $u $h)); $f.Controls.Add($c); $c }
     $live = & $mk Windows.Forms.Label '측정 중...' 16 12 628 226
@@ -2116,6 +2313,22 @@ function Show-MonitorDialog {
     $logB = & $mk Windows.Forms.Button '기록 저장 시작' 156 320 160 44
     $hwB = & $mk Windows.Forms.Button 'HWiNFO 열기 (전압·팬)' 326 320 230 44   # 영어 'Open HWiNFO (voltages/fans)' 가 잘리지 않는 폭
     $closeB = & $mk Windows.Forms.Button '닫기' 566 320 78 44
+    # GPU 상시 기록 (nvidia-smi 가 따로 돌며 2초마다 기록 — 이 창·프로그램을 닫아도 계속, 다음에 프로그램을 열면 이어서)
+    $nvB = & $mk Windows.Forms.Button '상시 GPU 기록 시작 (nvidia-smi)' 16 374 300 44
+    $nvAnaB = & $mk Windows.Forms.Button 'GPU 기록 분석' 326 374 318 44
+    $nvSync = { $on = (Get-NvLogState).Running; $nvB.Text = Tr $(if ($on) { '상시 GPU 기록 중지' } else { '상시 GPU 기록 시작 (nvidia-smi)' }) }
+    if (-not $SmokeTest) { if (Find-NvidiaSmi) { & $nvSync } else { $nvB.Enabled = $false } }
+    $nvB.Add_Click({
+        try {
+            if ((Get-NvLogState).Running) { Stop-NvLog }
+            else {
+                $ns = Start-NvLog
+                [void][Windows.Forms.MessageBox]::Show($f, (Tr "GPU 상시 기록을 시작했습니다. 이 프로그램을 닫아도 계속 기록하고, 다음에 프로그램을 열면 이어서 기록합니다. 검사하면 기록을 자동으로 분석합니다.`n$($ns.Path)"), (Tr $script:AppName), 'OK', 'Information')
+            }
+        } catch { [void][Windows.Forms.MessageBox]::Show($f, (Tr "GPU 상시 기록을 시작하지 못했습니다.`n$($_.Exception.Message)"), (Tr $script:AppName), 'OK', 'Warning') }
+        & $nvSync
+    })
+    $nvAnaB.Add_Click({ $st0 = Get-NvLogState; Show-NvLogAnalysisBox $f $(if ($st0.Path) { Split-Path $st0.Path } else { (Get-BlackboxDefaultDir).Dir }) })
     $max = @{}; $mon = @{ Rs = $null; Job = $null; Log = $null }
     $tick = {
         try {
@@ -2720,13 +2933,13 @@ function Test-BlackboxFileForPc([string]$FileName, [string]$PcName) {
     # 파일 이름 PCCheck_blackbox_<PC 이름>_<날짜>_<시각>.csv 의 PC 이름이 이 PC(또는 -HideName 코드)인지.
     # 매장 USB 를 여러 PC 에 쓰면 다른 PC 의 '갑자기 꺼짐' 기록이 이 PC 진단에 섞이던 문제 방지. 이름이 없는 옛 형식·PC 이름을 모르면 포함
     if (-not $PcName) { return $true }
-    $m = [regex]::Match($FileName, '^PCCheck_blackbox_(.+)_\d{8}_\d{6}\.csv$', 'IgnoreCase')
+    $m = [regex]::Match($FileName, '^PCCheck_(?:blackbox|nvlog)_(.+)_\d{8}_\d{6}\.csv$', 'IgnoreCase')
     if (-not $m.Success) { return $true }
     $n = $m.Groups[1].Value
     return ($n -ieq $PcName -or $n -ieq (Get-AnonName $PcName))
 }
-function Find-BlackboxFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME) {
-    # USB·바탕화면에서 최근 블랙박스 기록 찾기
+function Get-BlackboxSearchDirs {
+    # USB·바탕화면·기억한 폴더의 PCCheck_blackbox (블랙박스·GPU 상시 기록을 찾는 곳)
     $dirs = @()
     $roots = @()
     if ($null -ne $script:BlackboxSearchRoots) { $roots = @($script:BlackboxSearchRoots) }
@@ -2738,9 +2951,12 @@ function Find-BlackboxFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME
     }
     $desk = [Environment]::GetFolderPath('Desktop'); if ($desk) { $dirs += (Join-Path $desk 'PCCheck_blackbox') }
     $dirs += @(Get-BlackboxDirMemory)   # '찾아보기'로 직접 고른 폴더
-    $dirs = @($dirs | Where-Object { $_ } | Sort-Object -Unique)
+    return @($dirs | Where-Object { $_ } | Sort-Object -Unique)
+}
+function Find-BlackboxFiles([int]$Days = 30, [string]$PcName = $env:COMPUTERNAME) {
+    # USB·바탕화면에서 최근 블랙박스 기록 찾기
     $since = (Get-Date).AddDays(-$Days)
-    $files = @($dirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'PCCheck_blackbox_*.csv' -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Test-BlackboxFileForPc $_.Name $PcName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 5)
+    $files = @(Get-BlackboxSearchDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter 'PCCheck_blackbox_*.csv' -ErrorAction SilentlyContinue } | Where-Object { $_.LastWriteTime -ge $since -and (Test-BlackboxFileForPc $_.Name $PcName) } | Sort-Object LastWriteTime -Descending | Select-Object -First 5)
     return @($files | ForEach-Object { try { Read-BlackboxAnalysis $_.FullName } catch {} })
 }
 
@@ -3189,6 +3405,7 @@ function Show-Gui {
             $script:GuiGuard = $true
         } catch { Write-PCLog "guard failed: $($_.Exception.Message)" }
     }
+    if (-not $SmokeTest) { Resume-NvLogIfEnabled }   # GPU 상시 기록을 켜 두었으면 (재부팅 뒤에도) 이어서 기록
     $font = New-Object Drawing.Font('Malgun Gothic', (10 * $SimScale))
     $bold = New-Object Drawing.Font('Malgun Gothic', (11 * $SimScale), [Drawing.FontStyle]::Bold)
     $big  = New-Object Drawing.Font('Malgun Gothic', (26 * $SimScale), [Drawing.FontStyle]::Bold)
@@ -3751,6 +3968,22 @@ $script:EnPairs = @(
     @('RE: · RAM 검사 ([\d\.]+) GB, 반복 (\d+) 회, 오류 (\d+) 건', ' · RAM test $1 GB, $2 passes, errors $3'),
     @('RE:^표준 \(약 (\d+)분\)$', 'Standard (~$1 min)'), @('RE:^빠른 \(약 (\d+)분\)$', 'Quick (~$1 min)'), @('RE:^장시간 \(약 (\d+)분\)$', 'Long (~$1 min)'),
     @('RE:VRAM 단독 검사 \(memtest_vulkan, 약 (\d+) 분\)', 'VRAM-only test (memtest_vulkan, ~$1 min)'),
+    @('RE:GPU 상시 기록: (\d+) 분 동안 이상 없음', 'GPU continuous log: no problems in $1 min'), @('RE:GPU 상시 기록: 그래픽카드 고온 \(최고 ([\d.]+) °C\)', 'GPU continuous log: graphics card running hot (max $1 °C)'),
+    @('GPU 상시 기록: 그래픽카드 연결 끊김 (GPU is lost)', 'GPU continuous log: graphics card dropped off (GPU is lost)'), @('GPU 상시 기록: 하드웨어 감속 (전원 공급 불안정 의심)', 'GPU continuous log: hardware slowdown (unstable power suspected)'),
+    @('GPU 상시 기록: 고온 상태에서 갑자기 꺼짐 (과열 의심)', 'GPU continuous log: shut off suddenly while hot (overheating suspected)'), @('GPU 상시 기록: 그래픽카드 고부하 중 갑자기 꺼짐 (파워 의심)', 'GPU continuous log: shut off suddenly under heavy graphics load (PSU suspected)'), @('GPU 상시 기록: 낮은 부하에서 갑자기 꺼짐', 'GPU continuous log: shut off suddenly at low load'),
+    @('RE:nvidia-smi 가 그래픽카드를 찾지 못한 순간이 (\d+) 번 기록되었습니다\. 그래픽카드 불량, 보조전원 케이블·파워, 슬롯 접촉을 점검하세요\.', 'nvidia-smi lost the graphics card $1 time(s). Check the card, its power cables and PSU, and the slot contact.'),
+    @('그래픽카드가 전원 이상 신호로 스스로 속도를 낮춘 기록이 있습니다. 보조전원 케이블·파워를 점검하세요.', 'The graphics card slowed itself down because of a power fault signal. Check the power cables and the PSU.'),
+    @('평소 사용 중 그래픽카드 온도가 매우 높았습니다. 팬·먼지·써멀을 점검하세요.', 'The graphics card ran very hot during normal use. Check fans, dust and thermal paste.'),
+    @('RE:최고 (\S+ °C|-) · 최고 전력 (\S+ W|-) \(평균 (\S+ W|-)\) · 최고 사용률 (\S+%|-)', 'max $1 · max power $2 (avg $3) · max load $4'),
+    @('RE:88 °C 이상 약 (\d+) 분', 'about $1 min at 88 °C or above'), @('PCIe 연결 폭이 부하 중 줄어듦 (슬롯 접촉·라이저 케이블 의심)', 'PCIe link width dropped under load (check the slot contact or riser cable)'),
+    @('RE:기록 공백 (\d+) 번 \(절전·화면 멈춤·드라이버 재시작\)', '$1 gap(s) in the log (sleep, freeze or driver restart)'),
+    @('RE:마지막 기록 ([\d\- :]+) · GPU (\S+ °C|-) · (\S+ W|-) · 사용률 (\S+%|-)', 'last record $1 · GPU $2 · $3 · load $4'),
+    @('기록이 꺼지는 순간까지 이어졌습니다. 고부하에서 꺼졌다면 파워 용량·노후, 고온이면 쿨링을 먼저 점검하세요.', 'The log continued right up to the shutdown. If it shut off under heavy load, check PSU capacity and age first; if hot, check cooling first.'),
+    @('기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.', 'Cut off = ended without being stopped (shutdown, reboot or power-off). If the time matches a sudden shutdown, it is used in the cause analysis above.'),
+    @('GPU 상시 기록 (nvidia-smi)', 'GPU continuous log (nvidia-smi)'), @('GPU 상시 기록이 비어 있음', 'GPU continuous log is empty'), @('GPU 상시 기록', 'GPU continuous log'), @('최고 전력', 'Max power'),
+    @('상시 GPU 기록 시작 (nvidia-smi)', 'Start continuous GPU log (nvidia-smi)'), @('상시 GPU 기록 중지', 'Stop continuous GPU log'), @('GPU 기록 분석', 'Analyze GPU log'),
+    @('GPU 상시 기록을 시작했습니다. 이 프로그램을 닫아도 계속 기록하고, 다음에 프로그램을 열면 이어서 기록합니다. 검사하면 기록을 자동으로 분석합니다.', 'Continuous GPU logging started. It keeps logging after this program closes and resumes the next time you open the program. A scan analyzes the log automatically.'),
+    @('GPU 상시 기록을 시작하지 못했습니다.', 'Could not start continuous GPU logging.'), @('NVIDIA 그래픽카드 도구(nvidia-smi)를 찾지 못했습니다.', 'The NVIDIA tool (nvidia-smi) was not found.'), @('기록 끊김 (꺼짐·재부팅·강제 종료)', 'cut off (shutdown, reboot or forced stop)'),
     @('RE:(.+) 을\(를\) 실행하고 기록합니다\. 테스트가 끝나 프로그램을 닫으면 기록도 자동으로 끝납니다 \(OCCT 안정성 인증 기준은 1시간 이상\)\.', 'Started $1 with logging. When the test ends and you close the program, logging stops automatically (the OCCT stability certificate needs 1+ hour).'),
     @('RE:(.+) 이\(가\) 끝나 기록을 마쳤습니다\.', '$1 has closed, so logging has stopped.'),
     @('RE:(.+) 실행 중 · 기록 (\d+) 분 · (\d+) 줄', '$1 running · logged $2 min · $3 rows'), @(' (시작 기다리는 중)', ' (waiting for it to start)'),

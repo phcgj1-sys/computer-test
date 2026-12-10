@@ -2407,6 +2407,76 @@ It 'GPU 상시 기록: nvidia-smi 는 시간 제한을 두고 실행, 항목 시
         foreach ($x in @('nvidia-smi 가 응답하지 않습니다 (그래픽 드라이버 멈춤). 재부팅한 뒤 다시 시도하세요.', 'nvidia-smi 가 그래픽카드 정보를 읽지 못했습니다.', 'GPU 상시 기록을 시작하는 중입니다. 잠시 후 다시 시도하세요.', 'nvidia-smi 가 바로 종료되었습니다 (코드 1).', 'GPU 상시 기록: 부하 중 PCIe 연결 폭 줄어듦')) { $e = Tr $x; Assert ($e -notmatch '[가-힣]') "영어: $e" }
     } finally { $script:UiLang = $old }
 }
+It 'GPU 상시 기록: 재부팅 뒤 이어서 기록이 별도 실행 공간에서도 동작 (기억한 항목·폴더 전달)' {
+    $oldWd = $script:WorkDir; $oF = ${function:Find-NvidiaSmi}; $oS = ${function:Start-NvLog}
+    try {
+        $script:WorkDir = Join-Path $OutDir ('wdr_' + [guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($script:WorkDir)
+        $dir = Join-Path $OutDir ('nvr_' + [guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Get-NvLogAutoPath), (ConvertTo-Json ([ordered]@{ Dir = $dir; FieldSet = $script:NvLogFieldSets[1] }) -Compress))
+        Set-Item function:script:Find-NvidiaSmi { return 'nvidia-smi.exe' }
+        Set-Item function:script:Start-NvLog { param($Dir, $IntervalSec = 2, $FieldSet = '') [IO.File]::WriteAllText((Join-Path $script:WorkDir 'resume-probe.txt'), "$FieldSet|$Dir|$(@($script:NvLogFieldSets).Count)") }
+        $j = Start-NvLogResumeJob; Assert $j '실행 공간 시작'
+        try { [void]$j.PS.EndInvoke($j.Handle) } finally { $j.PS.Dispose(); $j.Rs.Dispose() }
+        $p = Join-Path $script:WorkDir 'resume-probe.txt'
+        Assert (Test-Path -LiteralPath $p) '이어서 기록을 시작함'
+        Assert-Eq ([IO.File]::ReadAllText($p)) "$($script:NvLogFieldSets[1])|$dir|3" '기억한 항목 목록·폴더 그대로 (다시 시험하지 않음)'
+    } finally { $script:WorkDir = $oldWd; Set-Item function:script:Find-NvidiaSmi $oF; Set-Item function:script:Start-NvLog $oS }
+    # 이어서 기록에 쓰는 함수들이 읽는 $script: 변수는 모두 실행 공간에 넘어가야 함 (빠지면 실행 공간에서 $null)
+    $fnames = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1')), '(?m)^function ([\w-]+)') | ForEach-Object { $_.Groups[1].Value }); $seen = @{}; $q = New-Object System.Collections.Queue; $q.Enqueue('Resume-NvLogIfEnabled')   # 이 프로그램의 함수만 따라감 (Windows 의 Get-Disk 같은 기본 모듈 함수 제외)
+    while ($q.Count) {
+        $n = $q.Dequeue(); if ($seen.ContainsKey($n)) { continue }; $fi = Get-Item "function:$n" -ErrorAction SilentlyContinue; if (-not $fi) { continue }; $seen[$n] = $fi.Definition
+        foreach ($m in [regex]::Matches($fi.Definition, '(?<![\w-])([A-Z][a-z]+-[A-Za-z]+)')) { if ($fnames -contains $m.Groups[1].Value) { $q.Enqueue($m.Groups[1].Value) } }
+    }
+    $ok = @($script:SharedVars) + @('HideName', 'BlackboxSearchRoots', 'UsbRootsCache')   # 앞의 둘은 실행 공간에 직접 넘김, 마지막은 캐시
+    $miss = @($seen.Values | ForEach-Object { [regex]::Matches($_, '\$script:(\w+)') | ForEach-Object { $_.Groups[1].Value } } | Where-Object { $ok -notcontains $_ } | Select-Object -Unique)
+    Assert-Eq ($miss -join ',') '' '실행 공간에 없는 변수'
+    Assert ($seen.ContainsKey('Get-NvLogFieldSet') -and $seen.ContainsKey('Get-BlackboxSearchDirs')) "호출 함수 추적: $($seen.Keys -join ',')"
+}
+It 'GPU 상시 기록 분석: 감속 신호는 측정 단위 (GPU 여러 장의 한 번 신호는 무시), 시계가 뒤로 가도 끝·마지막 상태는 파일 끝 기준' {
+    $mk = { param($name, $gpus, $hexAt, $hex, $temp)
+        $p = Join-Path $OutDir $name; $l = @($script:NvHdr); $t = Get-Date '2026-12-09T10:00:00'
+        for ($s = 0; $s -lt 31; $s++) { $t = $t.AddSeconds(2); for ($g = 0; $g -lt $gpus; $g++) { $h = $(if ($hexAt -contains $s) { $hex } else { '0x0' }); $l += ('{0}, {1}, RTX, {2}, 90, 200, 300.00, 1800, 2000, 12288, 40, P2, {3}, 4, 16' -f $t.ToString('yyyy/MM/dd HH:mm:ss.fff', [Globalization.CultureInfo]::InvariantCulture), $g, $temp, $h) } }
+        [IO.File]::WriteAllLines($p, [string[]]$l); Read-NvLogAnalysis $p }
+    Assert-Eq (& $mk 'nv_m_slow.csv' 3 @(20) '0x0000000000000008' 60).Level 'ok' 'GPU 3장 한 번 HWSLOW'
+    Assert-Eq (& $mk 'nv_m_pb.csv' 2 @(20) '0x0000000000000080' 60).Level 'ok' 'GPU 2장 한 번 PBRAKE'
+    Assert-Eq (& $mk 'nv_m_th.csv' 3 @(20) '0x0000000000000040' 80).Level 'ok' 'GPU 3장 한 번 HWTHERM'
+    Assert-Eq (& $mk 'nv_m_slow3.csv' 3 @(5, 10, 20) '0x0000000000000008' 60).Cause 'PSU' '세 번 측정에서 나오면 전원 신호'
+    $b = Read-NvLogAnalysis (New-NvLogFile 'nv_back.csv' ((Rep 10 @(89, 99, 160, '0x0', 16)) + @(, @(50, 5, 30, '0x0', 16, -120)) + (Rep 5 @(50, 5, 30, '0x0', 16))))
+    Assert-Eq $b.End '2026-12-09T09:58:30' '끝 = 파일 마지막 줄'; Assert-Eq $b.Last.TempC 50 '마지막 상태는 시계가 돌아간 뒤 값'; Assert-Eq $b.Last.PowerW 30 '전력'
+    Assert-Eq $b.Minutes 0.5 '뒤로 간 구간은 길이에 더하지 않음 (18초 + 10초)'; Assert-Eq $b.Gaps 0 '공백 아님'
+}
+It 'GPU 상시 기록: 기록 뒤 첫 꺼짐이 블루스크린·절전이면 그 뒤 꺼짐과 잇지 않음, 빠른 시작 종료·다른 부팅도 확인' {
+    $a = Read-NvLogAnalysis (New-NvLogFile 'nv_cut5.csv' (Rep 5 @(70, 99, 200, '0x0', 16)))
+    $pl = [ordered]@{ T = '2026-12-09T10:16:00'; Code = ''; PowerButton = $false; Sleep = $false }
+    Assert (Get-NvLogShutdownMatch $a @($pl)) '꺼짐만 있으면 연결'
+    Assert (-not (Get-NvLogShutdownMatch $a @($pl, [ordered]@{ T = '2026-12-09T10:01:00'; Code = '0x116'; PowerButton = $false; Sleep = $false }))) '블루스크린으로 끝난 기록 → 다음 부팅의 꺼짐과 무관'
+    Assert (-not (Get-NvLogShutdownMatch $a @([ordered]@{ T = '2026-12-09T10:05:00'; Code = ''; PowerButton = $false; Sleep = $true }, $pl))) '절전 중 꺼짐 뒤의 꺼짐도 무관'
+    Assert (-not (Get-NvLogShutdownMatch $a @($pl) @($a) @([ordered]@{ T = '2026-12-09T10:00:30' }))) '종료 시작(109, 빠른 시작 종료) 뒤면 무관'
+    Assert (-not (Get-NvLogShutdownMatch $a @($pl) @($a) @() @([ordered]@{ T = '2026-12-09T10:05:00' }))) '그 사이 다른 부팅이 있으면 무관'
+    Assert (Get-NvLogShutdownMatch $a @($pl) @($a) @() @([ordered]@{ T = '2026-12-09T10:15:30' })) '꺼짐을 기록한 그 부팅은 괜찮음'
+    $dx = Get-Diagnosis -Data (New-Scenario @{ NvLogs = @($a); Shutdowns = @($pl, [ordered]@{ T = '2026-12-09T10:01:00'; Code = '0x116'; PowerButton = $false; Sleep = $false }) })
+    Assert (-not @(@($dx.Findings) | Where-Object { $_.Title -match 'GPU 상시 기록: .*갑자기 꺼짐' }).Count) '블루스크린을 파워 꺼짐으로 보지 않음'
+    Assert ((New-EmptyData).Contains('Boots')) '부팅 기록 수집'
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match "Get-EventsSafe 'System' 109 'Microsoft-Windows-Kernel-Power'") '종료 시작 이벤트'; Assert ($src -match "Get-EventsSafe 'System' 27 'Microsoft-Windows-Kernel-Boot'") '부팅 이벤트'
+}
+It 'GPU 상시 기록 분석: 시각이 깨진 줄이 GPU 여러 장 측정 사이에 있어도 끝 시각이 그대로' {
+    $p = Join-Path $OutDir 'nv_badts.csv'
+    $row = { param($ts, $g) "$ts, $g, RTX, 60, 50, 100, 300.00, 1800, 2000, 12288, 40, P2, 0x0, 4, 16" }
+    [IO.File]::WriteAllLines($p, [string[]]@($script:NvHdr, (& $row '2026/12/09 10:00:02.000' 0), (& $row '2026/12/09 10:00:02.000' 1), (& $row '2026/12/09 10:00:04.000' 0), (& $row '2026/12/09 1?:00:04.000' 1), (& $row '2026/12/09 10:00:04.000' 1)))
+    $a = Read-NvLogAnalysis $p
+    Assert-Eq $a.End '2026-12-09T10:00:04' '끝 시각 (0001-01-01 아님)'; Assert-Eq $a.Rows 4 '깨진 줄만 건너뜀'; Assert-Eq $a.Last.Time '2026-12-09T10:00:04' '마지막 상태 시각'
+}
+It 'GPU 상시 기록: 기록 중 시계가 뒤로 가도 그 기록을 시작한 부팅을 중간 부팅으로 보지 않음' {
+    # 부팅 10:09:30 (시계 10분 빠름) → 기록 10:10:00~ → 시계가 10분 뒤로 → 10:08:00 까지 기록하다 꺼짐 → 다음 부팅 41 은 10:13:00
+    $p = Join-Path $OutDir 'nv_back2.csv'; $l = @($script:NvHdr); $inv = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($ts in @('10:10:00', '10:10:02', '10:10:04', '10:01:00', '10:01:02', '10:08:00')) { $l += "2026/12/09 $ts.000, 0, RTX, 70, 99, 220, 250.00, 1800, 2000, 12288, 40, P2, 0x0, 4, 16" }
+    [IO.File]::WriteAllLines($p, [string[]]$l); $a = Read-NvLogAnalysis $p
+    Assert-Eq $a.End '2026-12-09T10:08:00' '끝 = 파일 끝'; Assert-Eq $a.Start '2026-12-09T10:10:00' '시작'
+    $sd = @([ordered]@{ T = '2026-12-09T10:13:00'; Code = ''; PowerButton = $false; Sleep = $false })
+    Assert (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:09:30' })) '이 기록을 시작한 부팅은 중간 부팅이 아님'
+    Assert (-not (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:10:30' }))) '시작 뒤의 다른 부팅은 여전히 제외'
+}
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:fail) { exit 1 } else { exit 0 }   # 테스트 중 실행한 자식 프로세스의 종료 코드가 남지 않도록

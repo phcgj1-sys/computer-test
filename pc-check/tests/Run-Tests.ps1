@@ -2467,6 +2467,16 @@ It 'GPU 상시 기록 분석: 시각이 깨진 줄이 GPU 여러 장 측정 사�
     $a = Read-NvLogAnalysis $p
     Assert-Eq $a.End '2026-12-09T10:00:04' '끝 시각 (0001-01-01 아님)'; Assert-Eq $a.Rows 4 '깨진 줄만 건너뜀'; Assert-Eq $a.Last.Time '2026-12-09T10:00:04' '마지막 상태 시각'
 }
+It 'GPU 상시 기록: 기록 중 시계가 뒤로 가도 그 기록을 시작한 부팅을 중간 부팅으로 보지 않음' {
+    # 부팅 10:09:30 (시계 10분 빠름) → 기록 10:10:00~ → 시계가 10분 뒤로 → 10:08:00 까지 기록하다 꺼짐 → 다음 부팅 41 은 10:13:00
+    $p = Join-Path $OutDir 'nv_back2.csv'; $l = @($script:NvHdr); $inv = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($ts in @('10:10:00', '10:10:02', '10:10:04', '10:01:00', '10:01:02', '10:08:00')) { $l += "2026/12/09 $ts.000, 0, RTX, 70, 99, 220, 250.00, 1800, 2000, 12288, 40, P2, 0x0, 4, 16" }
+    [IO.File]::WriteAllLines($p, [string[]]$l); $a = Read-NvLogAnalysis $p
+    Assert-Eq $a.End '2026-12-09T10:08:00' '끝 = 파일 끝'; Assert-Eq $a.Start '2026-12-09T10:10:00' '시작'
+    $sd = @([ordered]@{ T = '2026-12-09T10:13:00'; Code = ''; PowerButton = $false; Sleep = $false })
+    Assert (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:09:30' })) '이 기록을 시작한 부팅은 중간 부팅이 아님'
+    Assert (-not (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:10:30' }))) '시작 뒤의 다른 부팅은 여전히 제외'
+}
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:fail) { exit 1 } else { exit 0 }   # 테스트 중 실행한 자식 프로세스의 종료 코드가 남지 않도록

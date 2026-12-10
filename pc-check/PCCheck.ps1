@@ -2395,15 +2395,17 @@ function Get-NvLogShutdownMatch($Log, $Shutdowns, $Logs = @(), $CleanShutdowns =
     if ([bool](Get-Prop $Log 'Clean') -or [bool](Get-Prop $Log 'Recording')) { return $null }
     $e = ConvertTo-Date (Get-Prop $Log 'End'); if (-not $e) { return $null }
     $file = [string](Get-Prop $Log 'File')
+    # 기록 중 시계가 뒤로 갔으면 (시작 > 끝) 시작 전 시각의 이벤트(이 기록을 시작한 부팅 등)를 '끝난 뒤'로 보지 않도록 시작 이후만
+    $lo = $e; $s0 = ConvertTo-Date (Get-Prop $Log 'Start'); if ($s0 -and $s0 -gt $e) { $lo = $s0 }
     foreach ($s in @(@(Get-Arr $Shutdowns) | Sort-Object { [string](Get-Prop $_ 'T') })) {
-        $t = ConvertTo-Date (Get-Prop $s 'T'); if (-not $t -or $t -lt $e) { continue }
+        $t = ConvertTo-Date (Get-Prop $s 'T'); if (-not $t -or $t -lt $lo) { continue }
         if ((Format-BugCode (Get-Prop $s 'Code')) -or [bool](Get-Prop $s 'Sleep') -or ($t - $e).TotalMinutes -gt $WithinMin) { return $null }
         foreach ($o in @(Get-Arr $Logs)) {
             if ([string](Get-Prop $o 'File') -eq $file) { continue }
-            foreach ($k in 'Start', 'End') { $x = ConvertTo-Date (Get-Prop $o $k); if ($x -and $x -gt $e -and $x -le $t) { return $null } }
+            foreach ($k in 'Start', 'End') { $x = ConvertTo-Date (Get-Prop $o $k); if ($x -and $x -gt $lo -and $x -le $t) { return $null } }
         }
-        foreach ($c in @(Get-Arr $CleanShutdowns)) { $x = ConvertTo-Date (Get-Prop $c 'T'); if ($x -and $x -ge $e -and $x -le $t) { return $null } }
-        foreach ($b in @(Get-Arr $Boots)) { $x = ConvertTo-Date (Get-Prop $b 'T'); if ($x -and $x -gt $e -and $x -lt $t.AddMinutes(-2)) { return $null } }   # 41 을 남긴 그 부팅(직전 1~2분)은 제외
+        foreach ($c in @(Get-Arr $CleanShutdowns)) { $x = ConvertTo-Date (Get-Prop $c 'T'); if ($x -and $x -ge $lo -and $x -le $t) { return $null } }
+        foreach ($b in @(Get-Arr $Boots)) { $x = ConvertTo-Date (Get-Prop $b 'T'); if ($x -and $x -gt $lo -and $x -lt $t.AddMinutes(-2)) { return $null } }   # 41 을 남긴 그 부팅(직전 1~2분)은 제외
         return $s
     }
     return $null

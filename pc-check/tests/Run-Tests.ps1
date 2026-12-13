@@ -879,9 +879,9 @@ It 'memtest_vulkan 최신판: 해시(SHA-256)가 없으면 검증 안 된 파일
         Assert-Eq $a.Source 'api' '해시 있으면 최신판'; Assert-Eq $a.Sha256 ('a' * 64) '해시 전달'
     } finally { Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue }
 }
-It 'Windows 안 RAM 검사 패턴 (MemTest86 방식): 7종 — walking 1·0 과 반전 교차 포함' {
+It 'Windows 안 RAM 검사 패턴 (MemTest86 방식): 8종 — 기본 4가지(주소·교차·walking 1·난수)와 그 반전' {
     Initialize-RamTest
-    Assert-Eq ([PCCheckRamTest]::PatternCount) 7 '패턴 수'
+    Assert-Eq ([PCCheckRamTest]::PatternCount) 8 '패턴 수'
     Assert-Eq ([PCCheckRamTest]::PatternValue(4, 3)) 8 'walking 1 (3번째 비트)'
     Assert-Eq ([PCCheckRamTest]::PatternValue(4, 64)) 1 'walking 1 은 64칸마다 반복'
     Assert-Eq ([PCCheckRamTest]::PatternValue(5, 0)) -2 'walking 0'
@@ -1154,11 +1154,14 @@ It '블랙박스 결과가 진단·보고서에 반영' {
     Assert-Eq (Top (Get-Diagnosis -Data (RoundTrip $d))) 'PSU' 'JSON 왕복'
 }
 function New-Bb2File([string]$name, [object[]]$rows, [switch]$Stop) {
-    # v2 형식: 단계·CPU 성능·감속 원인·RAM 오류 포함. 행: @(Stage, CpuPct, CpuPerf, GpuT, GpuUtil, GpuW, Throttle, RamErr, Event)
+    # v2 형식: 단계·CPU 성능·감속 원인·RAM 오류 포함. 행: @(Stage, CpuPct, CpuPerf, GpuT, GpuUtil, GpuW, Throttle, RamErr, Event[, GpuTestErr[, RamRegionMB, RamThreads]])
     $p = Join-Path $OutDir $name
     $l = @('# PCCheck blackbox,v2,TEST,2026-11-14T10:00:00,2.1.0', $script:BlackboxCols)
     $t = Get-Date '2026-11-14T10:00:00'
-    foreach ($r in $rows) { $t = $t.AddSeconds(1); $ge = $(if ($r.Count -gt 9) { $r[9] } else { '' }); $l += ('{0},{1},{2},{3},40,45,{4},{5},{6},2500,3000,{7},1,1,0,{8},{10},{9}' -f (Format-T $t), $r[0], $r[1], $r[2], $r[3], $r[4], $r[5], $r[6], $r[7], $r[8], $ge) }
+    foreach ($r in $rows) {
+        $t = $t.AddSeconds(1); $ge = $(if ($r.Count -gt 9) { $r[9] } else { '' }); $rg = $(if ($r.Count -gt 10) { $r[10] } else { '' }); $rth = $(if ($r.Count -gt 11) { $r[11] } else { '' })
+        $l += ('{0},{1},{2},{3},40,45,{4},{5},{6},2500,3000,{7},1,1,0,{8},{10},{11},{12},{9}' -f (Format-T $t), $r[0], $r[1], $r[2], $r[3], $r[4], $r[5], $r[6], $r[7], $r[8], $ge, $rg, $rth)
+    }
     if ($Stop) { $l += ((@((Format-T $t.AddSeconds(1))) + @('') * ($script:BlackboxCols.Split(',').Count - 2) + @('STOP')) -join ',') }
     [IO.File]::WriteAllLines($p, [string[]]$l); return $p
 }
@@ -1168,7 +1171,7 @@ It '블랙박스: 긴 기록(2만 줄)도 빠르게 분석, 한 줄 기록도 �
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine('# PCCheck blackbox,v2,TEST,2026-11-14T10:00:00,2.2.0'); [void]$sb.AppendLine($script:BlackboxCols)
     $t = Get-Date '2026-11-14T10:00:00'
-    for ($i = 0; $i -lt 20000; $i++) { [void]$sb.AppendLine(('{0},manual,50,99,40,45,70,90,250,2500,3000,,1,1,0,0,0,' -f (Format-T $t.AddSeconds($i)))) }
+    for ($i = 0; $i -lt 20000; $i++) { [void]$sb.AppendLine(('{0},manual,50,99,40,45,70,90,250,2500,3000,,1,1,0,0,0,,,' -f (Format-T $t.AddSeconds($i)))) }
     [IO.File]::WriteAllText($p, $sb.ToString())
     $sw = [Diagnostics.Stopwatch]::StartNew(); $a = Read-BlackboxAnalysis $p; $sw.Stop()
     Assert-Eq $a.Rows 20000 '줄 수'; Assert-Eq $a.LastStage 'manual' '마지막 단계'
@@ -1841,7 +1844,7 @@ It 'Windows 안 RAM 검사: 실제 패턴 쓰기/읽기, 오류 0' {
     $after = [GC]::GetTotalMemory($false)
     Assert ($during - $after -gt 100MB) "중지 후 메모리 반환 ($([int]($during / 1MB)) MB → $([int]($after / 1MB)) MB)"
     Assert ($st.Passes -ge 1) "1회 이상 완료 ($($st.TestedMB) MB)"
-    Assert-Eq $st.Errors 0 'RAM 오류 없음'
+    Assert-Eq $st.Errors 0 'RAM 오류 없음'; Assert-Eq $st.RegionMB 128 '영역'; Assert-Eq $st.Threads 1 '128MB 는 1 스레드 (스레드마다 256MB 이상)'
     Assert (-not (Get-RamTestState).Running) '중지됨'
 }
 It '실제 기록기: 줄 기록 후 중지 표시, CPU 부하 시작/중지' {
@@ -2657,6 +2660,85 @@ It 'Windows 기록 범위: 7일 안에 지워지면 판단 보류, 오래전에 
         $he = New-HtmlReport -Data $d3 -Dx (Get-Diagnosis -Data $d3); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
         Assert ($he -match 'oldest record 2026-11-02 12:00 &#183; 60000 records &#183; 20/20 MB &#183; full') '영어 시스템 정보 줄'
     } finally { $script:UiLang = $old }
+}
+It 'RAM 검사 v2: moving inversions 패턴·스레드 나눔, 정지 판정은 진행량 기준 (큰 영역의 첫 쓰기 중 오판 방지)' {
+    Initialize-RamTest
+    Assert-Eq ([PCCheckRamTest]::BaseCount) 4 '기본 패턴 4가지'
+    Assert-Eq ('{0:X16}' -f [PCCheckRamTest]::SplitMix64(0)) 'E220A8397B1DCDAF' 'SplitMix64 기준값'
+    Assert-Eq ([PCCheckRamTest]::Base(3, 12345, 7)) ([PCCheckRamTest]::Base(3, 12345, 7)) '같은 위치는 같은 난수 (다시 계산)'
+    Assert ([PCCheckRamTest]::Base(3, 12345, 7) -ne [PCCheckRamTest]::Base(3, 12346, 7)) '다른 위치는 다른 난수'
+    Assert ([PCCheckRamTest]::Base(3, 12345, 7) -ne [PCCheckRamTest]::Base(3, 12345, 8)) '반복마다 다른 난수'
+    Assert-Eq ([PCCheckRamTest]::PatternValue(7, 99)) (-bnot [PCCheckRamTest]::PatternValue(6, 99)) '반전 난수'
+    Assert-Eq ([PCCheckRamTest]::PlanThreads(256, 0, 32)) 16 '최대 16 스레드'
+    Assert-Eq ([PCCheckRamTest]::PlanThreads(40, 0, 4)) 4 '코어 수만큼'
+    Assert-Eq ([PCCheckRamTest]::PlanThreads(40, 32, 4)) 10 '스레드마다 256MB 이상'
+    Assert-Eq ([PCCheckRamTest]::PlanThreads(3, 0, 8)) 1 '작은 영역은 1 스레드'
+    Assert (-not (Test-RamTestStalled ([pscustomobject]@{ Progress = 64; TestedMB = 0 }) 60)) '큰 영역 첫 쓰기 중(확인 전)은 정지 아님'
+    Assert (Test-RamTestStalled ([pscustomobject]@{ Progress = 0; TestedMB = 0 }) 25) '진행 0 → 미시험'
+    $s0 = Get-RamTestState
+    foreach ($k in 'Running', 'Errors', 'Passes', 'Progress', 'Threads', 'RegionMB', 'FailMask', 'FirstErrorSec', 'LastError', 'Samples') { Assert ($s0.PSObject.Properties.Name -contains $k) "상태 항목 $k" }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    $cs = $src.Substring($src.IndexOf("`$script:RamTestSource = @'")); $cs = $cs.Substring(0, $cs.IndexOf("'@"))
+    Assert ($cs -notmatch '\$"|\?\.|nameof\(|out var ') 'C# 5 문법만 (Windows PowerShell 5.1 EXE)'
+}
+It 'RAM 검사 v2: 2 스레드 512MB 실제 시험 (오류 0), 한 값을 바꾸면 오류 1 건·오류 비트·위치 기록' {
+    try {
+        Start-RamTest -MB 512 -Threads 2
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-RamTestState).Passes -lt 1 -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        $st = Get-RamTestState; Stop-RamTest
+        Assert-Eq $st.Threads 2 '스레드'; Assert-Eq $st.RegionMB 512 '영역'; Assert ($st.Passes -ge 1) "반복 $($st.Passes)"; Assert-Eq $st.Errors 0 '오류 없음'
+        Assert ($st.Progress -ge 512 * 16) "진행량 $($st.Progress)"; Assert-Eq $st.FailMask '' '오류 비트 없음'; Assert ($null -eq $st.FirstErrorSec) '첫 오류 없음'
+        Assert (-not (Get-RamTestState).Running) '중지됨'
+        [PCCheckRamTest]::InjectMask = 0x10; [PCCheckRamTest]::InjectIndex = 1000
+        Start-RamTest -MB 128
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-RamTestState).Passes -lt 1 -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        $st = Get-RamTestState; Stop-RamTest
+        Assert-Eq $st.Errors 1 '바꾼 값 하나만 오류'; Assert-Eq $st.FailMask '0x0000000000000010' '오류 비트'
+        Assert ($null -ne $st.FirstErrorSec) '첫 오류 시각'; Assert (@($st.Samples)[0] -match '^t0 blk0 idx1000 pat0B want 00000000000003E8 got 00000000000003F8') "표본 $(@($st.Samples)[0])"
+        Assert-Eq ([PCCheckRamTest]::InjectIndex) -1 '한 번만'
+        [PCCheckRamTest]::InjectMask = [long]::MinValue; [PCCheckRamTest]::InjectIndex = 5 * [PCCheckRamTest]::BlockLongs + 7
+        Start-RamTest -MB 512 -Threads 2
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-RamTestState).Passes -lt 1 -and $sw.Elapsed.TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+        $st = Get-RamTestState; Stop-RamTest
+        Assert-Eq $st.Errors 1 '두 번째 스레드 구역'; Assert-Eq $st.FailMask '0x8000000000000000' '맨 위 비트'
+        Assert (@($st.Samples)[0] -match "^t1 blk5 idx$(5 * 8388608 + 7) pat0B") "표본 $(@($st.Samples)[0])"
+    } finally { [PCCheckRamTest]::InjectIndex = -1; Stop-RamTest }
+}
+It 'RAM 검사 v2: 블랙박스 칸(영역·스레드)과 권장 방법 대비 (1GB 미만은 권장 미달, 예전 기록은 반복 횟수만, 영어)' {
+    $cl = $script:BlackboxCols -split ','
+    Assert-Eq $cl[-1] 'Event' 'Event 는 맨 끝 (끝 줄 STOP 위치)'; Assert ($cl -contains 'RamRegionMB' -and $cl -contains 'RamThreads') '새 칸'
+    $rows = (Rep 3 @('cpu', 100, 99, 45, 1, 35, '', 0, '')) + (Rep 4 @('ram', 90, 99, 40, 1, 30, '', 0, 'RAMPASS', '', 16384, 8))
+    $a = Read-BlackboxAnalysis (New-Bb2File 'bb_ram2.csv' $rows -Stop)
+    Assert-Eq $a.RamRegionMB 16384 '영역'; Assert-Eq $a.RamThreads 8 '스레드'; Assert-Eq $a.RamPasses 4 '반복'
+    $c = @(Get-RecommendationCheck $a | Where-Object { $_.Ref -eq 'MemTest86' })[0]
+    Assert $c.Ok 'RAM 16GB 4회 충족'; Assert-Eq $c.Got '4 회 반복 · 16 GB · 8 스레드' 'RAM 줄'
+    $small = [ordered]@{ Stages = @(@{ Key = 'ram'; Rows = 400 }); RamPasses = 4; RamRegionMB = 512; RamThreads = 2 }
+    $c2 = @(Get-RecommendationCheck $small)[0]
+    Assert (-not $c2.Ok) '512MB 는 권장 미달 (캐시 몫이 큼)'; Assert ($c2.Got -match '0\.5 GB · 2 스레드 · 여유 메모리 부족') $c2.Got; Assert-Eq $c2.Result '권장 미달' '판정'
+    $old = [ordered]@{ Stages = @(@{ Key = 'ram'; Rows = 400 }); RamPasses = 4 }
+    $c3 = @(Get-RecommendationCheck $old)[0]; Assert $c3.Ok '예전 기록은 반복 횟수만'; Assert-Eq $c3.Got '4 회 반복' '예전 기록'
+    $j = RoundTrip ([ordered]@{ Stages = @(@{ Key = 'ram'; Rows = 400 }); RamPasses = 4; RamRegionMB = $null; RamThreads = $null })
+    Assert (@(Get-RecommendationCheck $j)[0].Ok) 'JSON 에서 영역이 null 이면 예전과 같게'
+    $j2 = RoundTrip $small; Assert (-not @(Get-RecommendationCheck $j2)[0].Ok) 'JSON 으로 다시 읽어도 권장 미달'
+    # 예전 v2 기록(새 칸 없음)도 칸 이름으로 그대로 읽힘
+    $oldCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,Event'
+    $p = Join-Path $OutDir 'bb_ram_old.csv'
+    [IO.File]::WriteAllLines($p, [string[]]@('# PCCheck blackbox,v2,TEST,2026-11-14T10:00:00,2.11.1', $oldCols, '2026-11-14T10:00:01,ram,50,99,40,45,40,1,30,2500,3000,,0,0,1,0,,RAMPASS', ('2026-11-14T10:00:02' + (',' * 17) + 'STOP')))
+    $o = Read-BlackboxAnalysis $p
+    Assert-Eq $o.Rows 1 '예전 기록 줄'; Assert ($null -eq $o.RamRegionMB -and $null -eq $o.RamThreads) '예전 기록은 영역 정보 없음'; Assert-Eq $o.RamPasses 1 '반복'; Assert $o.Stopped '정상 종료'
+    $e = Read-BlackboxAnalysis (New-Bb2File 'bb_ram3.csv' ((Rep 3 @('ram', 90, 99, 40, 1, 30, '', 0, '', '', 8192, 8)) + (Rep 3 @('ram', 90, 99, 40, 1, 30, '', 5, '', '', 8192, 8))) -Stop)
+    Assert-Eq $e.Cause 'RAM' 'RAM 오류'; Assert ($e.Detail -match '메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정') $e.Detail
+    Assert ($e.Detail -notmatch '가능성이 매우 높습니다') '단정하지 않음'
+    $live = ' · RAM 검사 0.5 GB · 2 스레드 · 반복 3 회 · 오류 1 건 (오류 비트 0x0000000000000010)'
+    $oldL = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($c.Got, $c2.Got, $e.Title, $e.Detail, (Get-RecommendationCheckText $small), (Get-RecommendationCheckHtml $a), $live)) { $t = Tr $x; Assert ($t -notmatch '[가-힣]') "영어: $t" }
+        Assert-Eq (Tr $live) ' · RAM test 0.5 GB · 2 threads · 3 passes · 1 errors (error bits 0x0000000000000010)' '화면 줄'
+        Assert-Eq (Tr $c.Got) '4 passes · 16 GB · 8 threads' 'RAM 줄 영어'
+    } finally { $script:UiLang = $oldL }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

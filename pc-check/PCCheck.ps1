@@ -1953,7 +1953,7 @@ function Save-Results {
 #   PC 가 꺼진 뒤 그 파일로 직전 상황(어느 단계·어떤 상태였는지)을 분석합니다.
 # =====================================================================
 $script:BlackboxColsV1 = 'Time,CpuPct,MemPct,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,CpuStress,GpuStress,Event'
-$script:BlackboxCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,Event'
+$script:BlackboxCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,RamRegionMB,RamThreads,Event'   # 칸 이름으로 읽으므로 예전 기록도 그대로 읽힘
 
 # 단계별 자동 정밀 테스트 (꺼진 단계로 원인을 좁힘). 시간은 각 도구 제작사 권장에 맞춤 (정밀검사-권장방법-점검.md):
 #  CPU 10분 = Prime95 '짧은 점검 10~15분', RAM 은 MemTest86 기본 4회 반복까지(최대 20분 더), GPU 7분 = memtest_vulkan '최소 6분'
@@ -2005,7 +2005,13 @@ function Get-RecommendationCheck($A) {
     $m = { param($v) "$([int][math]::Floor($v / 60)) 분" }
     $out = @()
     if ($sec.ContainsKey('cpu')) { $out += [ordered]@{ Test = 'CPU 부하 (연산 검증)'; Ref = 'Prime95'; Need = '짧은 점검 10~15분 (완전한 안정성 확인은 6~24시간)'; Got = (& $m $sec['cpu']); Ok = ($sec['cpu'] -ge 590) } }
-    if ($sec.ContainsKey('ram')) { $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = "$p 회 반복"; Ok = ($p -ge 4) } }
+    if ($sec.ContainsKey('ram')) {
+        # 시험 영역이 1GB 미만이면 큰 CPU 캐시(최대 128MB) 몫이 커서 RAM 셀을 충분히 시험하지 못함 — 예전 기록(영역 정보 없음)은 반복 횟수만
+        $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $rg = Get-Num (Get-Prop $A 'RamRegionMB'); $th = Get-Num (Get-Prop $A 'RamThreads')
+        $small = ($null -ne $rg -and $rg -gt 0 -and $rg -lt 1024)
+        $got = "$p 회 반복$(if ($null -ne $rg -and $rg -gt 0) { " · $([math]::Round($rg / 1024.0, 1)) GB$(if ($null -ne $th -and $th -gt 0) { " · $([int]$th) 스레드" })" })$(if ($small) { ' · 여유 메모리 부족 — 다른 프로그램을 닫고 다시' })"
+        $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = $got; Ok = ($p -ge 4 -and -not $small) }
+    }
     if ($sec.ContainsKey('gpu')) {
         # GPU 부하 도구가 시작되지 못했으면(GPUFAIL) 단계 시간이 채워져도 VRAM 은 시험되지 않음 (JSON 으로 다시 읽어도 되게 Get-Prop)
         $vp = [bool](Get-Prop $A 'VramPassed'); $gf = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
@@ -2072,66 +2078,169 @@ function Write-DurableLine([string]$Path, [string]$Line) {
 $script:RamTestSource = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 public static class PCCheckRamTest {
+    // MemTest86 의 moving inversions 처럼 영역 전체에 쓴 뒤 오름·내림차순으로 확인 — 64MB 를 쓰고 바로 읽으면 CPU 캐시(최대 128MB)에서 읽혀 RAM 이 시험되지 않음
+    // TestMem5·Karhu 처럼 모든 코어가 각자 구역을 맡아 메모리 컨트롤러까지 부하 (XMP/EXPO 불안정이 드러남)
     public static volatile bool StopFlag;
     public static volatile bool Running;
-    public static long Errors, TestedMB, Passes;
+    public static long Errors, TestedMB, Passes, Progress, FailMask;
+    public static int Threads, RegionMB;
+    public static double FirstErrorSec = -1;
     public static string LastError = "";
-    public const int PatternCount = 7;   // MemTest86 처럼: 주소·반전 주소·교차·반전 교차·walking 1·walking 0·난수
-    public static long PatternValue(int p, long addr) { ulong x = 0x9E3779B97F4A7C15UL; return Pat(p, addr, ref x); }
-    static Thread worker;
-    public static void Start(int megabytes) {
+    public static long InjectIndex = -1, InjectMask;   // 시험용: 이 위치(영역 전체 순번)의 값을 B 단계 확인 직전에 한 번 바꿈
+    public const int BlockLongs = 64 * 1024 * 1024 / 8;   // 64MB 블록
+    public const int BaseCount = 4;      // 주소·교차·walking 1·난수 — 각각 반전과 함께 8가지
+    public const int PatternCount = 8;
+    static readonly object lk = new object();
+    static readonly List<string> samples = new List<string>();
+    static Thread main;
+    static long[][] region;
+    static long[] threadPasses;
+    static int generation;
+    static Stopwatch clock = new Stopwatch();
+    public static string[] Samples { get { lock (lk) { return samples.ToArray(); } } }
+    public static ulong SplitMix64(ulong z) {
+        unchecked {
+            z += 0x9E3779B97F4A7C15UL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            return z ^ (z >> 31);
+        }
+    }
+    public static long Base(int p, long gi, ulong seed) {
+        switch (p) {
+            case 0: return gi;                                    // 주소
+            case 1: return (gi & 1) == 0 ? 0x5555555555555555L : unchecked((long)0xAAAAAAAAAAAAAAAAUL);  // 교차 비트
+            case 2: return 1L << (int)(gi & 63);                  // walking 1 — 한 비트만 1 (반전하면 walking 0)
+            default: return unchecked((long)SplitMix64(seed ^ (ulong)gi));   // 난수 — 위치만으로 다시 계산 (상태 없음)
+        }
+    }
+    // 짝수 = 기본 패턴, 홀수 = 그 반전: 주소·반전 주소·교차·반전 교차·walking 1·walking 0·난수·반전 난수
+    public static long PatternValue(int p, long addr) { long v = Base(p / 2, addr, 0x9E3779B97F4A7C15UL); return (p % 2) == 1 ? ~v : v; }
+    public static int PlanThreads(int blocks, int requested, int cpus) {
+        int n = requested > 0 ? requested : cpus;
+        n = Math.Max(1, Math.Min(16, n));
+        return Math.Max(1, Math.Min(n, blocks / 4));   // 스레드마다 256MB(블록 4개) 이상
+    }
+    public static void Start(int megabytes) { Start(megabytes, 0); }
+    public static void Start(int megabytes, int threads) {
         if (Running) return;
-        StopFlag = false; Errors = 0; TestedMB = 0; Passes = 0; LastError = "";
-        worker = new Thread(() => Run(megabytes)); worker.IsBackground = true; worker.Priority = ThreadPriority.BelowNormal;
-        Running = true; worker.Start();
+        StopFlag = false; Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; FailMask = 0; FirstErrorSec = -1; LastError = ""; Threads = 0; RegionMB = 0;
+        lock (lk) { samples.Clear(); }
+        clock = Stopwatch.StartNew();
+        int mb = megabytes, th = threads, gen = Interlocked.Increment(ref generation);
+        main = new Thread(() => Run(mb, th, gen)); main.IsBackground = true; main.Priority = ThreadPriority.BelowNormal;
+        Running = true; main.Start();
     }
     public static void Stop() {
-        StopFlag = true; if (worker != null) worker.Join(15000); Running = false;
+        StopFlag = true;
+        Thread m = main; if (m != null) m.Join(15000);   // 스레드마다 블록(64MB) 하나 단위로 멈춤 — 함께 15초 안에
+        main = null; Running = false;
         // 다음 단계(GPU·전체 부하)가 메모리 부족 상태로 돌지 않도록 즉시 반환
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     }
-    static void Run(int megabytes) {
-        var blocks = new List<long[]>();
+    static bool Go(int gen) { return !StopFlag && gen == Volatile.Read(ref generation); }
+    static void Run(int megabytes, int threads, int gen) {
+        var bl = new List<long[]>();
+        Thread[] ws = null;
         try {
-            const int blockLongs = 64 * 1024 * 1024 / 8;   // 64MB 블록
             int count = Math.Max(1, megabytes / 64);
-            for (int b = 0; b < count && !StopFlag; b++) {
-                try { blocks.Add(new long[blockLongs]); } catch (OutOfMemoryException) { break; }
+            for (int b = 0; b < count && Go(gen); b++) {
+                try { bl.Add(new long[BlockLongs]); } catch (OutOfMemoryException) { break; }
             }
             // 한 블록도 못 잡으면 아무것도 시험하지 않은 채 '오류 0' 으로 도는 것을 막음 (화면에서 RAMFAIL 로 기록)
-            if (blocks.Count == 0) { LastError = "memory allocation failed"; return; }
-            ulong seed = 0x9E3779B97F4A7C15UL;
-            while (!StopFlag) {
-                for (int p = 0; p < PatternCount && !StopFlag; p++) {
-                    for (int b = 0; b < blocks.Count && !StopFlag; b++) {
-                        long[] a = blocks[b]; long baseIx = (long)b * a.Length;
-                        ulong x = seed ^ (ulong)(b + 1) * 0xBF58476D1CE4E5B9UL ^ (ulong)p;
-                        for (int i = 0; i < a.Length; i++) a[i] = Pat(p, baseIx + i, ref x);
-                        x = seed ^ (ulong)(b + 1) * 0xBF58476D1CE4E5B9UL ^ (ulong)p;
+            if (bl.Count == 0) { LastError = "memory allocation failed"; return; }
+            long[][] r = bl.ToArray(); region = r; RegionMB = r.Length * 64;
+            int n = PlanThreads(r.Length, threads, Environment.ProcessorCount);
+            threadPasses = new long[n]; Threads = n;
+            ws = new Thread[n];
+            for (int k = 0; k < n; k++) {
+                int id = k, lo = (int)((long)r.Length * k / n), hi = (int)((long)r.Length * (k + 1) / n);
+                ws[k] = new Thread(() => Work(id, lo, hi, gen)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
+            }
+            foreach (Thread t in ws) t.Start();
+            foreach (Thread t in ws) t.Join();
+        } catch (Exception e) {
+            LastError = e.Message; StopFlag = true;
+            if (ws != null) foreach (Thread t in ws) { try { if (t != null && t.IsAlive) t.Join(5000); } catch (Exception) { } }
+        }
+        finally { region = null; bl.Clear(); Running = false; }
+    }
+    static void Work(int id, int lo, int hi, int gen) {
+        long[][] r = region; long[] tp = threadPasses; if (r == null || tp == null) return;
+        long pass = 0;
+        try {
+            while (Go(gen)) {
+                ulong seed = SplitMix64(0xD1B54A32D192ED03UL ^ (ulong)(pass + 1));   // 반복마다 다른 난수
+                for (int p = 0; p < BaseCount && Go(gen); p++) {
+                    // A) 구역 전체에 P (오름차순)
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        for (int i = 0; i < a.Length; i++) a[i] = Base(p, g + i, seed);
+                        Interlocked.Add(ref Progress, 64);
+                    }
+                    // B) 오름차순: P 확인 → ~P
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        Inject(a, g);
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
                         for (int i = 0; i < a.Length; i++) {
-                            long want = Pat(p, baseIx + i, ref x);
-                            if (a[i] != want) { Interlocked.Increment(ref Errors); LastError = string.Format("block {0} index {1} pattern {2}", b, i, p); }
+                            long want = Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                            a[i] = ~want;
                         }
-                        Interlocked.Add(ref TestedMB, 64);
+                        Done(id, b, g + first, p, 'B', errs, mask, fw, fg);
+                    }
+                    // C) 내림차순: ~P 확인 → P (주소 순서를 거꾸로 — 이웃 셀 간섭)
+                    for (int b = hi - 1; b >= lo && Go(gen); b--) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
+                        for (int i = a.Length - 1; i >= 0; i--) {
+                            long want = ~Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                            a[i] = ~want;
+                        }
+                        Done(id, b, g + first, p, 'C', errs, mask, fw, fg);
+                    }
+                    // D) 오름차순: P 확인
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
+                        for (int i = 0; i < a.Length; i++) {
+                            long want = Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                        }
+                        Done(id, b, g + first, p, 'D', errs, mask, fw, fg);
                     }
                 }
-                Interlocked.Increment(ref Passes);
-                seed = seed * 6364136223846793005UL + 1442695040888963407UL;
+                if (!Go(gen)) break;   // 중간에 멈춘 반복은 세지 않음
+                pass++;
+                lock (lk) {
+                    tp[id] = pass;
+                    long m = long.MaxValue; foreach (long x in tp) { if (x < m) m = x; }
+                    Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
+                }
             }
-        } catch (Exception e) { LastError = e.Message; }
-        finally { blocks.Clear(); Running = false; }
+        } catch (Exception e) { lock (lk) { LastError = e.Message; } }
     }
-    static long Pat(int p, long addr, ref ulong x) {
-        switch (p) {
-            case 0: return addr;                                  // 주소 패턴
-            case 1: return ~addr;                                 // 반전 주소
-            case 2: return (addr & 1) == 0 ? 0x5555555555555555L : unchecked((long)0xAAAAAAAAAAAAAAAAUL);  // 교차 비트
-            case 3: return (addr & 1) == 0 ? unchecked((long)0xAAAAAAAAAAAAAAAAUL) : 0x5555555555555555L;  // 반전 교차 (각 비트를 0·1 모두 시험)
-            case 4: return 1L << (int)(addr & 63);                // walking 1 — 한 비트만 1 (이웃 비트 간섭)
-            case 5: return ~(1L << (int)(addr & 63));             // walking 0 — 한 비트만 0
-            default: x ^= x << 13; x ^= x >> 7; x ^= x << 17; return unchecked((long)x);  // 난수
+    static void Inject(long[] a, long g) {
+        long ix = Interlocked.Read(ref InjectIndex);
+        if (ix < g || ix >= g + a.Length) return;
+        if (Interlocked.CompareExchange(ref InjectIndex, -1, ix) == ix) a[ix - g] ^= InjectMask;
+    }
+    static void Done(int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+        Interlocked.Add(ref Progress, 64); Interlocked.Add(ref TestedMB, 64);
+        if (errs == 0) return;
+        Interlocked.Add(ref Errors, errs);
+        lock (lk) {
+            FailMask |= mask;
+            if (FirstErrorSec < 0) FirstErrorSec = clock.Elapsed.TotalSeconds;
+            // 사용자 모드에서는 물리 주소·슬롯을 알 수 없음 — 스레드·블록·순번·패턴·기대값·읽은 값만 남김
+            string x = string.Format("t{0} blk{1} idx{2} pat{3}{4} want {5:X16} got {6:X16} ({7} errors)", t, b, gi, p, ph, want, got, errs);
+            LastError = x;
+            if (samples.Count < 16) samples.Add(x);
         }
     }
 }
@@ -2145,15 +2254,21 @@ function Get-RamTestSizeMB {
         return [int][math]::Max(256, [math]::Min($freeMB * 0.7, $freeMB - 1536))   # int-ok: 정수 결과가 의도됨
     } catch { return 512 }
 }
-function Start-RamTest([int]$MB = 0) { Initialize-RamTest; if ($MB -le 0) { $MB = Get-RamTestSizeMB }; [PCCheckRamTest]::Start($MB) }
+function Start-RamTest([int]$MB = 0, [int]$Threads = 0) { Initialize-RamTest; if ($MB -le 0) { $MB = Get-RamTestSizeMB }; [PCCheckRamTest]::Start($MB, $Threads) }
 function Stop-RamTest { if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::Stop() } }
 function Test-RamTestStalled($State, [double]$ElapsedSec) {
-    # RAM 검사를 켠 지 20초가 지났는데 시험한 양이 0 이면 (메모리 확보 실패·중단) 시험되지 않은 것
-    return ($ElapsedSec -ge 20 -and [long]$State.TestedMB -le 0)
+    # RAM 검사를 켠 지 20초가 지났는데 진행한 양이 0 이면 (메모리 확보 실패·중단) 시험되지 않은 것
+    # 큰 영역은 처음 쓰기(A 단계)만 20초가 넘을 수 있으므로 확인한 양(TestedMB)이 아니라 진행량(Progress)으로 — 예전 상태 객체는 TestedMB
+    $p = Get-Prop $State 'Progress'; if ($null -eq $p) { $p = Get-Prop $State 'TestedMB' }
+    $n = Get-Num $p
+    return ($ElapsedSec -ge 20 -and ($null -eq $n -or $n -le 0))
 }
 function Get-RamTestState {
-    if (-not ('PCCheckRamTest' -as [type])) { return [pscustomobject]@{ Running = $false; Errors = 0; TestedMB = 0; Passes = 0 } }
-    return [pscustomobject]@{ Running = [PCCheckRamTest]::Running; Errors = [PCCheckRamTest]::Errors; TestedMB = [PCCheckRamTest]::TestedMB; Passes = [PCCheckRamTest]::Passes }
+    if (-not ('PCCheckRamTest' -as [type])) { return [pscustomobject]@{ Running = $false; Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; Threads = 0; RegionMB = 0; FailMask = ''; FirstErrorSec = $null; LastError = ''; Samples = @() } }
+    $t = [PCCheckRamTest]; $fe = $t::FirstErrorSec; $fm = $t::FailMask
+    # FailMask = 기대값과 읽은 값이 달랐던 비트를 모두 OR (한 비트만이면 특정 셀, 여러 비트면 타이밍·전압 불안정 쪽)
+    return [pscustomobject]@{ Running = $t::Running; Errors = $t::Errors; TestedMB = $t::TestedMB; Passes = $t::Passes; Progress = $t::Progress; Threads = $t::Threads; RegionMB = $t::RegionMB
+        FailMask = $(if ($fm -ne 0) { '0x' + $fm.ToString('X16', [Globalization.CultureInfo]::InvariantCulture) } else { '' }); FirstErrorSec = $(if ($fe -ge 0) { [math]::Round($fe, 1) } else { $null }); LastError = [string]$t::LastError; Samples = @($t::Samples) }
 }
 
 function ConvertFrom-NvThrottle([string]$Hex) {
@@ -2795,7 +2910,8 @@ function Start-Blackbox {
                     if ($codes.Count) { $ev = (@($ev) + $codes | Where-Object { $_ }) -join ' ; '; $sync.Events += $codes.Count }
                 }
                 $vals = @($s.Time, $sync.Stage, $s.CpuPct, $s.CpuPerfPct, $s.MemPct, $s.BoardTempC, $s.GpuTempC, $s.GpuUtilPct, $s.GpuPowerW, $s.GpuClockMHz, $s.GpuMemMB, $s.GpuThrottle,
-                    [int][bool]$sync.CpuStress, [int][bool]$sync.GpuStress, [int][bool]$ram.Running, $ram.Errors, $gpuErr, ($ev -replace ',', ';'))
+                    [int][bool]$sync.CpuStress, [int][bool]$sync.GpuStress, [int][bool]$ram.Running, $ram.Errors, $gpuErr,
+                    $(if ($ram.Running -and $ram.RegionMB -gt 0) { $ram.RegionMB } else { '' }), $(if ($ram.Running -and $ram.Threads -gt 0) { $ram.Threads } else { '' }), ($ev -replace ',', ';'))
                 Write-DurableLine $sync.Path (($vals | ForEach-Object { ConvertTo-CsvField $_ }) -join ',')
                 $sync.Rows++; $sync.Last = $s; $n++; $fails = 0; $sync.Warn = ''
               } catch {
@@ -3064,11 +3180,13 @@ function Read-BlackboxAnalysis([string]$Path) {
     # 긴 기록에서도 빠르도록 스크립트 블록 호출 없이 바로 변환
     $maxOf = { param($set, $col) $m = $null; $d = 0.0; $inv = [Globalization.CultureInfo]::InvariantCulture; $fl = [Globalization.NumberStyles]::Float
         foreach ($r in $set) { if ([double]::TryParse([string]$r[$col], $fl, $inv, [ref]$d) -and ($null -eq $m -or $d -gt $m)) { $m = $d } }; $m }
+    $ramRegion = & $maxOf $rows 'RamRegionMB'; $ramThreads = & $maxOf $rows 'RamThreads'
     $res = [ordered]@{
         File = [IO.Path]::GetFileName($Path); Rows = $rows.Count; Stopped = $stopped; Abrupt = $false
         Start = $null; End = $null; Minutes = 0
         MaxGpuTempC = (& $maxOf $rows 'GpuTempC'); MaxGpuPowerW = (& $maxOf $rows 'GpuPowerW'); MaxCpuPct = (& $maxOf $rows 'CpuPct'); MaxBoardTempC = (& $maxOf $rows 'BoardTempC')
         RamErrors = [int](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
+        RamRegionMB = $(if ($null -ne $ramRegion) { [int]$ramRegion }); RamThreads = $(if ($null -ne $ramThreads) { [int]$ramThreads })
         Last = $null; Events = $events; Level = 'ok'; Cause = ''; Title = ''; Detail = ''
     }
     if ($rows.Count -eq 0) { $res.Title = '블랙박스 기록이 비어 있음'; $res.Level = 'info'; return $res }
@@ -3129,7 +3247,7 @@ function Read-BlackboxAnalysis([string]$Path) {
     $ramFail = $events.ContainsKey('RAMFAIL')
 
     # 부가 신호
-    if ($res.RamErrors -gt 0) { $res.Notes += "RAM 검사 오류 $($res.RamErrors) 건 (RAM 불량이 거의 확실)" }
+    if ($res.RamErrors -gt 0) { $res.Notes += "RAM 검사 오류 $($res.RamErrors) 건 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정)" }
     if ($res.GpuTestErrors -gt 0) { $res.Notes += "VRAM 검사 오류 $($res.GpuTestErrors) 건 (그래픽카드 메모리 불량 의심)" }
     $res.CpuErrors = [int]$events['CPUERR']
     if ($res.CpuErrors -gt 0) { $res.Notes += "CPU 연산 오류 $($res.CpuErrors) 건 (같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심)" }
@@ -3204,7 +3322,7 @@ function Read-BlackboxAnalysis([string]$Path) {
         $res.Detail = "그래픽카드 메모리 검사(memtest_vulkan)에서 오류가 나왔습니다. 오버클럭을 끄고 다시 시험해도 나오면 그래픽카드 A/S 대상입니다.$noteText"
     } elseif ($res.RamErrors -gt 0) {
         $res.Level = 'bad'; $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사에서 오류 $($res.RamErrors) 건"
-        $res.Detail = "Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다. RAM 불량 가능성이 매우 높습니다. XMP/EXPO 를 끄고 한 개씩 꽂아 불량 모듈을 찾으세요.$noteText"
+        $res.Detail = "Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정). XMP/EXPO 를 끄고 다시 시험하세요 — 그래도 오류가 나오면 RAM 을 한 개씩 꽂아 불량 모듈을 찾으세요.$noteText"
     } elseif ($hwEvKeys.Count -or $psuSig) {
         $res.Level = 'warn'; $res.Title = "블랙박스: 테스트 중 오류 기록 ($([math]::Round($res.Minutes)) 분)"
         $res.Detail = "꺼지지는 않았지만 테스트 중 이상 신호가 기록되었습니다$(if ($hwEvText) { ": $hwEvText" })."
@@ -3396,7 +3514,11 @@ function Show-BlackboxDialog {
             $ce = Get-CpuStressErrors $st.Cpu
             if ($st.Box -and $ce -gt [long]$st.CpuErrSeen) { Add-BlackboxEvent $st.Box.Sync 'CPUERR'; $st.CpuErrSeen = $ce }
             if ($st.Ram -and $st.Box -and $st.Box.Sync.GpuSeen -notmatch 'RAMFAIL' -and (Test-RamTestStalled $rt ((Get-Date) - $st.RamStart).TotalSeconds)) { Add-BlackboxEvent $st.Box.Sync 'RAMFAIL'; $st.Box.Sync.GpuSeen += ' RAMFAIL' }
-            if ($rt.TestedMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.TestedMB / 1024, 1)) GB, 반복 $($rt.Passes) 회, 오류 $($rt.Errors) 건" }
+            if ([long]$rt.Errors -gt 0 -and [long]$rt.Errors -ge 2 * [long]$st.RamErrSeen -and [long]$rt.Errors -ne [long]$st.RamErrSeen) {
+                # 오류 표본(스레드·블록·순번·패턴·기대값·읽은 값)은 로그에 — 1·2·4·8… 건째에만 남겨 로그가 넘치지 않게
+                Write-PCLog "ram test errors $($rt.Errors) bits $($rt.FailMask) first $($rt.FirstErrorSec)s: $(@($rt.Samples) -join ' | ')"; $st.RamErrSeen = [long]$rt.Errors
+            }
+            if ($rt.RegionMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.RegionMB / 1024.0, 1)) GB · $($rt.Threads) 스레드 · 반복 $($rt.Passes) 회 · 오류 $($rt.Errors) 건$(if ($rt.FailMask) { " (오류 비트 $($rt.FailMask))" })" }
             if ($ce -gt 0) { $txt += " · CPU 연산 오류 $ce 건" }
             if ($sy.Events) { $txt += " · 오류 $($sy.Events) 건" }
             $txt += Get-BlackboxWarnText $sy
@@ -3412,7 +3534,7 @@ function Show-BlackboxDialog {
         try {
             # VRAM 단독 설정을 그대로 두었으면 정해진 시간 테스트로 (바꿨으면 직접 설정대로)
             $useVram = ($st.PresetPlan -and $manR.Checked -and $gpuChk.Checked -and -not $cpuChk.Checked -and -not $ramChk.Checked)
-            $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.Hold = 0.0
+            $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.RamErrSeen = 0; $st.Hold = 0.0
             $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = 0
             if ($st.Auto -or $gpuChk.Checked) {
                 # GPU 부하 도구를 미리 준비 (노하드는 재부팅마다 지워지므로 매번 받음). 실패하면 바로 알림
@@ -4290,6 +4412,10 @@ $script:EnPairs = @(
     @('RE: \(클럭 (\d+)%\)', ' (clock $1%)'),
     @('RE: · RAM 검사 ([\d\.]+) GB, 오류 (\d+) 건', ' · RAM test $1 GB, errors $2'),
     @('RE: · RAM 검사 ([\d\.]+) GB, 반복 (\d+) 회, 오류 (\d+) 건', ' · RAM test $1 GB, $2 passes, errors $3'),
+    @('RE: · RAM 검사 ([\d\.]+) GB · (\d+) 스레드 · 반복 (\d+) 회 · 오류 (\d+) 건', ' · RAM test $1 GB · $2 threads · $3 passes · $4 errors'), @('RE: \(오류 비트 (0x[0-9A-F]+)\)', ' (error bits $1)'),
+    @('RE:RAM 검사 오류 (\d+) 건 \(메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정\)', 'RAM test errors: $1 (memory errors confirmed - faulty RAM or unstable XMP/EXPO / memory controller)'),
+    @('RE: · ([\d\.]+) GB · (\d+) 스레드', ' · $1 GB · $2 threads'), @(' · 여유 메모리 부족 — 다른 프로그램을 닫고 다시', ' · not enough free memory - close other programs and retry'),
+    @('Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정). XMP/EXPO 를 끄고 다시 시험하세요 — 그래도 오류가 나오면 RAM 을 한 개씩 꽂아 불량 모듈을 찾으세요.', 'Values written to memory read back differently (memory errors confirmed - faulty RAM or unstable XMP/EXPO / memory controller). Disable XMP/EXPO and test again - if errors remain, test one stick at a time to find the bad module.'),
     @('RE:^표준 \(약 (\d+)분\)$', 'Standard (~$1 min)'), @('RE:^빠른 \(약 (\d+)분\)$', 'Quick (~$1 min)'), @('RE:^장시간 \(약 (\d+)분\)$', 'Long (~$1 min)'),
     @('RE:VRAM 단독 검사 \(memtest_vulkan, 약 (\d+) 분\)', 'VRAM-only test (memtest_vulkan, ~$1 min)'),
     @('RE:GPU 상시 기록: (\d+) 분 동안 이상 없음', 'GPU continuous log: no problems in $1 min'), @('RE:GPU 상시 기록: 그래픽카드 고온 \(최고 ([\d.]+) °C\)', 'GPU continuous log: graphics card running hot (max $1 °C)'),

@@ -1781,6 +1781,124 @@ It 'memtest_vulkan 출력 해석과 VRAM 오류·시작 실패 판정' {
     $b = Read-BlackboxAnalysis (New-Bb2File 'g2.csv' $all -Stop)
     Assert ($b.Title -notmatch '전 단계 통과') 'GPU 미시험이면 전 단계 통과 아님'; Assert ($b.Detail -match 'GPU 단계는 시험되지 않음') '안내'
 }
+It 'VRAM 검사 무결성: memtest_vulkan 판정 줄은 대소문자 구분(진행 줄 Passed 는 통과 아님), 시작 실패·중간 종료 구분, 검사 장치 확인, 도구 자식 프로세스까지 종료' {
+    $nl = "`n"
+    $head = "https://github.com/GpuZelenograd/memtest_vulkan v0.5.0 by GpuZelenograd${nl}To finish testing use Ctrl+C${nl}${nl}1: Bus=0x01:00 DevId=0x2504   12GB NVIDIA GeForce RTX 3060${nl}2: Bus=0x00:00 DevId=0x4680   16GB Intel(R) UHD Graphics 770${nl}${nl}    ...testing default device confirmed${nl}"
+    $start = "Standard 5-minute test of 1: Bus=0x01:00 DevId=0x2504   12GB NVIDIA GeForce RTX 3060${nl}"
+    $it1 = "      1 iteration. Passed  0.0288 seconds  written:    3.2GB 352.9GB/sec        checked:    6.5GB 331.9GB/sec${nl}"
+    $it2 = "     36 iteration. Passed  1.0283 seconds  written:  113.8GB 346.1GB/sec        checked:  227.5GB 325.2GB/sec${nl}"
+    $pass = "Standard 5-minute test PASSed! Just press Ctrl+C unless you plan long test run.${nl}Extended endless test started; testing more than 2 hours is usually unneeded${nl}use Ctrl+C to stop it when you decide it's enough${nl}"
+    # 진행 줄의 'Passed' 는 통과가 아님 (예전 판은 대소문자 무시로 읽어 시작하자마자 통과로 기록)
+    $s = Get-MemtestStatus ($head + $start + $it1 + $it2)
+    Assert ($s.Testing -and -not $s.Passed -and -not $s.Failed -and -not $s.InitFailed -and -not $s.Aborted -and $s.Errors -eq 0) "진행 중: $($s | ConvertTo-Json -Compress)"
+    Assert ($s.DevId -eq '2504' -and $s.DevName -eq 'NVIDIA GeForce RTX 3060') "검사 장치: $($s.DevId) / $($s.DevName)"
+    Assert-Eq (Get-MemtestStatus ("Standard 5-minute test of 1: Bus=0x03:00 DevId=0x744C API 1.4.329  0x800175  24GB AMD Radeon RX 7900 XTX`r`n")).DevName 'AMD Radeon RX 7900 XTX' '자세히 모드 줄·CRLF'
+    $s = Get-MemtestStatus ($head + $start + $it1 + $it2 + $pass)
+    Assert ($s.Passed -and -not $s.Failed -and -not $s.Aborted) '표준 5분 테스트 PASSed'
+    # 오류: ERRORS FOUND 판정·오류 블록 수
+    $eb = "Error found. Mode NEXT_RE_READ, total errors 0x20 out of 0x2C000000 (0.00000007%)${nl}Errors address range: 0x30000000..=0x30000FFF  iteration:1${nl}"
+    $s = Get-MemtestStatus ($start + $it1 + $eb + $eb + "Standard 5-minute test fail - ERRORS FOUND${nl}")
+    Assert ($s.Failed -and -not $s.Passed -and $s.Errors -eq 2) "오류 판정: $($s | ConvertTo-Json -Compress)"
+    # 시작 실패: Vulkan 로더 없음·장치 없음 (시작 전 'Runtime error' 한 줄만으로는 아직 실패 아님 — 도구가 메모리를 줄여 다시 시도)
+    Assert (Get-MemtestStatus "x${nl}${nl}memtest_vulkan: early exit during init: The library failed to load${nl}").InitFailed '로더 없음'
+    $s = Get-MemtestStatus "Runtime error: No device at given index${nl}Using in-process testing method${nl}"
+    Assert (-not $s.InitFailed -and -not $s.Aborted) '다시 시도 중이면 아직 실패 아님'
+    $s = Get-MemtestStatus "Runtime error: No device at given index${nl}${nl}memtest_vulkan: INIT OR FIRST testing failed due to runtime error${nl}"
+    Assert ($s.InitFailed -and -not $s.Aborted) '장치 없음 = 시작 실패'
+    # 중간 종료: 시작 뒤 장치 끊김·검사 프로세스 비정상 종료 (예전 판은 'early exit during init' 을 시작 실패로 읽었음)
+    $s = Get-MemtestStatus ($start + $it1 + "Runtime error: ERROR_DEVICE_LOST while getting () in context wait_for_fences${nl}Seems child exited for no reason, code 69${nl}${nl}memtest_vulkan: First test passed, but THEN runtime error occured${nl}")
+    Assert ($s.Aborted -and $s.DeviceLost -and -not $s.InitFailed -and -not $s.Passed) "장치 끊김 중간 종료: $($s | ConvertTo-Json -Compress)"
+    $s = Get-MemtestStatus ($start + $it1 + "Unexpected code 101${nl}Destroying vk instance...${nl}${nl}memtest_vulkan: early exit during init: Exit code of test process can't be interpreted${nl}")
+    Assert ($s.Aborted -and -not $s.InitFailed) '검사 프로세스 비정상 종료 = 중간 종료'
+    Assert (-not (Get-MemtestStatus ($start + $it1 + "${nl}memtest_vulkan: no any errors, testing PASSed.${nl}")).Passed) '부모의 종료 판정(PASSed.)은 표준 5분 테스트 통과 아님'
+    Assert ((Get-MemtestStatus ($start + $it1 + "${nl}memtest_vulkan: no any errors, testing PASSed.${nl}")).Aborted) '판정 전에 끝나면 중간 종료'
+    Assert (Get-MemtestStatus "Testing 1: Bus=0x01:00 DevId=0x2504   12GB NVIDIA${nl}").Testing '예전 판(0.4.1 이하) 시작 줄'
+    Assert-Eq (Get-MemtestStatus '').Errors 0 '빈 출력'; Assert (-not (Get-MemtestStatus $null).Passed) 'null'
+    # 파일 읽기 (표준 출력 + .err, 쓰는 중인 파일)
+    $lg = Join-Path $OutDir 'gpu18.log'
+    [IO.File]::WriteAllText($lg, $start + $it1); [IO.File]::WriteAllText($lg + '.err', "Runtime error: ERROR_DEVICE_LOST while getting () in context wait_for_fences${nl}")
+    $g = Get-GpuLoadStatus $lg; Assert ($g.Testing -and $g.DeviceLost -and $g.DevId -eq '2504') "파일: $($g | ConvertTo-Json -Compress)"
+    # 검사 장치: 그래픽카드가 있는데 내장 그래픽·소프트웨어 장치를 검사하면 $false (Vulkan 이 그래픽카드를 못 볼 때)
+    $pc = @('PCI\VEN_10DE&DEV_2504&SUBSYS_397D1462&REV_A1\4&1', 'PCI\VEN_8086&DEV_4680&SUBSYS_7D251462&REV_0C\3&11583659&0&10')
+    Assert (Test-VramDeviceMatch '2504' 'NVIDIA GeForce RTX 3060' $pc) '그래픽카드 검사'
+    Assert (-not (Test-VramDeviceMatch '4680' 'Intel(R) UHD Graphics 770' $pc)) '내장 그래픽만 검사'
+    Assert (-not (Test-VramDeviceMatch '0000' 'Microsoft Direct3D12 (NVIDIA GeForce RTX 3060)' $pc)) '소프트웨어 장치(Direct3D12)'
+    Assert (Test-VramDeviceMatch '4680' 'Intel(R) UHD Graphics 770' @($pc[1])) '내장 그래픽만 있는 PC 는 내장 그래픽 검사가 맞음'
+    Assert ((Test-VramDeviceMatch '9999' 'Unknown' $pc) -and (Test-VramDeviceMatch '4680' 'x' @()) -and (Test-VramDeviceMatch '4680' 'x' $null)) '모르는 장치·목록 없음은 넘겨짚지 않음'
+    $amd = @('PCI\VEN_1002&DEV_744C&SUBSYS_1\1', 'PCI\VEN_1002&DEV_164E&SUBSYS_2\2')
+    Assert ((Test-VramDeviceMatch '744C' 'AMD Radeon RX 7900 XTX' $amd) -and -not (Test-VramDeviceMatch '164E' 'AMD Radeon(TM) Graphics' $amd)) 'AMD 그래픽카드 + AMD 내장 그래픽'
+    Assert (Test-VramDeviceMatch '4680' 'x' @('PCI\VEN_8086&DEV_4680&SUBSYS_2\2', 'PCI\VEN_1414&DEV_008E\1')) '가상 그래픽은 그래픽카드 아님'
+    # 도구 끝내기: 부모를 먼저 끝내고 memtest 자식 프로세스도 끝냄 (부모만 끝내면 자식이 GPU 를 계속 돌림), 콘솔 창 프로세스는 건드리지 않음
+    $script:Killed = New-Object System.Collections.ArrayList
+    $fake = [pscustomobject]@{ Id = 4242; HasExited = $false }
+    $fake | Add-Member -MemberType ScriptMethod -Name Kill -Value { [void]$script:Killed.Add("parent $($this.Id)"); $this.HasExited = $true }
+    function Get-CimInstance { param([string]$ClassName, [string]$Filter, $ErrorAction) if ($Filter -match 'ParentProcessId=4242') { @([pscustomobject]@{ Name = 'memtest_vulkan-v0.5.0.exe'; ProcessId = 5151 }, [pscustomobject]@{ Name = 'conhost.exe'; ProcessId = 6161 }) } }
+    function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) [void]$script:Killed.Add("child $Id") }
+    Stop-GpuLoad $fake
+    Assert-Eq ($script:Killed -join ',') 'parent 4242,child 5151' '부모 먼저, memtest 자식만'
+    $script:Killed.Clear(); Stop-GpuLoad $fake
+    Assert-Eq ($script:Killed -join ',') 'child 5151' '부모가 이미 끝났어도 남은 자식은 끝냄'
+    Stop-GpuLoad $null
+    Assert ((Test-GpuLoadExited $fake) -and -not (Test-GpuLoadExited $null)) '끝남 확인'
+}
+It 'VRAM 검사 무결성: 새 형식 기록은 표준 5분 테스트 판정을 봐야 권장 충족, 중간 종료·다른 장치 검사는 미달·전 단계 통과 아님, 예전 기록은 시간 기준 (JSON·영어)' {
+    $all = { param($ev) $r = @(); foreach ($k in 'idle', 'cpu', 'ram', 'gpu', 'full', 'pulse') { $r += (Rep 40 @($k, 100, 98, 60, 99, 250, '', 0, '')) }; foreach ($k in $ev.Keys) { $r[$k] = @($r[$k][0], 100, 98, 60, 99, 250, '', 0, $ev[$k]) }; , $r }
+    $vr = { param($a) @(Get-RecommendationCheck $a) | Where-Object { $_.Test -eq 'VRAM 검사' } }
+    $fr = { param($a) @(Get-RecommendationCheck $a) | Where-Object { $_.Test -match '전체 부하' } }
+    # 새 형식(GPUSTART) + 판정 PASSed → 통과·충족
+    $a = Read-BlackboxAnalysis (New-Bb2File 'v18a.csv' (& $all @{ 120 = 'GPUSTART'; 150 = 'VRAMPASS' }) -Stop)
+    Assert ($a.Level -eq 'ok' -and $a.Title -match '전 단계 통과' -and $a.VramPassed -and $a.VramVerdict) "PASSed: $($a.Title)"
+    Assert ((& $vr $a).Ok -and (& $vr $a).Got -match 'PASSed$') "VRAM 충족: $((& $vr $a).Got)"
+    Assert (-not ($a.Detail -match 'GPUSTART|VRAMPASS')) '진행 표시는 오류 아님'
+    # 새 형식 + 판정 없음(시간만 채움) → 미달 '표준 5분 테스트 미완료' (빠른 테스트처럼)
+    $b = Read-BlackboxAnalysis (New-Bb2File 'v18b.csv' (& $all @{ 120 = 'GPUSTART' }) -Stop)
+    Assert ($b.Level -eq 'ok' -and -not $b.VramPassed -and -not $b.VramVerdict) "판정 없음: $($b.Title)"
+    $row = & $vr $b; Assert (-not $row.Ok -and $row.Got -match '표준 5분 테스트 미완료') "판정 없음은 미달: $($row.Got)"
+    # 새 형식 + ERRORS FOUND → VRAM 불량, 권장 방법은 채움
+    $c = Read-BlackboxAnalysis (New-Bb2File 'v18c.csv' (& $all @{ 120 = 'GPUSTART'; 150 = 'VRAMERR' }) -Stop)
+    Assert ($c.Level -eq 'bad' -and $c.Cause -eq 'GPU_HW' -and $c.Title -eq '블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)') "ERRORS FOUND: $($c.Title)"
+    Assert ((& $vr $c).Ok -and (& $vr $c).Got -match 'ERRORS FOUND') '판정을 봤으면 권장 방법은 충족'
+    $c2 = Read-BlackboxAnalysis (New-Bb2File 'v18c2.csv' ((& $all @{ 120 = 'GPUSTART'; 150 = 'VRAMERR' }) | ForEach-Object { , (@($_) + @(3)) }) -Stop)
+    Assert-Eq $c2.Title '블랙박스: VRAM 검사에서 오류 3 건' '오류 수가 있으면 수로'
+    $c3 = Read-BlackboxAnalysis (New-Bb2File 'v18c3.csv' (& $all @{ 120 = 'GPUSTART'; 150 = 'GPULOST' }) -Stop)
+    Assert-Eq $c3.Title '블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' "장치 끊김만: $($c3.Title)"
+    # 도구 중간 종료 → 전 단계 통과 아님(일부 단계 확인 못 함), VRAM·전체 부하 미달
+    $d = Read-BlackboxAnalysis (New-Bb2File 'v18d.csv' (& $all @{ 120 = 'GPUSTART'; 130 = 'GPUSTOP' }) -Stop)
+    Assert ($d.Level -eq 'warn' -and $d.Title -match '일부 단계를 확인하지 못함' -and $d.Detail -match 'VRAM 검사 도구가 테스트 중에 끝나') "중간 종료: $($d.Title) / $($d.Detail)"
+    Assert (-not (& $vr $d).Ok -and (& $vr $d).Got -match '도구 중간 종료' -and (& $vr $d).Got -notmatch '미완료') "VRAM 미달: $((& $vr $d).Got)"
+    Assert ((& $fr $d).Got -match 'GPU 도구 중간 종료') "전체 부하 표시: $((& $fr $d).Got)"
+    # 그래픽카드가 아닌 장치를 검사 → 판정을 봤어도 미달, 전체 부하는 GPU 미시험
+    $e = Read-BlackboxAnalysis (New-Bb2File 'v18e.csv' (& $all @{ 120 = 'GPUSTART'; 125 = 'VRAMDEV'; 150 = 'VRAMPASS' }) -Stop)
+    Assert ($e.Level -eq 'warn' -and $e.Title -notmatch '전 단계 통과' -and $e.Detail -match '내장 그래픽') "다른 장치: $($e.Title)"
+    Assert (-not (& $vr $e).Ok -and (& $vr $e).Got -match '그래픽카드가 아닌 장치를 검사') "VRAM 미달: $((& $vr $e).Got)"
+    Assert (-not (& $fr $e).Ok -and (& $fr $e).Got -match 'GPU 미시험') "전체 부하 GPU 미시험: $((& $fr $e).Got)"
+    # 예전 기록(GPUSTART 없음): VRAMPASS 는 믿지 않고 시간 기준 (6분 이상 + 시작 실패 없음)
+    $o = Read-BlackboxAnalysis (New-Bb2File 'v18o.csv' (& $all @{ 121 = 'VRAMPASS' }) -Stop)
+    Assert (-not $o.VramPassed) '예전 VRAMPASS 는 통과로 보지 않음'
+    $an = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $true; Events = @{ VRAMPASS = 1 } }
+    Assert ((& $vr $an).Ok -and (& $vr $an).Got -notmatch 'PASSed') "예전 기록 7분은 시간으로 충족: $((& $vr $an).Got)"
+    $an.Stages = @([ordered]@{ Key = 'gpu'; Rows = 120 })
+    Assert (-not (& $vr $an).Ok) '예전 기록 2분은 VRAMPASS 가 있어도 미달'
+    $i = 0; foreach ($x in @($a, $b, $d, $e)) { $i++; $j = ConvertTo-Json -InputObject $x -Depth 6 | ConvertFrom-Json; Assert-Eq (& $vr $j).Ok (& $vr $x).Ok "JSON 으로 다시 읽어도 ($i)"; Assert-Eq (& $vr $j).Got (& $vr $x).Got "JSON 표시 ($i)" }
+    # 꺼짐: 도구가 일찍 끝난 뒤 GPU 단독 단계에서 꺼지면 GPU 탓이 아님, 꺼지기 직전에 끝났으면 그대로 GPU 단독
+    $g = (Rep 3 @('cpu', 100, 98, 60, 0, 30, '', 0, '')) + (Rep 40 @('gpu', 5, 100, 70, 99, 250, '', 0, ''))
+    $g1 = @($g); $g1[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $g1[5] = @('gpu', 5, 100, 40, 0, 20, '', 0, 'GPUSTOP')
+    Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g1.csv' $g1)).Title -match '대기') '일찍 끝났으면 대기와 같음'
+    $g2 = @($g); $g2[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $g2[40] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTOP ; GPULOST')
+    Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g2.csv' $g2)).Title -match 'GPU 단독') '꺼지기 직전에 끝났으면 GPU 단독 그대로'
+    $g3 = @($g); $g3[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART ; VRAMDEV')
+    Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g3.csv' $g3)).Title -match '대기') '그래픽카드가 아닌 장치를 검사했으면 GPU 탓 아님'
+    # 영어
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in $a, $b, $c, $c3, $d, $e) {
+            $t = Tr "$($x.Title) $($x.Detail)"; Assert ($t -notmatch '[가-힣]') "영어: $t"
+            foreach ($r in @(Get-RecommendationCheck $x)) { foreach ($v in $r.Test, $r.Need, $r.Got, $r.Result) { $t = Tr $v; Assert ($t -notmatch '[가-힣]') "영어 표: $t" } }
+            foreach ($t in @((Tr (Get-RecommendationCheckText $x)), (Tr (Get-RecommendationCheckHtml $x)))) { Assert ($t -notmatch '[가-힣]') "영어 안내: $t" }
+        }
+        Assert ((Tr (& $vr $b).Got) -match 'standard 5-minute test not finished') '영어 미완료'
+    } finally { $script:UiLang = $old }
+}
 It '수리 후 전 단계 통과 기록이 더 새로우면 이전 실패는 참고로만 (점수 감점 없음)' {
     $bad = Read-BlackboxAnalysis (New-Bb2File 'h1.csv' (Rep 4 @('full', 100, 97, 70, 99, 280, '', 0, '')))
     $all = @(); foreach ($k in 'idle', 'cpu', 'ram', 'gpu', 'full', 'pulse') { $all += (Rep 2 @($k, 100, 98, 60, 99, 250, '', 0, '')) }
@@ -2145,7 +2263,7 @@ It 'RAM 반복 횟수가 모자라면 RAM 단계를 늘림 (최대치까지)' {
     Assert-Eq (Get-StageHold $q ($qe + 0.1) 0 1) 0 '빠른 테스트는 1회면 충분'
 }
 It '권장 방법 대비: 반복·통과 기록을 읽고 오류로 세지 않음, 표·안내 (영어 번역)' {
-    $rows = (Rep 3 @('cpu', 100, 99, 45, 1, 35, '', 0, '')) + (Rep 4 @('ram', 20, 99, 40, 1, 30, '', 0, 'RAMPASS')) + (Rep 2 @('gpu', 5, 99, 70, 99, 200, '', 0, 'VRAMPASS'))
+    $rows = (Rep 3 @('cpu', 100, 99, 45, 1, 35, '', 0, '')) + (Rep 4 @('ram', 20, 99, 40, 1, 30, '', 0, 'RAMPASS')) + @(,@('gpu', 5, 99, 70, 99, 200, '', 0, 'GPUSTART')) + @(,@('gpu', 5, 99, 70, 99, 200, '', 0, 'VRAMPASS'))
     $a = Read-BlackboxAnalysis (New-Bb2File 'bb_rc.csv' $rows -Stop)
     Assert-Eq $a.RamPasses 4 'RAM 반복 4회'; Assert $a.VramPassed 'VRAM PASSed'; Assert-Eq $a.Level 'ok' "오류 아님: $($a.Title)"
     $c = @(Get-RecommendationCheck $a)
@@ -2588,7 +2706,7 @@ It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 VRAM �
     Assert (-not (@(Get-RecommendationCheck $j) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) 'JSON 으로 다시 읽어도 미달'
     $an2 = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $false; Events = @{} }
     Assert ((@(Get-RecommendationCheck $an2) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) '정상 7분은 충족'
-    $an3 = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 300 }); VramPassed = $true; Events = @{ VRAMPASS = 1 } }
+    $an3 = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 300 }); VramPassed = $true; Events = @{ GPUSTART = 1; VRAMPASS = 1 } }
     Assert ((@(Get-RecommendationCheck $an3) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) 'PASSed 는 충족'
     $old = $script:UiLang; $script:UiLang = 'en'
     try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]') "영어: $e" } finally { $script:UiLang = $old }

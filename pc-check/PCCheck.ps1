@@ -2604,15 +2604,22 @@ function Get-RecommendationCheck($A) {
         $got = "$p 회 반복$(if ($null -ne $rg -and $rg -gt 0) { " · $([math]::Round($rg / 1024.0, 1)) GB$(if ($null -ne $th -and $th -gt 0) { " · $([int]$th) 스레드" })" })$(if ($small) { ' · 여유 메모리 부족 — 다른 프로그램을 닫고 다시' })"
         $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = $got; Ok = ($p -ge 4 -and -not $small) }
     }
+    $ev = Get-Prop $A 'Events'; $has = { param($k) $null -ne (Get-Prop $ev $k) }   # JSON 으로 다시 읽어도 되게 Get-Prop
+    $gf = & $has 'GPUFAIL'; $gstop = & $has 'GPUSTOP'; $gdev = & $has 'VRAMDEV'
     if ($sec.ContainsKey('gpu')) {
-        # GPU 부하 도구가 시작되지 못했으면(GPUFAIL) 단계 시간이 채워져도 VRAM 은 시험되지 않음 (JSON 으로 다시 읽어도 되게 Get-Prop)
-        $vp = [bool](Get-Prop $A 'VramPassed'); $gf = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
-        $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })$(if ($gf) { ' · 시작 실패' })"; Ok = ($vp -or ($sec['gpu'] -ge 360 -and -not $gf)) }
+        # memtest_vulkan 제작사 기준은 '표준 5분 테스트' 판정(PASSed / ERRORS FOUND)까지 — 새 형식 기록(GPUSTART)은 판정을 봤을 때만 충족
+        # (시간만 채우고 도구가 중간에 끝났거나 판정 전에 단계가 끝났거나 그래픽카드가 아닌 장치를 검사했으면 미달)
+        # 예전 기록은 판정(VRAMPASS)을 믿을 수 없어 시간(6분)과 시작 실패만 봄
+        $gs = & $has 'GPUSTART'; $vpass = ($gs -and (& $has 'VRAMPASS')); $verr = ($gs -and (& $has 'VRAMERR'))
+        $got = "$(& $m $sec['gpu'])$(if ($vpass) { ' · PASSed' })$(if ($verr) { ' · ERRORS FOUND' })$(if ($gf) { ' · 시작 실패' })$(if ($gstop) { ' · 도구 중간 종료' })$(if ($gdev) { ' · 그래픽카드가 아닌 장치를 검사' })"
+        if ($gs -and -not ($vpass -or $verr -or $gf -or $gstop)) { $got += ' · 표준 5분 테스트 미완료' }
+        $ok = $(if ($gs) { ($vpass -or $verr) -and -not $gdev } else { $sec['gpu'] -ge 360 -and -not $gf })
+        $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = $got; Ok = $ok }
     }
     if ($sec.ContainsKey('full')) {
-        # GPU 부하 도구가 시작되지 못했으면 전체·출렁임 단계는 CPU 만 돈 것 — CPU+GPU 1시간 '충족' 아님
-        $fl = $sec['full'] + [double]$sec['pulse']; $gff = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
-        $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = "$(& $m $fl)$(if ($gff) { ' · GPU 미시험' })"; Ok = ($fl -ge 3540 -and -not $gff) }
+        # GPU 부하 도구가 시작되지 못했거나 그래픽카드가 아닌 장치를 돌렸으면 전체·출렁임 단계는 CPU 만 돈 것, 도구가 중간에 끝났으면 일부만 — CPU+GPU 1시간 '충족' 아님
+        $fl = $sec['full'] + [double]$sec['pulse']; $gff = ($gf -or $gdev)
+        $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = "$(& $m $fl)$(if ($gff) { ' · GPU 미시험' } elseif ($gstop) { ' · GPU 도구 중간 종료' })"; Ok = ($fl -ge 3540 -and -not $gff -and -not $gstop) }
     }
     if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
     return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
@@ -3507,14 +3514,18 @@ function Start-Blackbox {
                 $ev = Get-BlackboxPending $sync   # 화면 쪽에서 알려 온 사건 (예: GPU 도구 실패)
                 $gpuErr = $null
                 if ($sync.GpuLog -and ($n % 3) -eq 0) {
-                    # memtest_vulkan 출력에서 VRAM 오류·장치 끊김·시작 실패를 읽어 기록
+                    # memtest_vulkan 출력에서 VRAM 오류·장치 끊김·시작 실패·중간 종료·표준 5분 테스트 판정·검사 장치를 읽어 기록
                     $g = Get-GpuLoadStatus $sync.GpuLog
                     $gpuErr = $g.Errors; $sync.GpuErrors = $g.Errors
-                    # memtest_vulkan 이 '표준 5분 테스트 PASSed' 를 내면 (제작사 기준 통과) 한 번 기록
-                    if ($g.Passed -and $sync.GpuSeen -notmatch 'VRAMPASS') { $sync.GpuSeen += ' VRAMPASS'; $ev = ($ev + ' ; VRAMPASS').Trim(' ;') }
-                    foreach ($k in 'GPUFAIL', 'GPULOST') {
-                        if ((($k -eq 'GPUFAIL' -and $g.InitFailed) -or ($k -eq 'GPULOST' -and $g.DeviceLost)) -and $sync.GpuSeen -notmatch $k) { $sync.GpuSeen += " $k"; $ev = ($ev + ' ; ' + $k).Trim(' ;') }
+                    # 표준 5분 테스트 판정(통과 VRAMPASS·오류 VRAMERR)과 도구 상태(시작 실패 GPUFAIL·장치 끊김 GPULOST·중간 종료 GPUSTOP)는 한 번씩만
+                    $add = @()
+                    if ($g.Passed) { $add += 'VRAMPASS' }; if ($g.Failed) { $add += 'VRAMERR' }
+                    if ($g.InitFailed) { $add += 'GPUFAIL' }; if ($g.DeviceLost) { $add += 'GPULOST' }; if ($g.Aborted) { $add += 'GPUSTOP' }
+                    # 검사 장치: 그래픽카드가 있는데 내장 그래픽·소프트웨어 장치를 검사하면 VRAMDEV (시작 줄을 처음 볼 때 한 번만 확인)
+                    if ($g.Testing -and $g.DevId -and $null -ne $sync.VideoIds -and $sync.GpuSeen -notmatch 'VRAMCHK') {
+                        $sync.GpuSeen += ' VRAMCHK'; if (-not (Test-VramDeviceMatch $g.DevId $g.DevName $sync.VideoIds)) { $add += 'VRAMDEV' }
                     }
+                    foreach ($k in $add) { if ($sync.GpuSeen -notmatch "\b$k\b") { $sync.GpuSeen += " $k"; $ev = ($ev + ' ; ' + $k).Trim(' ;') } }
                 } elseif ($null -ne $sync.GpuErrors) { $gpuErr = $sync.GpuErrors }
                 if (-not $noEvents -and ($n % 5) -eq 4) {
                     $now = Get-Date; $codes = @(Get-RecentHwEvents $lastPoll $sync.SkipDisks $sync.LetterMap); $lastPoll = $now
@@ -3753,21 +3764,63 @@ function Start-GpuLoad([string]$LogPath) {
     return (Start-Process -FilePath $p -WorkingDirectory (Split-Path $p) -PassThru)
 }
 function Get-GpuLoadStatus([string]$LogPath) {
-    # memtest_vulkan 출력 해석: 'Error found' 줄 수, ERROR_DEVICE_LOST, 'early exit during init'
-    $r = [pscustomobject]@{ Errors = 0; DeviceLost = $false; InitFailed = $false; Passed = $false; Testing = $false }
+    # memtest_vulkan 출력 파일(표준 출력 + .err)을 읽어 해석 (쓰는 중인 파일도 읽을 수 있게 공유 모드로)
     $txt = ''
     foreach ($f in @($LogPath, ($LogPath + '.err'))) {
         if ($f -and (Test-Path -LiteralPath $f)) { try { $fs = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); try { $txt += (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() } } catch {} }
     }
-    if (-not $txt) { return $r }
-    $r.Errors = ([regex]::Matches($txt, '(?im)^\s*Error found')).Count
-    $r.DeviceLost = $txt -match 'ERROR_DEVICE_LOST'
-    $r.InitFailed = $txt -match 'early exit during init'
-    $r.Passed = $txt -match 'PASSed'
-    $r.Testing = $txt -match '(?m)^\s*Testing\s+\d'
+    return (Get-MemtestStatus $txt)
+}
+function Get-MemtestStatus([string]$Text) {
+    # memtest_vulkan(v0.5.0) 출력 해석 (순수 함수). 대소문자를 구분 — 진행 줄마다 'Passed' 가 들어 있어 대소문자 무시로 'PASSed' 를 찾으면
+    # 시작하자마자 통과로 읽힘. 도구는 스스로 끝나지 않고(표준 5분 테스트 판정 뒤에도 계속 검사) 끝났다면 중간 종료·시작 실패
+    # Errors = 'Error found' 블록 수, Testing = 시작 줄('Standard 5-minute test of …', 예전 판 'Testing N:'), DevId·DevName = 검사하는 장치
+    # Passed·Failed = 표준 5분 테스트 판정, InitFailed = 시작 전에 도구가 끝남, Aborted = 시작 뒤에 도구가 끝남 (끝날 때 부모가 남기는 줄로 판단 —
+    # 시작 전 'Runtime error' 한 줄은 메모리를 줄여 다시 시도할 수 있어 끝난 것이 아님)
+    $r = [pscustomobject]@{ Errors = 0; DeviceLost = $false; InitFailed = $false; Aborted = $false; Passed = $false; Failed = $false; Testing = $false; DevId = ''; DevName = '' }
+    if (-not $Text) { return $r }
+    $o = [Text.RegularExpressions.RegexOptions]::Multiline
+    $r.Errors = [regex]::Matches($Text, '^\s*Error found\. Mode', $o).Count
+    $r.DeviceLost = $Text.Contains('ERROR_DEVICE_LOST')
+    $st = [regex]::Match($Text, '^Standard 5-minute test of \d+: Bus=0x[0-9A-F]+:[0-9A-F]+ DevId=0x([0-9A-F]{4,}) .*?\d+GB ([^\r\n]+)', $o)
+    $old = [regex]::Match($Text, '^\s*Testing\s+\d+:', $o)
+    $r.Testing = ($st.Success -or $old.Success)
+    if ($st.Success) { $r.DevId = $st.Groups[1].Value; $r.DevName = $st.Groups[2].Value.Trim() }
+    $r.Passed = [regex]::IsMatch($Text, '^Standard 5-minute test PASSed!', $o)
+    $r.Failed = [regex]::IsMatch($Text, '^Standard 5-minute test fail - ERRORS FOUND', $o)
+    $end = [regex]::Match($Text, '^(memtest_vulkan: |Seems child exited for no reason|Unexpected code )', $o)
+    if ($end.Success) { if ($r.Testing) { $r.Aborted = $true } else { $r.InitFailed = $true } }
     return $r
 }
-function Stop-GpuLoad($Proc) { if ($Proc) { try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {} } }
+function Get-VideoControllerIds {
+    # 그래픽 장치 경로 목록 (VRAM 검사 도구가 그래픽카드를 검사하는지 확인용). 실패하면 빈 목록
+    try { return @(Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { [string]$_.PNPDeviceID } | Where-Object { $_ }) } catch { return @() }
+}
+function Test-VramDeviceMatch([string]$DevId, [string]$Name, $PnpIds) {
+    # VRAM 검사 도구가 그래픽카드를 검사하는지 (순수 함수). Vulkan 이 그래픽카드를 못 보면(드라이버 문제) 내장 그래픽·소프트웨어 장치를 대신 검사함
+    # 그래픽카드(내장이 아닌 PCI 그래픽)가 있는데 소프트웨어 장치나 내장 그래픽을 검사하면 $false. 확인할 수 없으면 $true (넘겨짚지 않음)
+    $ids = @(@(Get-Arr $PnpIds) | ForEach-Object { Get-PnpIdInfo ([string]$_) } | Where-Object { $_.Bus -eq 'PCI' -and $_.Ids -match '^VEN_' })
+    $disc = @($ids | Where-Object { -not (Test-IntegratedGpuId $_.Ids) -and $_.Ids -notmatch '^VEN_(1414|15AD|1234|80EE|1AF4|1B36)&' })
+    if (-not $disc.Count) { return $true }   # 그래픽카드가 없으면(내장 그래픽만) 내장 그래픽을 검사하는 것이 맞음
+    if ($Name -match 'Microsoft Direct3D12|Microsoft Basic Render|llvmpipe|SwiftShader|Dozen') { return $false }
+    if ($DevId -notmatch '^[0-9A-Fa-f]{4}$') { return $true }
+    $hit = @($ids | Where-Object { $_.Ids -match ('&DEV_' + $DevId.ToUpperInvariant() + '$') })
+    if (-not $hit.Count) { return $true }
+    return [bool](@($hit | Where-Object { -not (Test-IntegratedGpuId $_.Ids) }).Count)
+}
+function Get-GpuLoadChildren($Proc) {
+    # memtest_vulkan 창(부모)이 띄운 검사 프로세스(자식) 번호 (실패하면 빈 목록)
+    try { return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$Proc.Id)" -ErrorAction Stop | Where-Object { [string]$_.Name -like 'memtest*' } | ForEach-Object { [int]$_.ProcessId }) } catch { return @() }
+}
+function Test-GpuLoadExited($Proc) { try { return [bool]$Proc.HasExited } catch { return $false } }
+function Stop-GpuLoad($Proc) {
+    # memtest_vulkan 은 창(부모)이 실제로 GPU 를 돌리는 검사 프로세스(자식)를 따로 띄움 — 부모만 끝내면 자식이 남아 GPU 를 계속 돌리므로 자식도 끝냄
+    # (부모를 먼저 끝내야 부모가 '검사 중 끝남' 줄을 기록에 남기지 않음 — 일부러 멈춘 것을 중간 종료로 오판하지 않게)
+    if (-not $Proc) { return }
+    $kids = @(Get-GpuLoadChildren $Proc)
+    try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+    foreach ($k in $kids) { try { Stop-Process -Id $k -Force -ErrorAction Stop } catch {} }
+}
 
 function Read-BlackboxAnalysis([string]$Path) {
     # 블랙박스 기록 분석 (순수 함수) — 마지막 상태와 '어느 단계'에서 끊겼는지로 원인 추정
@@ -3775,7 +3828,7 @@ function Read-BlackboxAnalysis([string]$Path) {
     $cols = $script:BlackboxColsV1 -split ','
     foreach ($l in $lines) { if ($l -and $l.StartsWith('Time,')) { $cols = $l.Trim() -split ','; break } }
     # 긴 기록(수 시간 = 수만 줄)에서 배열 += 는 줄 수의 제곱으로 느려지므로 List 에 모은 뒤 배열로 변환
-    $rowList = New-Object System.Collections.Generic.List[object]; $stopped = $false; $events = @{}
+    $rowList = New-Object System.Collections.Generic.List[object]; $stopped = $false; $events = @{}; $stopRow = $null
     foreach ($l in $lines) {
         if (-not $l -or $l.StartsWith('#') -or $l.StartsWith('Time,')) { continue }
         $v = $l -split ','
@@ -3783,7 +3836,7 @@ function Read-BlackboxAnalysis([string]$Path) {
         $r = @{}
         for ($i = 0; $i -lt $cols.Count; $i++) { $r[$cols[$i]] = $v[$i] }
         if ($r['Event'] -eq 'STOP') { $stopped = $true; continue }
-        if ($r['Event']) { foreach ($e in ($r['Event'] -split '\s*;\s*')) { if ($e) { $events[$e] = 1 + [int]$events[$e] } } }
+        if ($r['Event']) { foreach ($e in ($r['Event'] -split '\s*;\s*')) { if ($e) { $events[$e] = 1 + [int]$events[$e]; if ($e -eq 'GPUSTOP' -and $null -eq $stopRow) { $stopRow = $rowList.Count } } } }
         $rowList.Add($r)
     }
     $rows = $rowList.ToArray()
@@ -3853,11 +3906,16 @@ function Read-BlackboxAnalysis([string]$Path) {
         if ($r['RamTest'] -eq '1') { $ramTail = $true }
     }
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
-    # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
-    $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = $events.ContainsKey('VRAMPASS')
-    $evText = (($events.Keys | Where-Object { $_ -notin 'RAMPASS', 'VRAMPASS', 'EXTSTART' } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
+    # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS·VRAMERR = memtest_vulkan 표준 5분 테스트 판정, GPUSTART = VRAM 검사 도구 시작)와
+    # 도구 상태(GPUSTOP = 도구 중간 종료, VRAMDEV = 그래픽카드가 아닌 장치를 검사)는 오류가 아니므로 오류 목록에서 뺌 (VRAM 오류 수는 GpuTestErr 칸)
+    # VRAM 판정은 새 형식 기록(GPUSTART)에서만 믿음 — 예전 판은 진행 줄의 'Passed' 를 통과로 읽어 시작하자마자 VRAMPASS 를 남겼음
+    $gpuStart = $events.ContainsKey('GPUSTART')
+    $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = ($gpuStart -and $events.ContainsKey('VRAMPASS'))
+    $res.VramVerdict = ($gpuStart -and ($events.ContainsKey('VRAMPASS') -or $events.ContainsKey('VRAMERR')))
+    $infoKeys = @('RAMPASS', 'VRAMPASS', 'VRAMERR', 'EXTSTART', 'GPUSTART', 'GPUSTOP', 'VRAMDEV')
+    $evText = (($events.Keys | Where-Object { $_ -notin $infoKeys } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     # 도구 상태 표시(GPUFAIL·RAMFAIL·LOGERR)는 하드웨어 오류가 아님 — '테스트 중 오류'로 세어 디스크 등으로 오판하지 않게
-    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR', 'RAMPASS', 'VRAMPASS', 'EXTSTART' })
+    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin (@('GPUFAIL', 'RAMFAIL', 'LOGERR') + $infoKeys) })
     $hwEvText = (($hwEvKeys | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     $ramFail = $events.ContainsKey('RAMFAIL')
 
@@ -3868,8 +3926,10 @@ function Read-BlackboxAnalysis([string]$Path) {
     if ($res.CpuErrors -gt 0) { $res.Notes += "CPU 연산 오류 $($res.CpuErrors) 건 (같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심)" }
     if ($events.ContainsKey('LOGERR')) { $res.Notes += '기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)' }
     if ($events.ContainsKey('GPULOST')) { $res.Notes += '그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' }
-    $gpuFail = $events.ContainsKey('GPUFAIL')
+    $gpuFail = $events.ContainsKey('GPUFAIL'); $gpuStop = $events.ContainsKey('GPUSTOP'); $vramDev = $events.ContainsKey('VRAMDEV')
     if ($gpuFail) { $res.Notes += 'GPU 부하 도구가 시작되지 못해 GPU 단계는 시험되지 않음 (Vulkan 드라이버 확인)' }
+    if ($gpuStop) { $res.Notes += 'VRAM 검사 도구가 테스트 중에 끝나 그 뒤 GPU 부하·VRAM 은 시험되지 않음 (그래픽 드라이버 확인)' }
+    if ($vramDev) { $res.Notes += 'VRAM 검사 도구가 그래픽카드가 아닌 내장 그래픽(또는 소프트웨어 장치)을 검사함 — 그래픽카드 Vulkan 드라이버 확인' }
     if ($events.ContainsKey('RAMFAIL')) { $res.Notes += 'RAM 검사가 메모리를 확보하지 못해 RAM 단계는 시험되지 않음 (다른 프로그램을 닫고 다시)' }
     if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
@@ -3883,8 +3943,10 @@ function Read-BlackboxAnalysis([string]$Path) {
     $noteText = $(if ($res.Notes.Count) { ' ' + (($res.Notes | ForEach-Object { "[$_]" }) -join ' ') } else { '' })
 
     # GPU 도구가 돌지 않았다면 GPU 가 들어간 단계는 실제 부하 기준으로 다시 해석 (GPU 단독 → 대기, 전체·출렁임 → CPU 단독)
+    # 그래픽카드가 아닌 장치를 검사했거나 도구가 일찍(끝나기 30줄 이상 전에) 끝났어도 같음 — 꺼지기 직전에 끝난 것은 꺼짐과 함께 생긴 일일 수 있어 그대로
     $effStage = $res.LastStage
-    if ($events.ContainsKey('GPUFAIL')) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
+    $gpuIdle = ($gpuFail -or $vramDev -or ($gpuStop -and $null -ne $stopRow -and ($rows.Count - $stopRow) -ge 30))
+    if ($gpuIdle) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
     if ($events.ContainsKey('RAMFAIL') -and $effStage -eq 'ram') { $effStage = 'idle' }   # RAM 검사가 돌지 않았으면 RAM 단계는 사실상 대기
     # 직접 설정에서 RAM 검사만 돌던 중 꺼짐 → RAM 단계처럼 (RAM 검사 v2 는 모든 코어를 써서 CPU 사용률만 보면 '고부하' 로 보임)
     if ($effStage -eq 'manual' -and $ramTail -and -not $stress) { $effStage = 'ram' }
@@ -3934,8 +3996,9 @@ function Read-BlackboxAnalysis([string]$Path) {
     } elseif ($events.ContainsKey('OVERHEAT_STOP')) {
         $res.Level = 'bad'; $res.Cause = 'THERMAL'; $res.Title = '블랙박스: 과열 보호로 테스트 중지 (과열 의심)'
         $res.Detail = "테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 (최고 $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' })). 팬·먼지·써멀을 점검한 뒤 다시 시험하세요.$noteText"
-    } elseif ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('GPULOST')) {
-        $res.Level = 'bad'; $res.Cause = 'GPU_HW'; $res.Title = "블랙박스: VRAM 검사에서 오류 $($res.GpuTestErrors) 건"
+    } elseif ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('GPULOST') -or $events.ContainsKey('VRAMERR')) {
+        $res.Level = 'bad'; $res.Cause = 'GPU_HW'
+        $res.Title = $(if ($res.GpuTestErrors -gt 0) { "블랙박스: VRAM 검사에서 오류 $($res.GpuTestErrors) 건" } elseif ($events.ContainsKey('VRAMERR')) { '블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)' } else { '블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' })
         $res.Detail = "그래픽카드 메모리 검사(memtest_vulkan)에서 오류가 나왔습니다. 오버클럭을 끄고 다시 시험해도 나오면 그래픽카드 A/S 대상입니다.$noteText"
     } elseif ($res.RamErrors -gt 0) {
         $res.Level = 'bad'; $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사에서 오류 $($res.RamErrors) 건"
@@ -3948,14 +4011,14 @@ function Read-BlackboxAnalysis([string]$Path) {
     } else {
         $res.Level = 'ok'
         $done = @($order | Where-Object { $_ -in 'idle', 'cpu', 'ram', 'gpu', 'full', 'pulse' }).Count
-        if ($gpuFail -or $ramFail) { $done = 0 }   # 시험되지 않은 단계가 있으면 '전 단계 통과' 아님
+        if ($gpuFail -or $ramFail -or $gpuStop -or $vramDev) { $done = 0 }   # 시험되지 않은 단계가 있으면 '전 단계 통과' 아님
         $res.Title = $(if ($done -ge 6) { "블랙박스: 단계별 정밀 테스트 전 단계 통과 ($([math]::Round($res.Minutes)) 분)" } else { "블랙박스: 테스트 $([math]::Round($res.Minutes)) 분 동안 이상 없음" })
         $res.Detail = "최고 GPU $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' }) · CPU 최고 $(if ($null -ne $res.MaxCpuPct) { "$($res.MaxCpuPct)%" } else { '-' }).$noteText"
         # 지속된 온도 제한·클럭 하락은 과열 경고, 도구·기록 문제(GPU 도구 시작 실패·RAM 확보 실패·기록 오류)는 원인 없는 경고,
         # 그 밖의 참고 메모(한 번 순간 감속 신호 등)만 있으면 '이상 없음' 그대로 (GPU 상시 기록 분석과 같게, 파워로 넘겨짚지 않음)
         # 경고가 되면 제목도 '이상 없음·전 단계 통과' 대신 경고 내용으로 (통과 확인서·이전 실패 해결 처리는 Level ok 만)
         if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL'; $res.Title = "블랙박스: 테스트 중 온도 제한·클럭 하락 ($([math]::Round($res.Minutes)) 분)" }
-        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = ''; $res.Title = "블랙박스: 일부 단계를 확인하지 못함 ($([math]::Round($res.Minutes)) 분)" }
+        elseif ($gpuFail -or $ramFail -or $gpuStop -or $vramDev -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = ''; $res.Title = "블랙박스: 일부 단계를 확인하지 못함 ($([math]::Round($res.Minutes)) 분)" }
     }
     return $res
 }
@@ -4058,7 +4121,12 @@ function Show-BlackboxDialog {
         param([bool]$cpu, [bool]$gpu, [bool]$ram)
         if ($cpu) { if (-not $st.Cpu) { $st.Cpu = Start-CpuStress }; $st.Cpu.Sync.Pause = $false } elseif ($st.Cpu) { $st.Cpu.Sync.Pause = $true }
         if ($gpu -and -not $st.Gpu -and -not $st.GpuFailed) {
-            try { $gl = $null; if ($st.Box) { $gl = Get-GpuLogPath $st.Box.Path; $st.Box.Sync.GpuLog = $gl }; $st.Gpu = Start-GpuLoad -LogPath $gl }
+            try {
+                # 검사 장치 확인용 그래픽 장치 목록은 도구를 띄우기 전에 (기록기가 시작 줄을 먼저 읽어도 확인할 수 있게)
+                $gl = $null; if ($st.Box) { $st.Box.Sync.VideoIds = @(Get-VideoControllerIds); $gl = Get-GpuLogPath $st.Box.Path; $st.Box.Sync.GpuLog = $gl }; $st.Gpu = Start-GpuLoad -LogPath $gl
+                # GPUSTART = VRAM 판정을 대소문자 구분으로 읽는 새 형식 기록 (예전 기록의 VRAMPASS 는 믿지 않음)
+                if ($st.Box -and $st.Gpu -and $st.Box.Sync.GpuSeen -notmatch 'GPUSTART') { Add-BlackboxEvent $st.Box.Sync 'GPUSTART'; $st.Box.Sync.GpuSeen += ' GPUSTART' }
+            }
             catch {
                 # 다운로드·실행 실패: 기록에 남겨 'GPU 단계 미시험'으로 판정되게 함 (조용히 통과 처리 방지)
                 Write-PCLog "gpu load: $($_.Exception.Message)"; $st.Gpu = $null; $st.GpuFailed = $true
@@ -4088,6 +4156,15 @@ function Show-BlackboxDialog {
             if (-not $st.Box) { return }
             $sy = $st.Box.Sync; $l = $sy.Last
             $el = ((Get-Date) - $st.Start).TotalSeconds
+            if ($st.Gpu -and (Test-GpuLoadExited $st.Gpu)) {
+                # VRAM 검사 도구는 스스로 끝나지 않음 — 테스트 중에 끝났으면 시작 전이면 시작 실패, 시작 뒤면 중간 종료로 기록하고 다시 띄우지 않음
+                # (그 뒤 GPU 단계는 시험되지 않은 것으로 판정 — 조용히 통과 처리 방지)
+                $code = $null; try { $code = $st.Gpu.ExitCode } catch {}
+                $gs = Get-GpuLoadStatus $sy.GpuLog; $gk = $(if ($gs.Testing) { 'GPUSTOP' } else { 'GPUFAIL' })
+                Write-PCLog "gpu load exited during the test: code $code ($gk)"
+                if ($sy.GpuSeen -notmatch "\b$gk\b") { Add-BlackboxEvent $sy $gk; $sy.GpuSeen += " $gk" }
+                Stop-GpuLoad $st.Gpu; $st.Gpu = $null; $st.GpuFailed = $true; $sy.GpuStress = $false
+            }
             if ($l -and (Test-OverheatGuard $st $l.GpuTempC)) {
                 # 하드웨어 보호: 부하를 즉시 멈추고 기록에 남김
                 Add-BlackboxEvent $sy 'OVERHEAT_STOP'; Start-Sleep -Milliseconds 1500
@@ -4275,7 +4352,6 @@ function Install-MemtestVulkan {
     if (-not $exe) { throw '실행 파일을 찾지 못했습니다.' }
     return $exe.FullName
 }
-function Start-MemtestVulkan { $p = Install-MemtestVulkan; Start-Process -FilePath $p -WorkingDirectory (Split-Path $p) }
 
 function Install-BlueScreenView {
     $dir = Join-Path $script:WorkDir 'BlueScreenView'
@@ -4819,7 +4895,11 @@ $script:EnPairs = @(
     @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
     @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
     @('RE:CPU 부하 중 측정 (\d+)번에서 클럭이 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock below 60% in $1 readings under load (lowest $2%) (overheating or power limit)'),
-    @(' · 시작 실패', ' · failed to start'), @(' · GPU 미시험', ' · GPU not tested'),
+    @(' · 시작 실패', ' · failed to start'), @(' · GPU 미시험', ' · GPU not tested'), @(' · GPU 도구 중간 종료', ' · GPU tool stopped early'),
+    @(' · 도구 중간 종료', ' · tool stopped early'), @(' · 그래픽카드가 아닌 장치를 검사', ' · tested a device other than the graphics card'), @(' · 표준 5분 테스트 미완료', ' · standard 5-minute test not finished'),
+    @('VRAM 검사 도구가 테스트 중에 끝나 그 뒤 GPU 부하·VRAM 은 시험되지 않음 (그래픽 드라이버 확인)', 'The VRAM test tool ended during the test, so GPU load and VRAM were not tested after that (check the graphics driver)'),
+    @('VRAM 검사 도구가 그래픽카드가 아닌 내장 그래픽(또는 소프트웨어 장치)을 검사함 — 그래픽카드 Vulkan 드라이버 확인', "The VRAM test tool tested integrated graphics (or a software device) instead of the graphics card — check the graphics card's Vulkan driver"),
+    @('블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)', 'Black box: the VRAM test found errors (ERRORS FOUND)'), @('블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)', 'Black box: graphics card lost during the VRAM test (ERROR_DEVICE_LOST)'),
     @('RE:복구되지 않은 읽기 오류 (\d+) 회\.', 'Uncorrected read errors: $1.'),
     @('RE:SSD 온도 높음 \(([\d\.]+) °C\)', 'SSD temperature high ($1 °C)'),
     @('RE:HDD 온도 높음 \(([\d\.]+) °C\)', 'HDD temperature high ($1 °C)'),
@@ -5051,7 +5131,6 @@ $script:EnPairs = @(
     @('온도·전압 모니터링', 'Temperature monitor'), @('파워·GPU 부하 테스트', 'PSU/GPU load test'),
     @('memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel', 'memtest_vulkan (GitHub open source) · NVIDIA/AMD/Intel'), @('Windows 메모리 진단 (기본 내장)', 'Windows Memory Diagnostic (built in)'),
     @('HWiNFO 공식 사이트', 'HWiNFO official site'), @('OCCT 공식 사이트', 'OCCT official site'),
-    @("새 창에서 엔터를 누르면 시작합니다.`n최소 5~10분 실행 후 'PASSed' 가 나오면 정상, 'error' 가 보이면 VRAM 불량 의심입니다.`n끝내려면 그 창에서 Ctrl+C.`n테스트 중 PC 가 꺼지면 파워/그래픽카드 전원 문제일 가능성이 큽니다.", "Press Enter in the new window to start.`nRun at least 5–10 minutes: 'PASSed' means OK, any 'error' suggests faulty VRAM.`nPress Ctrl+C in that window to stop.`nIf the PC turns off during the test, the PSU/graphics power is the likely cause."),
     @("아래쪽 목록에서 빨간색으로 표시된 파일이 원인 후보입니다.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=하드웨어/RAM 가능성.", "Files highlighted in red in the lower list are the suspects.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=possibly hardware/RAM."),
     @("작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n결과는 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다.", "Save your work, then choose 'Restart now and check for problems'.`nAfter rebooting, run this program again to see the result in the report."),
     @('공식 사이트에서 받아 "Sensors-only" 로 실행하세요.', 'Download it from the official site and run it in "Sensors-only" mode.'),

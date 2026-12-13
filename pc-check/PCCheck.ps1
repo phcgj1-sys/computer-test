@@ -495,7 +495,7 @@ function Get-BugParamHint([string]$Code, $Params) {
         '0x9f' { if ($p[0] -eq 3) { return '장치가 절전·깨우기 전환을 끝내지 못함 — 장치 드라이버(USB·네트워크·그래픽) 업데이트' } elseif ($p[0] -eq 4) { return '전원 전환 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x133' { if ($p[0] -eq 0) { return '한 드라이버 작업이 너무 오래 걸림 — 저장장치(SSD 펌웨어)·네트워크 드라이버' } elseif ($p[0] -eq 1) { return '드라이버 작업이 누적되어 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x1a' { if ($p[0] -eq 0x41790) { return '메모리 페이지 표 손상 — RAM 불량에서 흔함 (XMP 끄고 RAM 검사)' } elseif ($p[0] -eq 0x61941) { return '잘못된 메모리 주소 참조 — 드라이버 또는 RAM' } }
-        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
+        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
  return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($st -eq [uint32]2147483651) { return '디버그 중단점 — 드라이버 오류' }
             elseif ($st -eq [uint32]3221225501) { return '잘못된 CPU 명령(Illegal instruction) — CPU 불안정(전압·오버클럭) 또는 드라이버' } }   # 0xC000001D
     }
@@ -1489,13 +1489,34 @@ function Get-Diagnosis {
     $biosD = ConvertTo-Date (Get-Prop $sys 'BIOSDate')
     $cpuName = [string](Get-Prop $sys 'CPU')
     # Intel 13·14세대 데스크톱 전압(Vmin) 불안정: 지금 쓰는 마이크로코드로 판단 (값을 모르면 BIOS 업데이트 안내만)
+    # 수리 후 더 새로운 '전 단계 통과' 블랙박스 기록이 있으면 그 이전 실패 기록은 해결된 것으로 봄 (아래 Intel CPU 오류 근거·블랙박스 안내가 같은 기준)
+    $bbAll = @(Get-Arr (Get-Prop $Data 'Blackbox'))
+    $passT = $null
+    foreach ($bb in $bbAll) {
+        if ([string](Get-Prop $bb 'Level') -eq 'ok' -and [string](Get-Prop $bb 'Title') -match '전 단계 통과') {
+            $e = ConvertTo-Date (Get-Prop $bb 'End'); if ($e -and ($null -eq $passT -or $e -gt $passT)) { $passT = $e }
+        }
+    }
     $vmin = Get-RaptorVminStatus $Data
     if ($vmin.Applies) {
         $vk = Get-VminRule; $vx = { param($v) '0x{0:X}' -f $v }
         # CPU 자체 오류 근거: WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령(0xC000001D), 블랙박스 CPU 연산 검증 오류
-        $ill = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -in '0x1e', '0x3b', '0x7e', '0x8e' -and (ConvertTo-NtStatus @(Get-Arr (Get-Prop $_ 'Params'))[0]) -eq [uint32]3221225501 }).Count
-        $cpuEv = @($whea | Where-Object { (Get-Num (Get-Prop $_ 'Id')) -in 18, 19 }).Count + @($crashes | Where-Object { $_.Code -in '0x124', '0x101' }).Count + $ill +
-            @(@(Get-Arr (Get-Prop $Data 'Blackbox')) | Where-Object { (Get-Num (Get-Prop $_ 'CpuErrors')) -gt 0 }).Count
+        #  (0x7E·0x8E 는 _M 형식 0x1000007E·0x1000008E 로도 기록됨)
+        $ill = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' -and (ConvertTo-NtStatus @(Get-Arr (Get-Prop $_ 'Params'))[0]) -eq [uint32]3221225501 }).Count
+        # 0x124 는 첫 매개변수가 0(Machine Check)·1(CMC)이거나 모를 때만 CPU 근거 — 3(NMI)·4(PCIe)는 메인보드·확장 카드·장치 쪽 (보고서 블루스크린 표의 해석과 같게)
+        #  매개변수는 같은 사건(30분 안)의 블루스크린 기록·덤프에서 (갑작스런 종료 기록에는 매개변수가 없음)
+        $w124 = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -eq '0x124' })
+        $c124 = 0
+        foreach ($x in @($crashes | Where-Object { $_.Code -eq '0x124' })) {
+            $p0 = $null
+            foreach ($w in $w124) {
+                $wt = ConvertTo-Date (Get-Prop $w 'T'); $wp = @(Get-Arr (Get-Prop $w 'Params'))
+                if ($x.T -and $wt -and $wp.Count -and [math]::Abs(($x.T - $wt).TotalMinutes) -lt 30) { $p0 = ConvertFrom-HexParam ([string]$wp[0]); if ($null -ne $p0) { break } }
+            }
+            if ($null -eq $p0 -or $p0 -le 1) { $c124++ }
+        }
+        $cpuEv = @($whea | Where-Object { (Get-Num (Get-Prop $_ 'Id')) -in 18, 19 }).Count + @($crashes | Where-Object { $_.Code -eq '0x101' }).Count + $c124 + $ill +
+            @($bbAll | Where-Object { (Get-Num (Get-Prop $_ 'CpuErrors')) -gt 0 -and -not ($passT -and ($be = ConvertTo-Date (Get-Prop $_ 'End')) -and $be -lt $passT) }).Count
         $bl = $(if ([string](Get-Prop (Get-Prop $Data 'Encryption') 'Protection') -eq 'on') { ' BitLocker 가 켜져 있으니 BIOS 업데이트 전에 48자리 복구 키를 먼저 확인하세요.' } else { '' })
         $upd = "메인보드 제조사 사이트에서 마이크로코드 $(& $vx $vk.Recommended) 이상이 들어간 최신 BIOS 로 업데이트하고, BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰세요."
         $rma = 'CPU 보증(RMA) 문의: 정품 박스 CPU 는 Intel 고객지원, 벌크(트레이) CPU 는 구입처, 완제품 PC 는 제조사. Intel 은 이 CPU 들의 보증을 2년 연장했습니다(구입일로부터 최대 5년).'
@@ -1520,15 +1541,8 @@ function Get-Diagnosis {
         & $find 'info' 'DRIVER' '빠른 시작(Fast Startup) 켜짐' '종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.' 0
     }
     # ---- 블랙박스(실시간 기록) — 노하드 등 이벤트 기록이 남지 않는 PC
-    # 수리 후 더 새로운 '전 단계 통과' 기록이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
-    $bbAll = @(Get-Arr (Get-Prop $Data 'Blackbox'))
+    # 수리 후 더 새로운 '전 단계 통과' 기록($passT, 위에서 계산)이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
     $bbLaptop = Test-Laptop $Data
-    $passT = $null
-    foreach ($bb in $bbAll) {
-        if ([string](Get-Prop $bb 'Level') -eq 'ok' -and [string](Get-Prop $bb 'Title') -match '전 단계 통과') {
-            $e = ConvertTo-Date (Get-Prop $bb 'End'); if ($e -and ($null -eq $passT -or $e -gt $passT)) { $passT = $e }
-        }
-    }
     foreach ($bb in $bbAll) {
         $lvl = [string](Get-Prop $bb 'Level'); $cz = [string](Get-Prop $bb 'Cause'); $tt = [string](Get-Prop $bb 'Title')
         if ($cz -and -not $script:Causes.Contains($cz)) { $cz = '' }   # 알 수 없는 원인 이름(다른 버전·손으로 고친 기록)은 원인 없이 표시

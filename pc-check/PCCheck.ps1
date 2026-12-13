@@ -259,7 +259,11 @@ function ConvertTo-EncryptionInfo([string]$Source, $ProtectionStatus, $Conversio
         # Win32_EncryptableVolume: ProtectionStatus 0 꺼짐·1 켜짐·2 알 수 없음, ConversionStatus 0 해독됨·1 암호화됨·2 암호화 중·3 해독 중·4 암호화 일시 중지·5 해독 일시 중지
         $ps = Get-Num $ProtectionStatus; $cs = Get-Num $ConversionStatus; if ($null -ne $cs) { $conv = [int]$cs }
         if ($ps -eq 1) { $prot = 'on' }
-        elseif ($ps -eq 0) { $prot = $(if ($cs -in 1, 2, 4) { 'suspended' } else { 'off' }) }   # 암호화돼 있는데 보호가 꺼짐 = 일시 중단 (장치 암호화 '활성화 대기' 포함)
+        elseif ($ps -eq 0) {
+            # 0 = 암호화 안 됨·암호화 진행 중·키가 풀려 있음 (Microsoft 문서). 다 암호화됐는데 보호가 꺼짐 = 일시 중단 (장치 암호화 '활성화 대기' 포함)
+            # 암호화 중(2)·암호화 일시 중지(4)는 TPM 보호기가 이미 걸려 있을 수 있어 켜짐으로 봄 (BIOS 작업 전 주의 쪽 — 탐색기 값 3 '암호화 중'과 같게)
+            $prot = $(if ($cs -eq 1) { 'suspended' } elseif ($cs -in 2, 4) { 'on' } else { 'off' })
+        }
     } elseif ($Source -eq 'shell') {
         # 탐색기 속성 System.Volume.BitLockerProtection (공식 문서가 없는 값 — 경고가 아닌 안내에만): 1 켜짐 · 3 암호화 중 · 6 켜짐(잠김) · 5 일시 중단 · 2 꺼짐
         $sv = Get-Num $ShellValue
@@ -269,7 +273,7 @@ function ConvertTo-EncryptionInfo([string]$Source, $ProtectionStatus, $Conversio
     return [ordered]@{ Source = $Source; Drive = $Drive; Protection = $prot; Conversion = $conv; RecoveryPassword = $rp }
 }
 function Get-SystemEncryption {
-    # 시스템 드라이브 BitLocker 상태 (읽기 전용 — 복구 키 값·보호기 ID 는 읽지도 저장하지도 않고, 설정도 바꾸지 않음)
+    # 시스템 드라이브 BitLocker 상태 (읽기 전용 — 복구 키 값은 읽지 않고, 숫자 암호 보호기는 개수만 셀 뿐 ID 는 저장·기록하지 않으며, 설정도 바꾸지 않음)
     $drv = [string]$env:SystemDrive; if ($drv -notmatch '^[A-Za-z]:$') { $drv = 'C:' }
     try {
         $v = @(Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$drv'" -ErrorAction Stop) | Select-Object -First 1
@@ -291,7 +295,7 @@ function Get-SystemEncryption {
     } catch {}
     return (ConvertTo-EncryptionInfo '' -Drive $drv)
 }
-function Get-EncryptionCaution($Enc) {
+function Get-EncryptionCaution($Enc, $IsAdmin) {
     # BIOS 업데이트·CMOS 초기화·메인보드 교체 안내가 나오는 프로그램이므로, BitLocker 가 켜져 있으면 복구 키부터 (안내만 — 감점·등급 영향 없음)
     if ($null -eq $Enc -or $Enc -is [string]) { return $null }
     $p = [string](Get-Prop $Enc 'Protection'); $rp = Get-Prop $Enc 'RecoveryPassword'; $src = [string](Get-Prop $Enc 'Source')
@@ -303,7 +307,7 @@ function Get-EncryptionCaution($Enc) {
                 Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다. $why 관리자 명령 프롬프트에서 'manage-bde -protectors -add $drv -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다)." }
         }
         return [ordered]@{ Level = 'info'; Title = 'BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요'
-            Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있습니다. $why 복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.$(if ($src -ne 'wmi') { ' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)' })" }
+            Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있습니다. $why 복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.$(if ($rp -isnot [bool]) { if ($IsAdmin -eq $false) { ' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)' } else { ' (복구 키가 있는지는 확인하지 못함)' } })" }
     }
     if ($p -eq 'suspended') {
         return [ordered]@{ Level = 'info'; Title = 'BitLocker 일시 중단 상태'
@@ -312,9 +316,11 @@ function Get-EncryptionCaution($Enc) {
     return $null
 }
 function Get-EncryptionBanner($Data) {
-    # 보고서 '가장 의심되는 원인'(해결 순서에 BIOS·메인보드 작업이 나옴) 위와 상담용 요약의 한 줄
+    # 보고서 머리말('지금 할 일' 바로 아래)·'가장 의심되는 원인'(해결 순서에 BIOS·메인보드 작업이 나옴) 위와 상담용 요약의 한 줄
     $e = Get-Prop $Data 'Encryption'; if ($null -eq $e -or $e -is [string]) { return '' }
     if ([string](Get-Prop $e 'Protection') -ne 'on') { return '' }
+    $rp = Get-Prop $e 'RecoveryPassword'
+    if ([string](Get-Prop $e 'Source') -eq 'wmi' -and $rp -is [bool] -and -not $rp) { return 'BitLocker 켜짐 · 복구 키 없음: BIOS 업데이트·초기화·메인보드 교체 전에 복구 키를 만들어 백업하세요' }
     return 'BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요'
 }
 function Get-EncryptionText($Enc, $IsAdmin) {
@@ -323,8 +329,9 @@ function Get-EncryptionText($Enc, $IsAdmin) {
     $rp = Get-Prop $Enc 'RecoveryPassword'
     switch ([string](Get-Prop $Enc 'Protection')) {
         'on' {
-            if ($rp -is [bool]) { if ($rp) { return '켜짐 (복구 키 있음)' } else { return '켜짐 (복구 키 없음)' } }
-            return '켜짐 (복구 키 확인은 관리자 권한 필요)'
+            $t = $(if ($rp -is [bool]) { if ($rp) { '켜짐 (복구 키 있음)' } else { '켜짐 (복구 키 없음)' } } elseif ($IsAdmin -eq $false) { '켜짐 (복구 키 확인은 관리자 권한 필요)' } else { '켜짐 (복구 키 확인 못 함)' })
+            if ((Get-Num (Get-Prop $Enc 'Conversion')) -in 2, 4) { $t += ' · 암호화 진행 중' }
+            return $t
         }
         'suspended' { return '일시 중단' }
         'off' { return '꺼짐' }
@@ -361,7 +368,11 @@ function Get-EventsSafe([string]$Log, $Ids, [string]$Provider, [datetime]$Since,
         }
     } catch { $st = Get-EventQueryStatus $_; $r = @() }   # 기록이 없으면 예외가 나므로 빈 배열
     # 읽지 못한 기록·상한(최근 N 건)에 걸린 기록을 남김 — 보고서가 읽은 것보다 많이 말하지 않도록 (수집 중에만)
-    if ($null -ne $script:EventQueryStats) { [void]$script:EventQueryStats.Add([ordered]@{ Log = $Log; Provider = $Provider; Ids = (@($Ids) -join ','); Status = $st; Count = $r.Count; Max = $Max; Capped = ($st -eq 'ok' -and $r.Count -ge $Max) }) }
+    if ($null -ne $script:EventQueryStats) {
+        $idt = (@($Ids | Where-Object { $null -ne $_ }) -join ',')
+        if ($XPath -and -not $idt) { $idt = (@([regex]::Matches($XPath, 'EventID!=(\d+)') | ForEach-Object { '!' + $_.Groups[1].Value }) -join ',') }   # XPath 로 뺀 ID (WHEA '17 제외')
+        [void]$script:EventQueryStats.Add([ordered]@{ Log = $Log; Provider = $Provider; Ids = $idt; Status = $st; Count = $r.Count; Max = $Max; Capped = ($st -eq 'ok' -and $r.Count -ge $Max) })
+    }
     return $r
 }
 function Get-EventData($e) {
@@ -832,7 +843,8 @@ function Get-Prop($o, [string]$n) {
 
 function Get-LogCoverage($Data) {
     # 실제로 남아 있는 Windows 기록 기간 (순수 함수) — 요청 기간보다 짧으면 그만큼만 '문제 없음'이라고 말할 수 있음
-    # 시작 = max(요청 기간 시작, System 가장 오래된 기록, 기간 안에서 System·Application 기록을 지운 마지막 시각). 예전 JSON(값 없음)은 $null
+    # 시작 = max(요청 기간 시작, System 가장 오래된 기록, 기간 안에서 System 기록을 지운 마지막 시각). 예전 JSON(값 없음)은 $null
+    # 꺼짐·블루스크린·WHEA·디스크 기록은 System 로그에 있음 → Application 만 지운 것은 범위를 줄이지 않고 AppClearT 로 따로 (프로그램 충돌·드라이버 오류 보고만 영향)
     $lc = Get-Prop $Data 'LogCoverage'; if ($null -eq $lc -or $lc -is [string]) { return $null }
     $m = Get-Prop $Data 'Meta'
     $req = [int](Get-Num (Get-Prop $m 'Days')); if ($req -le 0) { $req = 30 }
@@ -841,13 +853,17 @@ function Get-LogCoverage($Data) {
     $sys = Get-Prop $lc 'System'; if ($sys -is [string]) { $sys = $null }
     $old = ConvertTo-Date (Get-Prop $sys 'Oldest')
     if ($old -and $old -gt $start) { $start = $old }
-    $clearT = $null
+    $clearT = $null; $appClearT = $null
     foreach ($c in @(Get-Arr (Get-Prop $lc 'Clears'))) {
         if ($c -is [string]) { continue }
-        if ([string](Get-Prop $c 'Channel') -notmatch '^(System|Application)$') { continue }   # 다른 로그(Setup 등)를 지운 것은 상관없음
-        $t = ConvertTo-Date (Get-Prop $c 'T'); if ($t -and $t -gt $win -and $t -le $now -and ($null -eq $clearT -or $t -gt $clearT)) { $clearT = $t }
+        $ch = [string](Get-Prop $c 'Channel')
+        if ($ch -notmatch '^(System|Application)$') { continue }   # 다른 로그(Setup 등)를 지운 것은 상관없음
+        $t = ConvertTo-Date (Get-Prop $c 'T'); if (-not ($t -and $t -gt $win -and $t -le $now)) { continue }
+        if ($ch -eq 'System') { if ($null -eq $clearT -or $t -gt $clearT) { $clearT = $t } }
+        elseif ($null -eq $appClearT -or $t -gt $appClearT) { $appClearT = $t }
     }
     if ($clearT -and $clearT -gt $start) { $start = $clearT }
+    if ($appClearT -and $appClearT -le $start) { $appClearT = $null }   # System 기록 범위가 더 짧으면 그것이 다 말함
     $cd = [int][math]::Max([double]0, [math]::Floor(($now - $start).TotalDays))
     $inst = ConvertTo-Date (Get-Prop (Get-Prop $Data 'System') 'InstallDate')
     $size = Get-Num (Get-Prop $sys 'SizeMB'); $max = Get-Num (Get-Prop $sys 'MaxMB')
@@ -856,7 +872,7 @@ function Get-LogCoverage($Data) {
     elseif ($old -and $inst -and [math]::Abs(($inst - $old).TotalDays) -le 1) { $reason = 'install' }
     elseif ((Get-Prop $sys 'Full') -eq $true -or ($null -ne $size -and $null -ne $max -and $max -gt 0 -and $size -ge 0.9 * $max)) { $reason = 'size' }
     $fmt = { param($d) if ($d) { $d.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } else { '' } }
-    return [ordered]@{ Requested = $req; CoveredDays = $cd; Oldest = (& $fmt $old); ClearT = (& $fmt $clearT); Reason = $reason; MaxMB = $max }
+    return [ordered]@{ Requested = $req; CoveredDays = $cd; Oldest = (& $fmt $old); ClearT = (& $fmt $clearT); Reason = $reason; MaxMB = $max; AppClearT = (& $fmt $appClearT); Start = (Format-T $start); Span = [math]::Round(($now - $start).TotalDays, 4) }
 }
 function Get-LogCoverageText($Data) {
     # 보고서 '시스템 정보'의 한 줄: System 로그 가장 오래된 기록·건수·크기 (+ 기간 안에서 지운 시각)
@@ -877,17 +893,21 @@ function Get-ProblemTrend($Data, [int]$RecentDays = 7) {
     $m = Get-Prop $Data 'Meta'
     $now = ConvertTo-Date (Get-Prop $m 'Created'); if (-not $now) { $now = Get-Date }
     $days = [int](Get-Num (Get-Prop $m 'Days')); if ($days -le $RecentDays) { return $null }
-    $cut = $now.AddDays(-$RecentDays)
+    $cut = $now.AddDays(-$RecentDays); $from = $now.AddDays(-$days)
+    # Windows 기록이 지워졌거나 덮어써졌으면 남아 있는 기간만 '그 전' 으로 셈 — 비교할 기록이 7일도 안 남았으면 추세를 말하지 않음
+    $cov = Get-LogCoverage $Data
+    if ($cov -and $cov.Start) { $cs = ConvertTo-Date $cov.Start; if ($cs -and $cs -gt $from) { $from = $cs } }
+    $earlierDays = ($cut - $from).TotalDays
+    if ($earlierDays -le 0 -or ($from -gt $now.AddDays(-$days) -and $earlierDays -lt $RecentDays)) { return $null }
     $ts = @()
     # 블루스크린은 BugCheck 와 코드가 있는 Kernel-Power 41 로 두 번 남으므로, 41 은 코드 없는 것(전원 끊김)만 셈
     $ts += @(@(Get-Arr (Get-Prop $Data 'Shutdowns')) | Where-Object { -not (Format-BugCode (Get-Prop $_ 'Code')) } | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') })
     foreach ($k in 'BugChecks', 'Whea') { $ts += @(@(Get-Arr (Get-Prop $Data $k)) | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') }) }
     $ts += @(@(Merge-GpuEvents (Get-Prop $Data 'GpuEvents')) | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') })
-    $ts = @($ts | Where-Object { $_ -and $_ -ge $now.AddDays(-$days) -and $_ -le $now.AddMinutes(10) })   # 검사 시각보다 나중(시계가 과거로 돌아간 PC)은 '최근'으로 세지 않음
+    $ts = @($ts | Where-Object { $_ -and $_ -ge $from -and $_ -le $now.AddMinutes(10) })   # 검사 시각보다 나중(시계가 과거로 돌아간 PC)은 '최근'으로 세지 않음
     $recent = @($ts | Where-Object { $_ -ge $cut }).Count; $earlier = $ts.Count - $recent
-    $earlierDays = $days - $RecentDays
     $rising = ($recent -ge 3) -and (($recent / [double]$RecentDays) -ge 2.0 * ($earlier / [double]$earlierDays))
-    return [pscustomobject]@{ Recent = $recent; Earlier = $earlier; EarlierDays = $earlierDays; Rising = $rising }
+    return [pscustomobject]@{ Recent = $recent; Earlier = $earlier; EarlierDays = [int][math]::Floor($earlierDays + 0.0001); Rising = $rising }
 }
 function Merge-GpuEvents($Events) {
     # 한 번의 그래픽 드라이버 멈춤(TDR)은 Display 4101 과 Windows 오류 보고(LiveKernelEvent 141)로 두 번 남음 → 3분 안의 오류 보고는 같은 사건으로 보고 한 번만 셈
@@ -1506,22 +1526,27 @@ function Get-Diagnosis {
     if (-not (Get-Prop $meta 'IsAdmin')) { & $find 'info' 'META' '관리자 권한 없이 실행됨' '일부 기록(덤프 파일 등)을 읽지 못했을 수 있습니다. 원클릭검사.bat 으로 실행하세요.' 0 }
     if ($errs.Count) { & $find 'info' 'META' "일부 항목 수집 실패 $($errs.Count) 건" (($errs | ForEach-Object { "$(Get-Prop $_ 'Step'): $(Get-Prop $_ 'Msg')" }) -join ' / ') 0 }
     # ---- BitLocker: BIOS·메인보드 작업 전에 복구 키 (안내만, 감점 없음)
-    if ($enc = Get-EncryptionCaution (Get-Prop $Data 'Encryption')) { & $find $enc.Level 'META' $enc.Title $enc.Detail 0 }
+    if ($enc = Get-EncryptionCaution (Get-Prop $Data 'Encryption') (Get-Prop $meta 'IsAdmin')) { & $find $enc.Level 'META' $enc.Title $enc.Detail 0 }
     # ---- Windows 기록 범위 (이벤트 뷰어·신뢰성 모니터처럼 실제로 남은 기간) — 지워졌거나 덮어써졌으면 읽은 만큼만 말함
-    $cov = Get-LogCoverage $Data; $covClear = $false
-    if ($cov -and $cov.CoveredDays -lt $cov.Requested - 1) {
+    $cov = Get-LogCoverage $Data
+    # 7일 안에(요청 기간이 그보다 짧으면 그 기간 안에) System 기록이 지워짐 → 경고·판단 보류
+    $covClear = [bool]($cov -and $cov.Reason -eq 'cleared' -and $cov.CoveredDays -lt [math]::Min(7, $cov.Requested))
+    if ($cov -and ($cov.CoveredDays -lt $cov.Requested - 1 -or $covClear)) {
         $covWhy = switch ($cov.Reason) {
             'cleared' { "$($cov.ClearT) 에 기록이 지워짐 (정리 프로그램 등). " }
             'install' { "Windows 설치·대형 업데이트($($cov.Oldest)) 이후 기록만 있음. " }
             'size' { "기록 크기 한도($($cov.MaxMB) MB)로 오래된 기록이 덮어써짐. " }
             default { '' }
         }
-        $covClear = ($cov.Reason -eq 'cleared' -and $cov.CoveredDays -lt 7)
         $covTitle = $(if ($cov.CoveredDays -lt 1) { "Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 (요청 $($cov.Requested) 일)" } else { "Windows 기록이 최근 $($cov.CoveredDays) 일 분량만 남아 있음 (요청 $($cov.Requested) 일)" })
         & $find $(if ($covClear) { 'warn' } else { 'info' }) 'META' $covTitle "$($covWhy)그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요." 0
     }
+    if ($cov -and $cov.AppClearT) { & $find 'info' 'META' "프로그램 기록(Application)이 $($cov.AppClearT) 에 지워짐" '프로그램 충돌과 그래픽 드라이버 오류 보고(LiveKernelEvent)는 그 뒤 것만 셉니다. 꺼짐·블루스크린·하드웨어 오류(System 기록)는 그대로 남아 있습니다.' 0 }
     $eq = @(Get-Arr (Get-Prop $meta 'EventQueries') | Where-Object { $_ -and $_ -isnot [string] })
-    $eqLabel = { param($q) $pv = [string](Get-Prop $q 'Provider'); "$(Get-Prop $q 'Log')/$(if ($pv) { $pv } else { "ID $(Get-Prop $q 'Ids')" })" }
+    # 질의 이름: 로그/공급자 + ID (WHEA 는 17 과 '17 제외' 두 질의라 ID 가 있어야 구분됨)
+    $eqLabel = { param($q) $pv = [string](Get-Prop $q 'Provider'); $ids = [string](Get-Prop $q 'Ids')
+        $idt = $(if ($ids -match '^!') { "ID $($ids -replace '!', '') 제외" } elseif ($ids) { "ID $ids" } else { '' })
+        if ($pv) { "$(Get-Prop $q 'Log')/$pv$(if ($idt) { " ($idt)" })" } else { "$(Get-Prop $q 'Log')/$idt" } }
     $eqBad = @($eq | Where-Object { [string](Get-Prop $_ 'Status') -in 'denied', 'error' })
     if ($eqBad.Count) { & $find 'info' 'META' "일부 Windows 기록을 읽지 못함 ($($eqBad.Count) 건)" ((($eqBad | ForEach-Object { "$(& $eqLabel $_): $(if ([string](Get-Prop $_ 'Status') -eq 'denied') { '권한 없음' } else { '읽기 오류' })" }) -join ' · ') + ' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.') 0 }
     $eqCap = @($eq | Where-Object { (Get-Prop $_ 'Capped') -eq $true })
@@ -1574,9 +1599,9 @@ function Get-Diagnosis {
     $grade = if ($health -ge 90) { '양호' } elseif ($health -ge 70) { '주의' } elseif ($health -ge 40) { '점검 필요' } else { '위험' }
     # 노하드 + 블랙박스 기록 없음 + 문제 기록 없음: 기록이 지워져 '깨끗해 보일' 뿐이므로 양호라고 하지 않음
     if ($grade -eq '양호' -and $diskless -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (노하드: 블랙박스 기록 필요)' }
-    # 최근 7일 안에 기록이 지워짐 + 다른 문제 없음 + 블랙박스 기록 없음: 기록이 없어 깨끗해 보일 뿐이므로 양호라고 하지 않음
-    # 설정 안내(META: BitLocker·덤프 꺼짐 등)는 하드웨어 근거가 아니므로 판단 보류를 막지 않음
-    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count -and -not @($findings | Where-Object { $_.Level -in 'bad', 'warn' -and $_.Category -ne 'META' }).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
+    # 최근 7일 안에 System 기록이 지워짐 + 블랙박스 기록 없음: 기록이 없어 깨끗해 보일 뿐이므로 양호라고 하지 않음
+    # (덤프·페이지 파일 꺼짐 같은 작은 경고가 있어도 — 기록을 지우는 정리 프로그램이 함께 끄는 경우가 많음. 등급을 낮춘 실제 문제는 '양호' 조건이 이미 거름)
+    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
     $order = @{ bad = 0; warn = 1; info = 2; ok = 3 }
     $sorted = @($findings | Sort-Object @{ e = { $order[$_.Level] } }, @{ e = { - $_.Penalty } })
     if (@($sorted | Where-Object { $_.Level -in 'bad', 'warn' }).Count -eq 0) {
@@ -1712,7 +1737,7 @@ function Get-PassCertificateHtml($Data) {
     if (-not $pass.Count) { return '' }
     $p = $pass[0]; $end = ([string](Get-Prop $p 'End')).Replace('T', ' '); $min = [int](Get-Num (Get-Prop $p 'Minutes'))
     $shop = [string](Get-Prop (Get-Prop $Data 'Meta') 'Shop')
-    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([int](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
+    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([long](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
     return "<h2>정밀 테스트 통과 확인서</h2><div class='card cmp ok'><p><b>$(HtmlEnc "이 PC 는 $end 에 끝난 단계별 정밀 테스트($min 분)를 모두 통과했습니다.")</b></p>" +
         "<p>$(HtmlEnc '대기 → CPU(연산 검증) → RAM 검사 → GPU·VRAM → 전체 부하 → 전력 출렁임 단계를 꺼짐·오류 없이 마쳤습니다.')</p><p>$(HtmlEnc $err)</p>" +
         (Get-BlackboxStageTable $p) + (Get-RecommendationCheckHtml $p) + "$(if ($shop) { "<p>$(HtmlEnc "점검: $shop")</p>" })<p class='sub'>$(HtmlEnc '확인자 서명: ____________________')</p></div>"
@@ -1767,13 +1792,13 @@ function Get-SummaryText($Data, $Dx) {
     $c = $Dx.Counts
     [void]$L.Add("기록: 갑자기꺼짐 $($c.PowerLoss) · 블루스크린 $($c.Bsod) · 그래픽오류 $($c.Gpu) · WHEA $($c.Whea) · 디스크 $($c.Disk)")
     $top = @($Dx.Causes) | Select-Object -First 1
+    if ($ebn = Get-EncryptionBanner $Data) { [void]$L.Add($ebn) }   # BIOS 초기화 같은 '지금 할 일' 보다 먼저
     if ($top -and $top.Score -ge 30) { [void]$L.Add("지금 할 일: $(@($top.Steps)[0])") }
-    if ($ebn = Get-EncryptionBanner $Data) { [void]$L.Add($ebn) }
     # 노하드는 Windows 기록이 비어 있으므로 블랙박스 판정과 지난 검사 대비 결과를 함께 적음
     $bb = @(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1
     if ($bb -and (Get-Prop $bb 'Title')) { [void]$L.Add("블랙박스(최근): $(Get-Prop $bb 'Title')") }
     $pv = $Dx.Previous
-    if ($pv) { [void]$L.Add($(if ([int]$pv.NewTotal) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 $($pv.NewTotal) 건" } else { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 없음" })) }
+    if ($pv) { [void]$L.Add($(if ([int]$pv.NewTotal) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 $($pv.NewTotal) 건" } elseif ($pv['Gap']) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 기록 일부가 남아 있지 않아 비교할 수 없음" } else { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 없음" })) }
     if ($rl = Get-RecommendedToolLabel $Dx) { [void]$L.Add("다음 정밀 검사 추천: $rl") }
     if ($Dx.CrashCodes.Count) { [void]$L.Add("블루스크린 코드: $((($Dx.CrashCodes.Keys | ForEach-Object { "$_ x$($Dx.CrashCodes[$_])" }) -join ', '))") }
     if (@($Dx.Causes).Count) {
@@ -1886,7 +1911,10 @@ function openAll(v){document.querySelectorAll('details').forEach(function(d){d.o
     if ($pv) {
         $pvT = ([string]$pv.Created).Replace('T', ' ').Substring(0, 16)
         $lbl = [ordered]@{ PowerLoss = '갑자기 꺼짐'; Bsod = '블루스크린'; Gpu = '그래픽 오류'; Whea = 'WHEA'; Disk = '디스크 오류'; Blackbox = '블랙박스 이상' }
-        if ($pv.NewTotal -eq 0) {
+        if ($pv.NewTotal -eq 0 -and $pv['Gap']) {
+            $gT = ([string]$pv['Gap']).Replace('T', ' ').Substring(0, 16)
+            $cmpHtml = "<div class='cmp'><b>지난 검사($pvT · $($pv.Health)점) 이후 기록 일부가 남아 있지 않아 비교할 수 없음</b><p>Windows 기록이 $gT 부터만 남아 있어(지워졌거나 덮어써짐) 그 전에 생긴 문제는 알 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.</p></div>"
+        } elseif ($pv.NewTotal -eq 0) {
             $cmpHtml = "<div class='cmp ok'><b>지난 검사($pvT · $($pv.Health)점) 이후 새로 생긴 문제 없음 ✓</b><p>조치가 효과를 보고 있는 것으로 보입니다. 며칠 더 사용한 뒤 다시 검사해 확인하세요.</p></div>"
         } else {
             $parts = @(); foreach ($k in $lbl.Keys) { if ($pv.New[$k]) { $parts += "$($lbl[$k]) $($pv.New[$k])" } }
@@ -1907,6 +1935,7 @@ function openAll(v){document.querySelectorAll('details').forEach(function(d){d.o
  <div class="ring $gradeCls"><svg width="128" height="128" viewBox="0 0 128 128"><circle class="bg" cx="64" cy="64" r="52"/><circle class="fg" cx="64" cy="64" r="52" stroke-dasharray="$dash $circS"/></svg><b>$($Dx.Health)</b><small>/ 100</small></div>
  <div class="hd"><h1>PC 진단 보고서</h1><div class="grade">상태: $(HtmlEnc $Dx.Grade)</div>
  $nextHtml
+ $(if ($nextHtml -and ($ebh = Get-EncryptionBanner $Data)) { "<p class='note'>🔐 $(HtmlEnc $ebh)</p>" })
  $(if (Get-Prop $m 'Shop') { "<p class='note'>점검: %%PCSHOP%%</p>" })
  $(if (Get-Prop $m 'Note') { "<p class='note'>메모: %%PCNOTE%%</p>" })
  <p class="sub">$(HtmlEnc (Get-Prop $m 'Computer')) · $(HtmlEnc ([string](Get-Prop $m 'Created')).Replace('T',' ')) · 최근 $(Get-Prop $m 'Days')일 분석 · v$(HtmlEnc (Get-Prop $m 'Version'))</p>
@@ -2079,7 +2108,10 @@ function Add-Comparison($Data, $Dx, $History) {
     $pt = ConvertTo-Date (Get-Prop $prev 'Created'); if (-not $pt) { return }
     $new = Get-NewSince $Data $pt
     $total = 0; foreach ($k in $new.Keys) { $total += $new[$k] }
-    $Dx.Previous = [ordered]@{ Created = (Format-T $pt); Health = [int](Get-Num (Get-Prop $prev 'Health')); New = $new; NewTotal = $total }
+    # 지난 검사 뒤에 Windows 기록이 지워졌거나 덮어써졌으면 그 사이 문제는 알 수 없음 → Gap(남은 기록의 시작) 표시
+    $gap = ''; $cov = Get-LogCoverage $Data
+    if ($cov -and $cov.Start -and $cov.Span -lt $cov.Requested) { $cs = ConvertTo-Date $cov.Start; if ($cs -and $cs -gt $pt) { $gap = Format-T $cs } }
+    $Dx.Previous = [ordered]@{ Created = (Format-T $pt); Health = [int](Get-Num (Get-Prop $prev 'Health')); New = $new; NewTotal = $total; Gap = $gap }
 }
 function Add-History($Data, $Dx) {
     $h = @(Read-History) + @([ordered]@{ Created = (Get-Prop (Get-Prop $Data 'Meta') 'Created'); Computer = (Get-Prop (Get-Prop $Data 'Meta') 'Computer'); Fp = (Get-HwFingerprint $Data); Health = $Dx.Health; Counts = $Dx.Counts })
@@ -2202,7 +2234,11 @@ function Get-RecommendationCheck($A) {
         $vp = [bool](Get-Prop $A 'VramPassed'); $gf = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
         $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })$(if ($gf) { ' · 시작 실패' })"; Ok = ($vp -or ($sec['gpu'] -ge 360 -and -not $gf)) }
     }
-    if ($sec.ContainsKey('full')) { $fl = $sec['full'] + [double]$sec['pulse']; $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = (& $m $fl); Ok = ($fl -ge 3540) } }
+    if ($sec.ContainsKey('full')) {
+        # GPU 부하 도구가 시작되지 못했으면 전체·출렁임 단계는 CPU 만 돈 것 — CPU+GPU 1시간 '충족' 아님
+        $fl = $sec['full'] + [double]$sec['pulse']; $gff = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
+        $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = "$(& $m $fl)$(if ($gff) { ' · GPU 미시험' })"; Ok = ($fl -ge 3540 -and -not $gff) }
+    }
     if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
     return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
 }
@@ -2281,8 +2317,6 @@ public static class PCCheckRamTest {
     static readonly object lk = new object();
     static readonly List<string> samples = new List<string>();
     static Thread main;
-    static long[][] region;
-    static long[] threadPasses;
     static int generation;
     static Stopwatch clock = new Stopwatch();
     public static string[] Samples { get { lock (lk) { return samples.ToArray(); } } }
@@ -2327,6 +2361,13 @@ public static class PCCheckRamTest {
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     }
     static bool Go(int gen) { return !StopFlag && gen == Volatile.Read(ref generation); }
+    static bool Current(int gen) { return gen == Volatile.Read(ref generation); }
+    // 새 기록을 시작할 때 지난 검사의 오류·반복 수가 넘어오지 않게 (검사가 돌고 있으면 그대로)
+    public static void ResetCounters() {
+        if (Running) return;
+        Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; FailMask = 0; FirstErrorSec = -1; LastError = ""; Threads = 0; RegionMB = 0;
+        lock (lk) { samples.Clear(); }
+    }
     static void Run(int megabytes, int threads, int gen) {
         var bl = new List<long[]>();
         Thread[] ws = null;
@@ -2336,25 +2377,25 @@ public static class PCCheckRamTest {
                 try { bl.Add(new long[BlockLongs]); } catch (OutOfMemoryException) { break; }
             }
             // 한 블록도 못 잡으면 아무것도 시험하지 않은 채 '오류 0' 으로 도는 것을 막음 (화면에서 RAMFAIL 로 기록)
+            if (!Current(gen)) return;   // 메모리를 잡는 사이 새 검사가 시작됨 → 새 검사의 상태를 건드리지 않음
             if (bl.Count == 0) { LastError = "memory allocation failed"; return; }
-            long[][] r = bl.ToArray(); region = r; RegionMB = r.Length * 64;
+            long[][] r = bl.ToArray(); RegionMB = r.Length * 64;
             int n = PlanThreads(r.Length, threads, Environment.ProcessorCount);
-            threadPasses = new long[n]; Threads = n;
+            long[] tp = new long[n]; Threads = n;
             ws = new Thread[n];
             for (int k = 0; k < n; k++) {
                 int id = k, lo = (int)((long)r.Length * k / n), hi = (int)((long)r.Length * (k + 1) / n);
-                ws[k] = new Thread(() => Work(id, lo, hi, gen)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
+                ws[k] = new Thread(() => Work(id, lo, hi, gen, r, tp)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
             }
             foreach (Thread t in ws) t.Start();
             foreach (Thread t in ws) t.Join();
         } catch (Exception e) {
-            LastError = e.Message; StopFlag = true;
+            if (Current(gen)) { LastError = e.Message; StopFlag = true; }
             if (ws != null) foreach (Thread t in ws) { try { if (t != null && t.IsAlive) t.Join(5000); } catch (Exception) { } }
         }
-        finally { region = null; bl.Clear(); Running = false; }
+        finally { bl.Clear(); if (Current(gen)) Running = false; }   // 옛 실행이 끝날 때 새 검사의 Running 을 끄지 않음
     }
-    static void Work(int id, int lo, int hi, int gen) {
-        long[][] r = region; long[] tp = threadPasses; if (r == null || tp == null) return;
+    static void Work(int id, int lo, int hi, int gen, long[][] r, long[] tp) {
         long pass = 0;
         try {
             while (Go(gen)) {
@@ -2376,7 +2417,7 @@ public static class PCCheckRamTest {
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                             a[i] = ~want;
                         }
-                        Done(id, b, g + first, p, 'B', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'B', errs, mask, fw, fg);
                     }
                     // C) 내림차순: ~P 확인 → P (주소 순서를 거꾸로 — 이웃 셀 간섭)
                     for (int b = hi - 1; b >= lo && Go(gen); b--) {
@@ -2387,7 +2428,7 @@ public static class PCCheckRamTest {
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                             a[i] = ~want;
                         }
-                        Done(id, b, g + first, p, 'C', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'C', errs, mask, fw, fg);
                     }
                     // D) 오름차순: P 확인
                     for (int b = lo; b < hi && Go(gen); b++) {
@@ -2397,7 +2438,7 @@ public static class PCCheckRamTest {
                             long want = Base(p, g + i, seed), got = a[i];
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                         }
-                        Done(id, b, g + first, p, 'D', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'D', errs, mask, fw, fg);
                     }
                 }
                 if (!Go(gen)) break;   // 중간에 멈춘 반복은 세지 않음
@@ -2405,17 +2446,18 @@ public static class PCCheckRamTest {
                 lock (lk) {
                     tp[id] = pass;
                     long m = long.MaxValue; foreach (long x in tp) { if (x < m) m = x; }
-                    Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
+                    if (Current(gen)) Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
                 }
             }
-        } catch (Exception e) { lock (lk) { LastError = e.Message; } }
+        } catch (Exception e) { if (Current(gen)) lock (lk) { LastError = e.Message; } }
     }
     static void Inject(long[] a, long g) {
         long ix = Interlocked.Read(ref InjectIndex);
         if (ix < g || ix >= g + a.Length) return;
         if (Interlocked.CompareExchange(ref InjectIndex, -1, ix) == ix) a[ix - g] ^= InjectMask;
     }
-    static void Done(int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+    static void Done(int gen, int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+        if (!Current(gen)) return;   // 옛 실행의 마지막 블록은 새 검사의 진행·오류에 더하지 않음
         Interlocked.Add(ref Progress, 64); Interlocked.Add(ref TestedMB, 64);
         if (errs == 0) return;
         Interlocked.Add(ref Errors, errs);
@@ -2759,8 +2801,9 @@ function Read-NvLogAnalysis([string]$Path) {
                 if ($null -eq $codes) { $codes = [string[]]@(((ConvertFrom-NvThrottle $hx.Trim()) -split '\+') | Where-Object { $_ -and $_ -ne 'PWRCAP' }); $thrMemo[$hx] = $codes }
                 foreach ($x in $codes) { $thr[$x] = 1 + [int]$thr[$x] }
                 if ($codes -contains 'PBRAKE') { $sPB = $true }; if ($codes -contains 'HWTHERM') { $sTH = $true }
-                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로
-                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE' -and ($null -eq $tc -or $tc -lt 85)) { $sPure = $true }
+                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로,
+                # 85 °C 이상에서 켜진 것은 과열 신호로 셈 (블랙박스 분석과 같은 규칙)
+                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { if ($null -eq $tc -or $tc -lt 85) { $sPure = $true } else { $sTH = $true } }
             }
             if ($iW -ge 0 -and [double]::TryParse($v[$iW], $nsF, $inv, [ref]$d)) {
                 $mw = $maxWidth[$g]
@@ -3060,6 +3103,7 @@ function Start-Blackbox {
     $pcName = $(if ($script:HideName) { Get-AnonName $env:COMPUTERNAME } else { $env:COMPUTERNAME })
     $path = Join-Path $Dir ("PCCheck_blackbox_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
     $sync = [hashtable]::Synchronized(@{ Stop = $false; Path = $path; Rows = 0; Last = $null; Stage = ''; CpuStress = $false; GpuStress = $false; Error = $null; Done = $false; Events = 0; GpuLog = ''; GpuSeen = ''; Pending = ''; Warn = '' })
+    if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::ResetCounters() }   # 지난 RAM 검사의 오류·반복 수가 이 기록에 넘어오지 않게 (검사 중이면 그대로)
     Write-DurableLine $path ("# PCCheck blackbox,v2,{0},{1},{2}" -f $pcName, (Format-T (Get-Date)), $script:AppVersion)
     Write-DurableLine $path $script:BlackboxCols
     $rs = New-PCRunspace
@@ -3370,7 +3414,7 @@ function Read-BlackboxAnalysis([string]$Path) {
         File = [IO.Path]::GetFileName($Path); Rows = $rows.Count; Stopped = $stopped; Abrupt = $false
         Start = $null; End = $null; Minutes = 0
         MaxGpuTempC = (& $maxOf $rows 'GpuTempC'); MaxGpuPowerW = (& $maxOf $rows 'GpuPowerW'); MaxCpuPct = (& $maxOf $rows 'CpuPct'); MaxBoardTempC = (& $maxOf $rows 'BoardTempC')
-        RamErrors = [int](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
+        RamErrors = [long](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
         RamRegionMB = $(if ($null -ne $ramRegion) { [int]$ramRegion }); RamThreads = $(if ($null -ne $ramThreads) { [int]$ramThreads })
         Last = $null; Events = $events; Level = 'ok'; Cause = ''; Title = ''; Detail = ''
     }
@@ -3401,26 +3445,30 @@ function Read-BlackboxAnalysis([string]$Path) {
     }
     $thr = @{}; foreach ($r in $rows) { foreach ($x in ([string]$r['GpuThrottle'] -split '\+')) { if ($x -and $x -ne 'PWRCAP') { $thr[$x] = 1 + [int]$thr[$x] } } }
     $res.Throttle = @($thr.Keys | Sort-Object)
-    # 감속 신호는 줄(1초) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호·과열과 함께 켜진 HWSLOW 는 전원 신호 아님)
+    # 감속 신호는 줄(측정 한 번) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호는 무시, 과열과 함께·85 °C 이상에서 켜진 HWSLOW 는 전원이 아닌 과열 신호)
     $nPB = 0; $nPure = 0; $nTH = 0
     foreach ($r in $rows) {
         $tc = [string]$r['GpuThrottle']; if (-not $tc) { continue }
         $codes = $tc -split '\+'
         if ($codes -contains 'PBRAKE') { $nPB++ }
         if ($codes -contains 'HWTHERM' -or $codes -contains 'SWTHERM') { $nTH++ }
-        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { $gt = & $num $r['GpuTempC']; if ($null -eq $gt -or $gt -lt 85) { $nPure++ } }
+        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') {
+            $gt = & $num $r['GpuTempC']
+            if ($null -eq $gt -or $gt -lt 85) { $nPure++ } elseif ($codes -notcontains 'SWTHERM') { $nTH++ }   # SWTHERM 이 함께 있으면 위에서 이미 셈
+        }
     }
     $psuSig = Get-GpuPsuSignal $nPB $nPure; $thermSig = ($nTH -ge 3)
 
     # 직전 상태 (마지막 5줄)
     $tail = @($rows | Select-Object -Last 5)
-    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false
+    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false; $ramTail = $false
     foreach ($r in $tail) {
         $c = & $num $r['CpuPct']; $g = & $num $r['GpuUtilPct']; $t = & $num $r['GpuTempC']; $p = & $num $r['GpuPowerW']
         if ($null -ne $c -and $c -gt $lastLoad) { $lastLoad = $c }; if ($null -ne $g -and $g -gt $lastLoad) { $lastLoad = $g }
         if ($null -ne $t -and ($null -eq $lastTemp -or $t -gt $lastTemp)) { $lastTemp = $t }
         if ($null -ne $p -and ($null -eq $lastPow -or $p -gt $lastPow)) { $lastPow = $p }
         if ($r['CpuStress'] -eq '1' -or $r['GpuStress'] -eq '1') { $stress = $true }
+        if ($r['RamTest'] -eq '1') { $ramTail = $true }
     }
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
     # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
@@ -3445,10 +3493,10 @@ function Read-BlackboxAnalysis([string]$Path) {
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
     $cpuSet = @($(if ($byStage.ContainsKey('cpu')) { $byStage['cpu'].ToArray() }) | Where-Object { $null -ne $_ -and (& $num $_['CpuPct']) -ge 80 })
     $perf = @($cpuSet | ForEach-Object { & $num $_['CpuPerfPct'] } | Where-Object { $null -ne $_ -and $_ -gt 0 })
-    # 한 번 순간 하락은 무시 — 부하 측정 5개 이상 중 max(5초, 20%) 이상 60% 아래일 때만 (기록은 1초에 한 줄)
+    # 한 번 순간 하락은 무시 — 부하 측정 5번 이상 중 max(5번, 20%) 이상 60% 아래일 때만 (기록 한 줄 = 측정 한 번, 간격은 1초보다 김 — 초로 표시하지 않음)
     $lowPerf = @($perf | Where-Object { $_ -lt 60 }); $clockNote = $false
     if ($perf.Count -ge 5 -and $lowPerf.Count -ge [math]::Max(5, [math]::Ceiling($perf.Count * 0.2))) {   # int-ok: 정수 개수 비교
-        $clockNote = $true; $res.Notes += "CPU 부하 중 클럭이 $($lowPerf.Count)초 동안 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
+        $clockNote = $true; $res.Notes += "CPU 부하 중 측정 $($lowPerf.Count)번에서 클럭이 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
     }
     $noteText = $(if ($res.Notes.Count) { ' ' + (($res.Notes | ForEach-Object { "[$_]" }) -join ' ') } else { '' })
 
@@ -3456,6 +3504,8 @@ function Read-BlackboxAnalysis([string]$Path) {
     $effStage = $res.LastStage
     if ($events.ContainsKey('GPUFAIL')) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
     if ($events.ContainsKey('RAMFAIL') -and $effStage -eq 'ram') { $effStage = 'idle' }   # RAM 검사가 돌지 않았으면 RAM 단계는 사실상 대기
+    # 직접 설정에서 RAM 검사만 돌던 중 꺼짐 → RAM 단계처럼 (RAM 검사 v2 는 모든 코어를 써서 CPU 사용률만 보면 '고부하' 로 보임)
+    if ($effStage -eq 'manual' -and $ramTail -and -not $stress) { $effStage = 'ram' }
     if (-not $stopped) {
         $res.Abrupt = $true; $res.Level = 'bad'
         $stName = $(if ($res.LastStage -and $stageNames.ContainsKey($res.LastStage)) { $stageNames[$res.LastStage] } else { '' })
@@ -3521,8 +3571,9 @@ function Read-BlackboxAnalysis([string]$Path) {
         $res.Detail = "최고 GPU $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' }) · CPU 최고 $(if ($null -ne $res.MaxCpuPct) { "$($res.MaxCpuPct)%" } else { '-' }).$noteText"
         # 지속된 온도 제한·클럭 하락은 과열 경고, 도구·기록 문제(GPU 도구 시작 실패·RAM 확보 실패·기록 오류)는 원인 없는 경고,
         # 그 밖의 참고 메모(한 번 순간 감속 신호 등)만 있으면 '이상 없음' 그대로 (GPU 상시 기록 분석과 같게, 파워로 넘겨짚지 않음)
-        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL' }
-        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = '' }
+        # 경고가 되면 제목도 '이상 없음·전 단계 통과' 대신 경고 내용으로 (통과 확인서·이전 실패 해결 처리는 Level ok 만)
+        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL'; $res.Title = "블랙박스: 테스트 중 온도 제한·클럭 하락 ($([math]::Round($res.Minutes)) 분)" }
+        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = ''; $res.Title = "블랙박스: 일부 단계를 확인하지 못함 ($([math]::Round($res.Minutes)) 분)" }
     }
     return $res
 }
@@ -3720,7 +3771,7 @@ function Show-BlackboxDialog {
             # VRAM 단독 설정을 그대로 두었으면 정해진 시간 테스트로 (바꿨으면 직접 설정대로)
             $useVram = ($st.PresetPlan -and $manR.Checked -and $gpuChk.Checked -and -not $cpuChk.Checked -and -not $ramChk.Checked)
             $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.RamErrSeen = 0; $st.Hold = 0.0
-            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = 0
+            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = [long](Get-RamTestState).Passes
             if ($st.Auto -or $gpuChk.Checked) {
                 # GPU 부하 도구를 미리 준비 (노하드는 재부팅마다 지워지므로 매번 받음). 실패하면 바로 알림
                 $live.Text = Tr 'GPU 부하 도구 준비 중...'; [Windows.Forms.Application]::DoEvents()
@@ -3944,6 +3995,7 @@ function Get-RecommendedTool($Dx) {
         }
     }
     if (@($Dx.Findings) | Where-Object { $_.Title -match '노하드' }) { return 'auto' }
+    if ([string]$Dx.Grade -match '^판단 보류') { return 'auto' }   # 기록이 지워져 판단 보류 → 블랙박스로 직접 확인해야 풀림
     return ''
 }
 function Get-RecommendedToolLabel($Dx) {
@@ -4382,8 +4434,8 @@ $script:EnPairs = @(
     @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
     @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
     @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
-    @('RE:CPU 부하 중 클럭이 (\d+)초 동안 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock stayed below 60% for $1 s under load (lowest $2%) (overheating or power limit)'),
-    @(' · 시작 실패', ' · failed to start'),
+    @('RE:CPU 부하 중 측정 (\d+)번에서 클럭이 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock below 60% in $1 readings under load (lowest $2%) (overheating or power limit)'),
+    @(' · 시작 실패', ' · failed to start'), @(' · GPU 미시험', ' · GPU not tested'),
     @('RE:복구되지 않은 읽기 오류 (\d+) 회\.', 'Uncorrected read errors: $1.'),
     @('RE:SSD 온도 높음 \(([\d\.]+) °C\)', 'SSD temperature high ($1 °C)'),
     @('RE:HDD 온도 높음 \(([\d\.]+) °C\)', 'HDD temperature high ($1 °C)'),
@@ -4407,6 +4459,13 @@ $script:EnPairs = @(
     @('RE:기록 크기 한도\(([\d.]+) MB\)로 오래된 기록이 덮어써짐\. ', 'Older records were overwritten by the log size limit ($1 MB). '),
     @('그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.', 'Shutdowns, blue screens and hardware errors before that cannot be checked. If symptoms continue, confirm them directly with a detailed test (blackbox).'),
     @('판단 보류 (Windows 기록이 지워짐)', 'On hold (Windows logs were cleared)'),
+    @('RE:프로그램 기록\(Application\)이 ([\d\- :]+) 에 지워짐', 'The application log (Application) was cleared at $1'),
+    @('프로그램 충돌과 그래픽 드라이버 오류 보고(LiveKernelEvent)는 그 뒤 것만 셉니다. 꺼짐·블루스크린·하드웨어 오류(System 기록)는 그대로 남아 있습니다.', 'App crashes and graphics driver error reports (LiveKernelEvent) are counted only from then on. Shutdowns, blue screens and hardware errors (System log) are still intact.'),
+    @('RE:ID ([\d,]+) 제외', 'excluding ID $1'),
+    @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음', 'Cannot compare with the last scan ($1 · score $2): some records since then are missing'),
+    @('RE:지난 검사\(([\d\- :]+)\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음', 'Cannot compare with the last scan ($1): some records since then are missing'),
+    @('RE:Windows 기록이 ([\d\- :]+) 부터만 남아 있어\(지워졌거나 덮어써짐\) 그 전에 생긴 문제는 알 수 없습니다\.', 'Windows logs only go back to $1 (cleared or overwritten), so problems before that cannot be known.'),
+    @('증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.', 'If symptoms continue, confirm them directly with a detailed test (blackbox).'),
     @('RE:일부 Windows 기록을 읽지 못함 \((\d+) 건\)', 'Some Windows logs could not be read ($1)'), @('권한 없음', 'access denied'), @('읽기 오류', 'read error'),
     @(' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.', ' — problems recorded in these logs may be missing from the report.'),
     @('RE:일부 기록은 최근 것만 읽음 \((\d+) 종류\)', 'Only the most recent records were read for some logs ($1 kinds)'), @('RE:: 최근 (\d+) 건까지', ': latest $1 only'),
@@ -4416,6 +4475,9 @@ $script:EnPairs = @(
     @('BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요', 'BitLocker is on - confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
     @('BitLocker 일시 중단 상태', 'BitLocker is suspended'),
     @('BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요', 'BitLocker is on: confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
+    @('BitLocker 켜짐 · 복구 키 없음: BIOS 업데이트·초기화·메인보드 교체 전에 복구 키를 만들어 백업하세요', 'BitLocker is on with no recovery key: create and back up a recovery key before BIOS updates, CMOS resets or board replacement'),
+    @(' (복구 키가 있는지는 확인하지 못함)', ' (whether a recovery key exists could not be checked)'),
+    @('켜짐 (복구 키 확인 못 함)', 'On (recovery key not checked)'), @(' · 암호화 진행 중', ' · encryption in progress'),
     @('시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다.', 'The system drive is encrypted with BitLocker but has no 48-digit recovery key.'),
     @('시스템 드라이브가 BitLocker 로 암호화돼 있습니다.', 'The system drive is encrypted with BitLocker.'),
     @('BIOS 업데이트·설정 초기화(CMOS)·메인보드나 CPU 교체 뒤에는 복구 키를 묻는 화면이 뜰 수 있고, 키가 없으면 데이터를 잃습니다.', 'After a BIOS update, a settings reset (CMOS) or a board or CPU swap, Windows may ask for the recovery key, and without it the data is lost.'),
@@ -4760,6 +4822,8 @@ $script:EnPairs = @(
     @('RE:마지막 기록 ([\d\- :]+) · 부하 (\d+)% · GPU ', 'Last record $1 · load $2% · GPU '),
     @('RE:블랙박스: 테스트 중 오류 기록 \((\d+) 분\)', 'Black box: errors recorded during test ($1 min)'),
     @('RE:블랙박스: 테스트 (\d+) 분 동안 이상 없음', 'Black box: no problems during a $1-minute test'),
+    @('RE:블랙박스: 테스트 중 온도 제한·클럭 하락 \((\d+) 분\)', 'Black box: thermal limiting or clock drop during the test ($1 min)'),
+    @('RE:블랙박스: 일부 단계를 확인하지 못함 \((\d+) 분\)', 'Black box: some stages could not be checked ($1 min)'),
     @('RE:기록 중 · (\d+) 분 · (\d+) 줄', 'Recording · $1 min · $2 rows'),
     @('RE:오류 (\d+) 건', 'errors $1'),
     @('RE:(\d+(?:\.\d+)?) 분', '$1 min'),

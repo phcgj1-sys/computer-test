@@ -226,6 +226,10 @@ It 'Intel 13·14세대 안내: Intel 이 보증을 연장한 데스크톱 24개 
     foreach ($c in '13th Gen Intel(R) Core(TM) i9-13900K', 'Intel(R) Core(TM) i7-14700KF', '13th Gen Intel(R) Core(TM) i5-13600K', 'Intel(R) Core(TM) i9-14900', 'Intel(R) Core(TM) i9-14900KS', 'Intel(R) Core(TM) i7-14790F', '13th Gen Intel(R) Core(TM) i7-13700F', 'Intel(R) Core(TM) i5-14600KF') { Assert-Eq (& $mk $c) 1 $c }
     foreach ($c in '13th Gen Intel(R) Core(TM) i5-13400F', '13th Gen Intel(R) Core(TM) i7-13700H', '13th Gen Intel(R) Core(TM) i5-1335U', 'Intel(R) Core(TM) i7-12700K', '13th Gen Intel(R) Core(TM) i9-13900T', 'Intel(R) Core(TM) i7-14700T', 'Intel(R) Core(TM) i5-14600', '13th Gen Intel(R) Core(TM) i5-13600T', '13th Gen Intel(R) Core(TM) i7-13650HX', 'Intel(R) Core(TM) i9-14900HX', '13th Gen Intel(R) Core(TM) i9-13980HX', '13th Gen Intel(R) Core(TM) i7-13700TE', 'Intel(R) Core(TM) i3-14100') { Assert-Eq (& $mk $c) 0 $c }
     Assert-Eq (& $mk 'Intel(R) Core(TM) i9-14900K' $true) 0 '가상 머신은 판단하지 않음'
+    # Intel 보증 연장 24개 모델 전부 (두 가지 이름 형식) — 정규식에서 한 모델이 빠져도 잡히게
+    $sku = @(foreach ($g in 13, 14) { "i9-${g}900KS", "i9-${g}900K", "i9-${g}900KF", "i9-${g}900F", "i9-${g}900", "i7-${g}700K", "i7-${g}700KF", "i7-${g}700F", "i7-${g}700", "i7-${g}790F", "i5-${g}600K", "i5-${g}600KF" })
+    Assert-Eq $sku.Count 24 '24개 모델'
+    foreach ($s in $sku) { foreach ($pre in '13th Gen Intel(R) Core(TM) ', 'Intel(R) Core(TM) ') { Assert (Get-RaptorVminStatus ([ordered]@{ System = [ordered]@{ CPU = "$pre$s" } })).Applies "$pre$s" } }
 }
 It 'JSON 재분석(-FromJson): PowerShell 7 에서도 날짜가 원래 형식 유지 (11/19/2026 같은 지역 형식 아님)' {
     $d = New-Scenario @{ Shutdowns = @([ordered]@{ T = (T 2); Code = ''; PowerButton = $false }) }
@@ -2027,6 +2031,13 @@ It '영어 보고서·요약에 한글이 남지 않음 (모든 시나리오)' {
         $x.Blackbox += (Read-BlackboxAnalysis (New-Bb2File 'en-g.csv' (Rep 3 @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUFAIL ; GPULOST', 3)) -Stop))
 
         $all += $x
+        # 가상 머신이 아닌 Intel 13·14세대 (위 $x 는 가상 머신 안내용이라 Intel 안내가 빠짐): 예전·근본 수정·최신 마이크로코드 + CPU 오류 + BitLocker
+        foreach ($mc in '0x129', '0x12B', '0x12F') {
+            $iv = New-Scenario @{ Whea = @([ordered]@{ T = (T 2); Id = 19; Level = 3; Comp = 'Processor Core'; Msg = 'x' }) }
+            $iv.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $iv.System.CpuSig = '0xB0671'; $iv.System.Microcode = $mc; $iv.System.MicrocodeBios = '0x11D'
+            $iv.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+            $all += $iv
+        }
         foreach ($d in $all) {
             $dx = Get-Diagnosis -Data $d
             $dx.Previous = [ordered]@{ Created = (T 3); Health = 50; New = [ordered]@{ PowerLoss = 1; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0 }; NewTotal = 1 }
@@ -3041,7 +3052,8 @@ It 'Intel 13·14세대 마이크로코드: 레지스트리 리비전(8바이트�
     $old = [pscustomobject]@{ Identifier = 'Intel64 Family 6 Model 183 Stepping 1'; 'Update Revision' = [byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0); 'Previous Update Revision' = [byte[]](0, 0, 0, 0, 0x1D, 1, 0, 0) }
     $mi = Get-MicrocodeInfo '' $old
     Assert-Eq $mi.Sig '0xB0671' '서명'; Assert-Eq $mi.Rev '0x12B' '실행 중'; Assert-Eq $mi.BiosRev '0x11D' 'BIOS'
-    $new = [pscustomobject]@{ 'Current Record Version' = 303; 'Firmware Record Version' = 299; 'Update Revision' = [byte[]](0x2F, 1, 0, 0) }
+    # 두 형식이 함께 있으면 새 값(Current/Firmware Record Version)이 우선 — 예전 값은 일부러 다르게 (0x12B·0x11D)
+    $new = [pscustomobject]@{ 'Current Record Version' = 303; 'Firmware Record Version' = 299; 'Update Revision' = [byte[]](0x2B, 1, 0, 0); 'Previous Update Revision' = [byte[]](0, 0, 0, 0, 0x1D, 1, 0, 0) }
     $mi2 = Get-MicrocodeInfo 'BFEBFBFF000B0671' $new
     Assert-Eq $mi2.Rev '0x12F' '새 Windows 11: Current Record Version'; Assert-Eq $mi2.BiosRev '0x12B' 'Firmware Record Version'; Assert-Eq $mi2.Sig '0xB0671' 'ProcessorId'
     $none = Get-MicrocodeInfo 'BFEBFBFF000B0671' $null
@@ -3105,7 +3117,7 @@ It '저장장치 이벤트: 디스크 번호(장치 경로·Disk N·디스크 N�
     Assert-Eq (Get-EventDiskNumber 'The device, \Device\Harddisk2\DR2, has a bad block.') 2 '장치 경로'
     Assert-Eq (Get-EventDiskNumber 'The IO operation at logical block address 0x1234 for Disk 3 (PDO name: \Device\00000034) was retried.') 3 'disk 153 영어 본문'
     Assert-Eq (Get-EventDiskNumber '디스크 3(PDO 이름: \Device\0000004a)의 논리 블록 주소 0x2b0 에서 IO 작업을 다시 시도했습니다.') 3 'disk 153 한국어 본문'
-    foreach ($x in 'nothing', 'Disk 0x12 failed', '\Device\HarddiskVolume3', '', $null) { Assert ($null -eq (Get-EventDiskNumber $x)) "번호 없음: $x" }
+    foreach ($x in 'nothing', 'Disk 0x12 failed', '\Device\HarddiskVolume3', '', $null, 'The name of the file is "\Users\kim\Backup Disk 2"', '\자료\외장디스크1') { Assert ($null -eq (Get-EventDiskNumber $x)) "번호 없음: $x" }
     Assert-Eq (Resolve-EventDiskNumber @('\Device\Harddisk1\DR1', '0x3f2', 1) 'IO 작업을 다시 시도했습니다.' $null) 1 '속성의 장치 경로가 먼저 (언어와 무관)'
     $map = @{ 'C:' = 0; 'E:' = 2 }
     Assert-Eq (Resolve-EventDiskNumber @('E:', '\Device\HarddiskVolume7', '0x0') 'A corruption was discovered in the file system structure on volume E:.' $map) 2 'Ntfs 55: 드라이브 문자 → 디스크 번호'
@@ -3127,6 +3139,7 @@ It '저장장치 이벤트: 디스크 번호(장치 경로·Disk N·디스크 N�
     Assert ($src -match "@\(7, 11, 51, 52, 153, 154\) 'disk'") '52·154 수집'
     Assert ($src -match 'Resolve-EventDiskNumber @\(\$_\.Properties \| ForEach-Object \{ \$_\.Value \}\) \$tx \$letters') '수집에서 속성·드라이브 문자로 번호'
     Assert ($src -match 'Get-RecentHwEvents \$lastPoll \$sync\.SkipDisks \$sync\.LetterMap') '블랙박스가 외장 디스크 번호를 넘김'
+    Assert ($src -match 'DiskNum = \$dn; Ext = \[bool\]\(\$null -ne \$dn -and \$extNums -contains \$dn\)') '수집 때 외장 여부(Ext) 기록'
     $old = $script:UiLang; $script:UiLang = 'en'
     try { foreach ($x in $f52) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" }; $rs = @(@($d52.Causes) | ForEach-Object { @($_.Reasons) }); Assert ($rs.Count -ge 1) '원인 이유 있음'; foreach ($w in $rs) { $e = Tr ([string]$w); Assert ($e -notmatch '[가-힣]') "영어 이유: $e" } } finally { $script:UiLang = $old }
 }
@@ -3154,7 +3167,7 @@ It '블루스크린 0x7A·0x77: 입출력 상태로 불량 섹터·케이블·�
     Assert-Eq (Get-InpageStatus '0x50' @('0xc000009c')) '' '다른 코드는 빈 값'; Assert-Eq (Get-InpageStatus '0x7a' @('0x1', '0x0')) '' '모르는 상태는 빈 값'
     Assert ((Get-BugParamHint '0x7a' @('0x0000000000000002', '0xffffffffc000009c', '0x0', '0x0')) -match '불량 섹터') '블루스크린 표의 해석으로 표시'
     $d = New-Scenario @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x7a'; Params = @('0x2', '0xffffffffc0000185', '0x0', '0x0') }) }
-    Assert ((New-HtmlReport -Data $d -Dx (Get-Diagnosis -Data $d)) -match 'SATA 케이블') '보고서 블루스크린 표'
+    Assert ((New-HtmlReport -Data $d -Dx (Get-Diagnosis -Data $d)) -match '입출력 장치 오류 — SATA 케이블&#183;포트') '보고서 블루스크린 표의 해석 칸'
     $old = $script:UiLang; $script:UiLang = 'en'
     try { foreach ($s in '0xc000009c', '0xc0000185', '0xc000009d', '0xc000000e', '0xc000009a') { $e = Tr (Get-InpageStatus '0x7a' @('0x1', $s)); Assert ($e -and $e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
 }
@@ -3293,6 +3306,111 @@ It '장치 관리자 문제 장치: 진단 원인·보고서 칸(주의면 펼�
         }
         foreach ($nm in '알 수 없는 USB 장치(장치 설명자 요청 실패)', 'Microsoft 기본 디스플레이 어댑터', 'PCI 단순 통신 컨트롤러', 'SM 버스 컨트롤러', '기본 시스템 장치') { Assert ((Tr $nm) -notmatch '[가-힣]') "한국어 Windows 장치 이름: $(Tr $nm)" }
     } finally { $script:UiLang = $old }
+}
+It 'Intel 13·14세대 CPU 오류 근거: 0x124 매개변수(PCIe·NMI 제외)·해결된 블랙박스 제외·_M 블루스크린·덤프, 기록 지움은 판단 보류 (영어)' {
+    $mk = { param($rev, $over) if (-not $over) { $over = @{} }; $d = New-Scenario $over; $d.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $d.System.CpuSig = '0xB0671'; $d.System.Microcode = $rev; $d }
+    $f13 = { param($d) , @(@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match '13·14세대' -or $_.Title -match '인데도 CPU 오류' }) }
+    $ev = { param($d) (& $f13 $d)[0].Title -match '인데도 CPU 오류' }
+    # 0x124: 첫 매개변수 4(PCIe)·3(NMI)는 장치·메인보드 쪽 — CPU 열화 근거 아님, 0(Machine Check)·1(CMC)·모름은 근거
+    $pcie = & $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x4', '0xffffb30f2c8a4028', '0xb2000000', '0x10005') }) }
+    Assert (-not (& $ev $pcie)) 'PCIe 오류(매개변수 4)는 CPU 근거 아님'
+    Assert (-not (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x3', '0x0', '0x0', '0x0') }) }))) 'NMI(매개변수 3)도 아님'
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x0', '0xffffb30f2c8a4028', '0xbe000000', '0x800400') }) })) 'Machine Check(매개변수 0)는 근거'
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124' }) })) '매개변수를 모르면 근거 (예전 JSON)'
+    # 갑작스런 종료 기록(41)의 0x124 는 매개변수가 없음 — 같은 때 블루스크린 기록에 매개변수가 있으면 그것으로 판단
+    $sh = & $mk '0x12F' @{ Shutdowns = @([ordered]@{ T = (T 3); Code = '0x124'; PowerButton = $false; Sleep = $false }); BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x4', '0x0', '0x0', '0x0') }) }
+    Assert (-not (& $ev $sh)) '같은 사건의 매개변수 4 를 따름'
+    Assert (& $ev (& $mk '0x12F' @{ Shutdowns = @([ordered]@{ T = (T 3); Code = '0x124'; PowerButton = $false; Sleep = $false }) })) '41 만 있으면(매개변수 모름) 근거'
+    $dm = & $mk '0x12F' @{ Dumps = @([ordered]@{ T = (T 3); Name = 'a.dmp'; Code = '0x124'; Params = @('0x0', '0x0', '0x0', '0x0'); SizeKB = 300 }) }
+    Assert (& $ev $dm) '덤프의 Machine Check 도 근거'
+    Assert (& $ev (& $mk '0x12F' @{ Dumps = @([ordered]@{ T = (T 3); Name = 'b.dmp'; Code = '0x1000007e'; Params = @('0xffffffffc000001d', '0x0', '0x0', '0x0'); SizeKB = 300 }) })) '덤프의 잘못된 CPU 명령도 근거'
+    # _M 형식(0x1000007E·0x1000008E)도 0xC000001D 로 근거 + 보고서 해석
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x1000007e'; Params = @('0xffffffffc000001d', '0xfffff80312345678', '0x0', '0x0') }) })) '0x1000007E 도 근거'
+    Assert ((Get-BugParamHint '0x1000008E' @('0xffffffffc000001d')) -match '잘못된 CPU 명령') '0x1000008E 해석'
+    Assert ((Get-BugParamHint '0x1000007E' @('0xffffffffc0000005')) -match 'Access violation') '0x1000007E 접근 위반 해석'
+    # 블랙박스 CPU 연산 오류: 뒤에 전 단계 통과 기록이 있으면 해결된 것 — 근거 아님 (보고서가 서로 다른 말을 하지 않게)
+    $bad = [ordered]@{ Level = 'bad'; Cause = 'CPU_OC'; Title = '블랙박스: CPU 연산 오류 3 건 뒤 꺼짐 (CPU 불안정 의심)'; Detail = 'x'; End = (T 10); CpuErrors = 3 }
+    $pass = [ordered]@{ Level = 'ok'; Cause = ''; Title = '블랙박스: 단계별 정밀 테스트 전 단계 통과 (60 분)'; Detail = 'x'; End = (T 2); CpuErrors = 0 }
+    $fixd = & $mk '0x12F'; $fixd.Blackbox = @($bad, $pass)
+    Assert (-not (& $ev $fixd)) '해결된 블랙박스 오류는 근거 아님'; Assert (-not (& $ev (RoundTrip $fixd))) 'JSON 으로 다시 읽어도'
+    $dfx = Get-Diagnosis -Data $fixd
+    Assert (@($dfx.Findings) | Where-Object { $_.Title -match '\(이후 테스트 통과\)' }) '블랙박스는 해결로 표시'
+    $still = & $mk '0x12F'; $still.Blackbox = @($bad)
+    Assert (& $ev $still) '대조: 통과 기록이 없으면 근거'
+    $later = & $mk '0x12F'; $later.Blackbox = @($pass, [ordered]@{ Level = 'bad'; Cause = 'CPU_OC'; Title = 'x'; Detail = 'x'; End = (T 1); CpuErrors = 2 })
+    Assert (& $ev $later) '통과 뒤에 다시 생긴 오류는 근거'
+    # 근본 수정(0x12B~0x12E) + CPU 오류 + BitLocker: 0x12F 업데이트 먼저·열화·복구 키
+    $pe = & $mk '0x12B' @{ Whea = @([ordered]@{ T = (T 1); Id = 19; Level = 3; Comp = 'Processor Core'; Msg = 'x' }) }
+    $pe.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+    $fp = & $f13 $pe
+    Assert ($fp.Count -eq 1 -and $fp[0].Level -eq 'warn' -and $fp[0].Title -match '마이크로코드 0x12B 인데도 CPU 오류') "partial + 오류: $($fp.Title)"
+    Assert ($fp[0].Detail -match '먼저 마이크로코드 0x12F 이상이 들어간 BIOS' -and $fp[0].Detail -match 'RMA' -and $fp[0].Detail -match 'BitLocker') "자세히: $($fp[0].Detail)"
+    $pb = & $mk '0x12B'; $pb.Encryption = $pe.Encryption; $fpb = & $f13 $pb
+    Assert ($fpb[0].Level -eq 'info' -and $fpb[0].Detail -match 'BitLocker') "partial + BitLocker: $($fpb[0].Detail)"
+    $okb = & $mk '0x12F' @{ Whea = @([ordered]@{ T = (T 1); Id = 18; Level = 2; Comp = 'Processor Core'; Msg = 'x' }) }; $okb.Encryption = $pe.Encryption
+    Assert ((& $f13 $okb)[0].Detail -match 'BitLocker') '최신 + 오류 + BitLocker'
+    # 예전 마이크로코드(경고)여도 Windows 기록이 최근 지워졌으면 '양호' 대신 판단 보류 (163회 규칙)
+    $cl = & $mk '0x129'; $cl.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
+    $dcl = Get-Diagnosis -Data $cl
+    Assert-Eq $dcl.Grade '판단 보류 (Windows 기록이 지워짐)' "기록 지움 + 예전 마이크로코드: $($dcl.Grade) $($dcl.Health)"; Assert-Eq (Get-ResultExitCode $dcl) 1 '초록 아님'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($d in $pe, $pb, $okb, $dm) { foreach ($x in (& $f13 $d)) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        foreach ($h in (Get-BugParamHint '0x1000008E' @('0xffffffffc000001d')), (Get-BugParamHint '0x124' @('0x4'))) { $e = Tr $h; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+    } finally { $script:UiLang = $old }
+}
+It '저장장치 이벤트 (리뷰 반영): eMMC 시스템 디스크는 외장으로 빼지 않음, 수집 때 USB 로 확인한 것만 외장, SMART 예측은 한 번만, 0x7A 자원 부족은 디스크 점수 없음' {
+    # Get-Disk·Get-Partition 흉내: BusType 은 이름·숫자 둘 다, 드라이브 문자는 [char] (없으면 NUL)
+    function Get-Disk { param($ErrorAction) return $script:FakeDisks }
+    function Get-Partition { param($ErrorAction) return $script:FakeParts }
+    $oldSd = $env:SystemDrive
+    try {
+        $script:FakeParts = @([pscustomobject]@{ DriveLetter = [char]'C'; DiskNumber = [uint32]0 }, [pscustomobject]@{ DriveLetter = [char]0; DiskNumber = [uint32]0 }, [pscustomobject]@{ DriveLetter = [char]'e'; DiskNumber = [uint32]1 }, [pscustomobject]@{ DriveLetter = [char]'F'; DiskNumber = [uint32]2 })
+        $m = Get-DriveLetterDiskMap
+        Assert ($m['C:'] -eq 0 -and $m['E:'] -eq 1 -and $m['F:'] -eq 2 -and $m.Count -eq 3) "드라이브 문자 표 (소문자·NUL 처리): $(($m.Keys | Sort-Object | ForEach-Object { "$_=$($m[$_])" }) -join ',')"
+        $env:SystemDrive = 'C:'
+        $script:FakeDisks = @([pscustomobject]@{ Number = 0; BusType = 'NVMe' }, [pscustomobject]@{ Number = 1; BusType = [uint16]7 }, [pscustomobject]@{ Number = 2; BusType = 'SD' })
+        Assert-Eq ((Get-ExternalDiskNumbers) -join ',') '1,2' 'NVMe 시스템 + USB(7)·SD → 1,2'
+        $script:FakeDisks = @([pscustomobject]@{ Number = 0; BusType = 13 }, [pscustomobject]@{ Number = 1; BusType = 'USB' })
+        Assert-Eq ((Get-ExternalDiskNumbers) -join ',') '' 'eMMC(13) 시스템 + USB: 내부 디스크가 따로 없으면 빼지 않음 (보고서와 같게)'
+        $script:FakeDisks = @([pscustomobject]@{ Number = 0; BusType = 'MMC' }, [pscustomobject]@{ Number = 1; BusType = 'USB' }, [pscustomobject]@{ Number = 3; BusType = 11 })
+        Assert-Eq ((Get-ExternalDiskNumbers) -join ',') '1' 'eMMC 시스템 디스크(C: 가 있는 0)는 다른 내부 디스크가 있어도 빼지 않음'
+        $script:FakeDisks = @([pscustomobject]@{ Number = 0; BusType = 17 })
+        Assert-Eq ((Get-ExternalDiskNumbers) -join ',') '' '외장 없음'
+        # 블랙박스 시작이 외장 디스크 번호·드라이브 문자 표를 기록기에 넘김 (-NoEvents 가 아닐 때)
+        $script:FakeDisks = @([pscustomobject]@{ Number = 0; BusType = 'NVMe' }, [pscustomobject]@{ Number = 1; BusType = 'USB' })
+        $job = Start-Blackbox -Dir (Join-Path $OutDir ('bbskip_' + [guid]::NewGuid().ToString('N'))) -IntervalSec 0.2
+        try { Assert-Eq (@($job.Sync.SkipDisks) -join ',') '1' '기록기 외장 목록'; Assert ($job.Sync.LetterMap['E:'] -eq 1) '기록기 드라이브 문자 표' } finally { Stop-Blackbox $job }
+    } finally { $env:SystemDrive = $oldSd }
+    # Ntfs: 드라이브 문자가 먼저 — 설명의 파일 경로 'Backup Disk 2' 를 번호로 읽지 않음
+    $map = @{ 'C:' = 0; 'E:' = 2 }
+    Assert-Eq (Resolve-EventDiskNumber @('C:', '\Device\HarddiskVolume3', '0x0') 'A corruption was discovered ... The name of the file is "\Users\kim\Backup Disk 2".' $map) 0 'Ntfs 는 드라이브 문자'
+    # 수집 때 외장 여부(Ext): USB 로 확인한 번호만 외장, 지금 목록에 없는 내부 디스크(저장소 공간·사라진 디스크)는 내부로
+    $disks = @([ordered]@{ Name = 'NVMe'; DeviceId = '0'; Media = 'SSD'; Bus = 'NVMe'; SizeGB = 1000; Health = 'Healthy' }, [ordered]@{ Name = 'HDD'; DeviceId = '1'; Media = 'HDD'; Bus = 'SATA'; SizeGB = 4000; Health = 'Healthy' })
+    $sp = New-Scenario @{ Disks = $disks; DiskEvents = @(1..3 | ForEach-Object { [ordered]@{ T = (T $_); Source = 'Ntfs'; Id = 55; DiskNum = 3; Ext = $false; Msg = 'corruption on volume D:' } }) }
+    $s1 = Split-DiskEvents $sp; Assert ($s1.Internal.Count -eq 3 -and $s1.External.Count -eq 0) '목록에 없는 디스크 3(저장소 공간)은 내부'
+    Assert (@((Get-Diagnosis -Data $sp).Findings) | Where-Object { $_.Title -match '^디스크 오류 기록 3 건' }) '내부 디스크 오류로 경고'
+    $ux = New-Scenario @{ Disks = $disks; DiskEvents = @([ordered]@{ T = (T 1); Source = 'disk'; Id = 153; DiskNum = 4; Ext = $true; Msg = 'retried' }) }
+    Assert-Eq (Split-DiskEvents (RoundTrip $ux)).External.Count 1 '수집 때 USB 로 확인한 것은 외장 (JSON 으로 다시 읽어도)'
+    $legacy = New-Scenario @{ Disks = $disks; DiskEvents = @([ordered]@{ T = (T 1); Source = 'disk'; Id = 153; DiskNum = 4; Msg = 'retried' }) }
+    Assert-Eq (Split-DiskEvents $legacy).External.Count 1 '예전 기록(Ext 없음)은 예전 규칙'
+    # SMART 고장 예측(52)은 부팅마다 다시 기록됨 — 전용 안내 한 번만 (일반 '디스크 오류 기록'·케이블 안내로 다시 세지 않음)
+    $p52 = New-Scenario @{ Disks = $disks; DiskEvents = @(1..10 | ForEach-Object { [ordered]@{ T = (T $_); Source = 'disk'; Id = 52; DiskNum = 1; Ext = $false; Msg = 'predicted that it will fail' } }) }
+    $d52 = Get-Diagnosis -Data $p52
+    Assert-Eq @(@($d52.Findings) | Where-Object { $_.Title -match '스스로 고장을 예측' }).Count 1 'SMART 안내 한 번'
+    Assert (-not (@($d52.Findings) | Where-Object { $_.Title -match '^디스크 오류 기록' })) "52 만 있으면 일반 디스크 오류 안내 없음: $((@($d52.Findings) | ForEach-Object { $_.Title }) -join ' / ')"
+    $mix = New-Scenario @{ Disks = $disks; DiskEvents = @(@([ordered]@{ T = (T 1); Source = 'disk'; Id = 52; DiskNum = 1; Ext = $false; Msg = 'x' }) + @(1..2 | ForEach-Object { [ordered]@{ T = (T $_); Source = 'disk'; Id = 7; DiskNum = 1; Ext = $false; Msg = 'bad block' } })) }
+    Assert (@((Get-Diagnosis -Data $mix).Findings) | Where-Object { $_.Title -eq '디스크 오류 기록 2 건' }) '다른 디스크 오류만 셈'
+    # 0x7A 자원 부족(0xC000009A): 디스크 고장 아님 — 디스크 점수 없음 (표의 해석과 같은 말), 불량 섹터는 그대로 디스크
+    $res = New-Scenario @{ BugChecks = @(1..3 | ForEach-Object { [ordered]@{ T = (T $_); Code = '0x0000007a'; Params = @('0x0000000000000003', '0xffffffffc000009a', '0x0', '0x0') } }) }
+    $dres = Get-Diagnosis -Data $res
+    Assert (-not (@($dres.Causes) | Where-Object { $_.Key -eq 'DISK' })) "자원 부족 0x7A 는 디스크 원인 아님: $((@($dres.Causes) | ForEach-Object { $_.Key }) -join ',')"
+    Assert ((New-HtmlReport -Data $res -Dx $dres) -match '메모리 자원 부족 \(디스크 고장 아님\)') '표의 해석'
+    $bs = New-Scenario @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x7a'; Params = @('0x2', '0xffffffffc000009c', '0x0', '0x0') }) }
+    Assert-Eq (Top (Get-Diagnosis -Data $bs)) 'DISK' '불량 섹터 0x7A 는 디스크'
+    $dm = New-Scenario @{ Dumps = @([ordered]@{ T = (T 1); Name = 'm.dmp'; Code = '0x7a'; Params = @('0x3', '0xc000009a', '0x0', '0x0'); SizeKB = 300 }) }
+    Assert (-not (@((Get-Diagnosis -Data $dm).Causes) | Where-Object { $_.Key -eq 'DISK' })) '덤프의 자원 부족도'
+    Assert-Eq (Get-InpageKey '0x7A' @('0x1', '0xc000009a')) 'resource' '상태 키'; Assert-Eq (Get-InpageKey '0x50' @('0xc000009a')) '' '다른 코드'
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

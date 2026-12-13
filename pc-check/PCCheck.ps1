@@ -480,6 +480,7 @@ function Get-BugParamHint([string]$Code, $Params) {
             switch ($p[0]) { 0 { return 'CPU 내부 하드웨어 오류(Machine Check) — CPU·전압·오버클럭·쿨러' } 3 { return '하드웨어 비마스크 인터럽트(NMI) — 메인보드·확장 카드' } 4 { return 'PCIe 장치 오류 — 그래픽카드·NVMe SSD·슬롯·라이저 케이블' } default { return '' } }
         }
         '0x101' { if ($p.Count -ge 4 -and $null -ne $p[3]) { return "CPU 코어 $($p[3]) 번이 응답하지 않음 — CPU·전압·오버클럭" } }
+        { $_ -in '0x7a', '0x77' } { return (Get-InpageStatus $Code $Params) }
         '0x9f' { if ($p[0] -eq 3) { return '장치가 절전·깨우기 전환을 끝내지 못함 — 장치 드라이버(USB·네트워크·그래픽) 업데이트' } elseif ($p[0] -eq 4) { return '전원 전환 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x133' { if ($p[0] -eq 0) { return '한 드라이버 작업이 너무 오래 걸림 — 저장장치(SSD 펌웨어)·네트워크 드라이버' } elseif ($p[0] -eq 1) { return '드라이버 작업이 누적되어 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x1a' { if ($p[0] -eq 0x41790) { return '메모리 페이지 표 손상 — RAM 불량에서 흔함 (XMP 끄고 RAM 검사)' } elseif ($p[0] -eq 0x61941) { return '잘못된 메모리 주소 참조 — 드라이버 또는 RAM' } }
@@ -734,11 +735,12 @@ function Invoke-Collect {
         } }
         @{ Name = '저장장치';                Run = {
             $ev = @()
-            $ev += Get-EventsSafe 'System' @(7, 11, 51, 153) 'disk' $since
+            $ev += Get-EventsSafe 'System' @(7, 11, 51, 52, 153, 154) 'disk' $since   # 52 = 드라이브가 스스로 고장 예측(SMART), 154 = 하드웨어 오류로 입출력 실패
             $ev += Get-EventsSafe 'System' 55 'Ntfs' $since
             $ev += Get-EventsSafe 'System' @(129, 153) 'stornvme' $since
             $ev += Get-EventsSafe 'System' @(129) 'storahci' $since
-            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = (Get-EventDiskNumber $tx); Msg = (Get-FirstLine $tx) } })
+            $letters = Get-DriveLetterDiskMap   # Ntfs 오류의 드라이브 문자(C:) → 디스크 번호
+            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = (Resolve-EventDiskNumber @($_.Properties | ForEach-Object { $_.Value }) $tx $letters); Msg = (Get-FirstLine $tx) } })
             $D.Disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
                 $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
                 [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님)
@@ -903,9 +905,52 @@ function Merge-GpuEvents($Events) {
     return $out
 }
 function Get-EventDiskNumber([string]$Text) {
-    # 디스크 이벤트 본문의 '\Device\Harddisk2\DR2' 에서 디스크 번호
+    # 디스크 이벤트의 디스크 번호: 장치 경로 '\Device\Harddisk2\DR2'(언어와 무관) → 'Disk 3 (PDO …)'(disk 153·154) → 한국어 '디스크 3' 순서
     if ($Text -match 'Harddisk(\d+)') { return [int]$Matches[1] }
+    if ($Text -match '\bDisk\s+(\d+)\b') { return [int]$Matches[1] }
+    if ($Text -match '디스크\s*(\d+)\b') { return [int]$Matches[1] }
     return $null
+}
+function Resolve-EventDiskNumber($Props, [string]$Text, $LetterMap) {
+    # 이벤트의 디스크 번호 (순수 함수): 속성(장치 경로)과 본문에서, 없으면 Ntfs 의 드라이브 문자(C:) → 디스크 번호 표에서. 모르면 $null
+    $pv = @(@($Props) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    $n = Get-EventDiskNumber ("$($pv -join ' ') $Text")
+    if ($null -eq $n -and $LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Count) {
+        $dl = @($pv | Where-Object { $_ -match '^[A-Za-z]:\\?$' } | Select-Object -First 1)
+        if ($dl.Count) { $k = $dl[0].Substring(0, 2).ToUpperInvariant(); if ($LetterMap.Contains($k)) { $n = [int]$LetterMap[$k] } }
+    }
+    return $n
+}
+function Get-DriveLetterDiskMap {
+    # 드라이브 문자 → 디스크 번호 ('C:' → 0). 읽기만, 실패하면(일부 RAID 드라이버) 빈 표 — 지금처럼 번호 모름으로
+    $map = @{}
+    try { Get-Partition -ErrorAction Stop | Where-Object { "$($_.DriveLetter)" -match '^[A-Za-z]$' } | ForEach-Object { $map["$($_.DriveLetter):".ToUpperInvariant()] = [int]$_.DiskNumber } } catch {}
+    return $map
+}
+function Get-ExternalDiskNumbers {
+    # USB·SD·MMC 디스크 번호 (블랙박스 기록용 USB 자체의 재시도 오류를 PC 디스크 오류로 세지 않게). 읽기만, 실패하면 빈 목록
+    $nums = @()
+    try { $nums = @(Get-Disk -ErrorAction Stop | Where-Object { (Format-DiskBus $_.BusType) -match '(?i)^(USB|SD|MMC)$' } | ForEach-Object { [int]$_.Number }) } catch {}
+    return [int[]]$nums
+}
+function Test-SkipLiveDiskEvent($Num, $SkipDisks) {
+    # 블랙박스 실시간 오류에서 뺄 디스크 이벤트인지 (순수 함수) — 번호를 모르면 빼지 않음 (지금처럼 셈)
+    if ($null -eq $Num -or "$Num" -notmatch '^\d+$') { return $false }
+    return (@($SkipDisks) -contains [int]$Num)
+}
+function Get-InpageStatus([string]$Code, $Params) {
+    # 0x7A·0x77 (메모리 내용을 디스크에서 다시 읽지 못함) 의 입출력 상태 — WinDbg !analyze 처럼 불량 섹터·케이블·연결 끊김을 구분 (힌트만, 점수 없음)
+    if ($Code -notin '0x7a', '0x77') { return '' }
+    foreach ($p in @(@($Params) | Select-Object -First 2)) {
+        switch (ConvertTo-NtStatus $p) {
+            { $_ -in [uint32]3221225628, [uint32]3221225834 } { return '디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체' }   # 0xC000009C·0xC000016A
+            ([uint32]3221225861) { return '입출력 장치 오류 — SATA 케이블·포트·컨트롤러' }   # 0xC0000185
+            ([uint32]3221225629) { return '디스크 연결 끊김 — 케이블·전원' }   # 0xC000009D
+            ([uint32]3221225486) { return '장치 없음 (디스크가 사라짐) — 연결·전원' }   # 0xC000000E
+            ([uint32]3221225626) { return '메모리 자원 부족 (디스크 고장 아님)' }   # 0xC000009A
+        }
+    }
+    return ''
 }
 function Split-DiskEvents($Data) {
     # USB·SD 카드(리더) 디스크의 오류는 PC 내부 디스크 문제와 따로 셈 (빈 카드 리더·불량 USB 메모리 때문에 오판하지 않도록)
@@ -1375,6 +1420,12 @@ function Get-Diagnosis {
     }
     if ($extDiskEv.Count) {
         & $find 'info' 'DISK' "USB·카드 리더 디스크 오류 $($extDiskEv.Count) 건" 'PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).' 0
+    }
+    # 드라이브가 스스로 고장을 예측(disk 52, SMART) — 내부 디스크면 바로 백업 (USB 는 위 외장 안내)
+    $pred = @($diskEv | Where-Object { [string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52 })
+    if ($pred.Count) {
+        & $add 'DISK' 40 '디스크가 스스로 고장을 예측함 (SMART)'
+        & $find 'bad' 'DISK' '디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업' "드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 ($($pred.Count) 건). 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요." 20
     }
     if ($diskEv.Count) {
         & $add 'DISK' ([math]::Min(30, 3 * $diskEv.Count)) "디스크 오류 기록 $($diskEv.Count) 건"
@@ -3017,14 +3068,19 @@ function Get-HwEventFilter([datetime]$Since) {
     # 위험·오류·경고만 (USB 를 꽂을 때 생기는 'Ntfs 98: 볼륨 정상' 같은 정보 이벤트를 오류로 세지 않도록)
     return @{ LogName = 'System'; StartTime = $Since; Level = @(1, 2, 3); ProviderName = @('Microsoft-Windows-WHEA-Logger', 'Display', 'nvlddmkm', 'amdkmdag', 'amdwddmg', 'igfx', 'igfxn', 'disk', 'Ntfs') }   # amdwddmg: 최신 AMD 드라이버 (보고서 수집과 같은 목록)
 }
-function Get-RecentHwEvents([datetime]$Since) {
+function Get-RecentHwEvents([datetime]$Since, [int[]]$SkipDisks = @(), $LetterMap = $null) {
     # 기록 중 새로 생긴 하드웨어/그래픽 오류 (짧은 코드로)
+    # $SkipDisks: USB·SD·MMC 디스크 번호 — 블랙박스 기록용 USB 자체의 재시도·오류는 PC 디스크 오류가 아님 (번호를 모르면 지금처럼 셈)
     $out = @()
     try {
         $ev = @(Get-WinEvent -FilterHashtable (Get-HwEventFilter $Since) -MaxEvents 20 -ErrorAction Stop)
         foreach ($e in $ev) {
             # disk 157 '장치가 갑자기 제거됨' 은 USB 를 뽑을 때 생기는 경고 — 디스크 오류로 세면 블랙박스가 디스크 탓으로 오판
             if ($e.ProviderName -eq 'disk' -and $e.Id -eq 157) { continue }
+            if ($e.ProviderName -in 'disk', 'Ntfs' -and @($SkipDisks).Count) {
+                $num = Resolve-EventDiskNumber @($e.Properties | ForEach-Object { $_.Value }) (Get-EventText $e) $LetterMap
+                if (Test-SkipLiveDiskEvent $num $SkipDisks) { continue }
+            }
             # AMD·Intel 드라이버의 '경고'는 흔한 정보성 기록 — 보고서 수집과 같게 오류(위험·오류)만
             if ($e.ProviderName -in 'amdkmdag', 'amdwddmg', 'igfx', 'igfxn' -and $e.Level -eq 3) { continue }
             $code = switch ($e.ProviderName) {
@@ -3060,6 +3116,8 @@ function Start-Blackbox {
     $pcName = $(if ($script:HideName) { Get-AnonName $env:COMPUTERNAME } else { $env:COMPUTERNAME })
     $path = Join-Path $Dir ("PCCheck_blackbox_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
     $sync = [hashtable]::Synchronized(@{ Stop = $false; Path = $path; Rows = 0; Last = $null; Stage = ''; CpuStress = $false; GpuStress = $false; Error = $null; Done = $false; Events = 0; GpuLog = ''; GpuSeen = ''; Pending = ''; Warn = '' })
+    # 기록용 USB·카드 리더 자체의 오류를 PC 디스크 오류로 세지 않도록 외장 디스크 번호·드라이브 문자 표를 한 번만 (실패하면 비움 — 지금처럼)
+    if (-not $NoEvents) { $sync.SkipDisks = Get-ExternalDiskNumbers; $sync.LetterMap = Get-DriveLetterDiskMap }
     Write-DurableLine $path ("# PCCheck blackbox,v2,{0},{1},{2}" -f $pcName, (Format-T (Get-Date)), $script:AppVersion)
     Write-DurableLine $path $script:BlackboxCols
     $rs = New-PCRunspace
@@ -3091,7 +3149,7 @@ function Start-Blackbox {
                     }
                 } elseif ($null -ne $sync.GpuErrors) { $gpuErr = $sync.GpuErrors }
                 if (-not $noEvents -and ($n % 5) -eq 4) {
-                    $now = Get-Date; $codes = @(Get-RecentHwEvents $lastPoll); $lastPoll = $now
+                    $now = Get-Date; $codes = @(Get-RecentHwEvents $lastPoll $sync.SkipDisks $sync.LetterMap); $lastPoll = $now
                     if ($codes.Count) { $ev = (@($ev) + $codes | Where-Object { $_ }) -join ' ; '; $sync.Events += $codes.Count }
                 }
                 $vals = @($s.Time, $sync.Stage, $s.CpuPct, $s.CpuPerfPct, $s.MemPct, $s.BoardTempC, $s.GpuTempC, $s.GpuUtilPct, $s.GpuPowerW, $s.GpuClockMHz, $s.GpuMemMB, $s.GpuThrottle,
@@ -4732,6 +4790,14 @@ $script:EnPairs = @(
     @('잘못된 메모리 주소 참조 — 드라이버 또는 RAM', 'Invalid memory address reference — driver or RAM'),
     @('잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM', 'Invalid memory access (access violation) — driver or RAM'),
     @('디버그 중단점 — 드라이버 오류', 'Debug breakpoint — driver error'),
+    @('디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체', 'Disk bad sector (read failed) — check or replace the disk'),
+    @('입출력 장치 오류 — SATA 케이블·포트·컨트롤러', 'I/O device error — SATA cable, port or controller'),
+    @('디스크 연결 끊김 — 케이블·전원', 'Disk disconnected — cable or power'),
+    @('장치 없음 (디스크가 사라짐) — 연결·전원', 'Device not present (disk vanished) — connection or power'),
+    @('메모리 자원 부족 (디스크 고장 아님)', 'Out of memory resources (not a disk fault)'),
+    @('디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업', 'The drive predicts its own failure (SMART) — back up now'),
+    @('디스크가 스스로 고장을 예측함 (SMART)', 'The drive predicts its own failure (SMART)'),
+    @('RE:드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 \((\d+) 건\)\. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요\.', 'The drive told Windows via SMART that it may fail soon ($1 events). Back up important data now and prepare to replace the disk.'),
     @('RE:시스템 디스크 읽기가 매우 느림 \(([\d\.]+) MB/s\)', 'System disk reads very slowly ($1 MB/s)'), @('RE:디스크 읽기 ([\d\.]+) MB/s', 'Disk read $1 MB/s'),
     @('정상 SSD 는 수백 MB/s 이상, 하드디스크도 100 MB/s 안팎입니다. 다른 작업(업데이트·백신 검사)이 없을 때 다시 검사해도 느리면 디스크 노후·불량을 의심하세요.', 'A healthy SSD reads hundreds of MB/s and even a hard disk about 100 MB/s. If it is still slow when nothing else is running (updates, antivirus scans), suspect an aging or failing disk.'),
     @('RE: · 읽기 ([\d\.]+) MB/s', ' · read $1 MB/s'),

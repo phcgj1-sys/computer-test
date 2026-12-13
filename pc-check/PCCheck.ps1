@@ -1004,8 +1004,11 @@ function Invoke-Collect {
             $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; $dn = Resolve-EventDiskNumber @($_.Properties | ForEach-Object { $_.Value }) $tx $letters; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = $dn; Ext = [bool]($null -ne $dn -and $extNums -contains $dn); Msg = (Get-FirstLine $tx) } })
             $D.Disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
                 $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
-                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님)
+                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours; SmartKey = (Get-DiskKey $(if ($_.Model) { $_.Model } else { $_.FriendlyName }) $_.SerialNumber) }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님) · SmartKey = 다음 검사에서 같은 디스크를 알아보는 해시 (일련번호는 저장 안 함)
             })
+            # SATA(ATA) 디스크 SMART 속성 원자료 (CrystalDiskInfo 처럼 재할당·대기·복구 불가 섹터 판정용) — 읽기 전용, 관리자 권한 필요
+            $ata = Get-AtaSmartData
+            foreach ($dk in $D.Disks) { $x = $ata[[string]$dk.DeviceId]; if ($x) { $dk.Smart = $x } }
             $D.DiskRead = Measure-SystemDiskRead
             $D.Encryption = Get-SystemEncryption   # BitLocker (읽기 전용)
         } }
@@ -1307,15 +1310,224 @@ function Get-Num($v) {
     $d = 0.0; if ([double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
     return $null
 }
+function ConvertFrom-HexBytes([string]$Hex) {
+    # 16진 문자열 → 바이트 배열 (형식이 틀리면 $null) — SMART 원자료를 JSON 에 글자로 담았다가 다시 읽을 때
+    $h = ([string]$Hex) -replace '\s', ''
+    if (-not $h -or ($h.Length % 2) -ne 0 -or $h -notmatch '^[0-9A-Fa-f]+$') { return $null }
+    $b = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
+    return , $b
+}
+function ConvertTo-HexString($Bytes) {
+    $b = [byte[]]@(Get-Arr $Bytes); if (-not $b.Count) { return '' }
+    return ([BitConverter]::ToString($b) -replace '-', '')
+}
+function Get-DiskKey([string]$Model, [string]$Serial) {
+    # 같은 디스크를 다음 검사에서 알아보는 짧은 해시 (일련번호 자체는 저장하지 않음). 일련번호가 없으면 빈 값
+    $s = ([string]$Serial).Trim(); if (-not $s) { return '' }
+    return (Get-ShortHash ("disk|" + ([string]$Model).Trim().ToUpperInvariant() + "|" + $s.ToUpperInvariant()))
+}
+function Get-AtaAttrName([string]$Id, [switch]$Ui) {
+    # SMART 속성 이름 (CrystalDiskInfo 의 이름, MIT). -Ui 면 화면 언어로 (영어 보고서의 속성 표)
+    $m = @{ '01' = @('읽기 오류율', 'Read Error Rate'); '03' = @('스핀 업 시간', 'Spin-Up Time'); '04' = @('시작/정지 횟수', 'Start/Stop Count')
+        '05' = @('재할당된 섹터 수', 'Reallocated Sectors Count'); '07' = @('탐색 오류율', 'Seek Error Rate'); '09' = @('사용 시간', 'Power-On Hours'); '16' = @('헬륨 잔량', 'Current Helium Level'); 'BE' = @('공기 흐름 온도', 'Airflow Temperature')
+        '0A' = @('스핀 재시도 횟수', 'Spin Retry Count'); '0C' = @('사용 횟수', 'Power Cycle Count'); 'BB' = @('회복 불가능 오류 횟수', 'Reported Uncorrectable Errors')
+        'BC' = @('명령 시간 초과', 'Command Timeout'); 'C2' = @('온도', 'Temperature'); 'C4' = @('재할당된 이벤트 수', 'Reallocation Event Count')
+        'C5' = @('보류 중인 섹터 수', 'Current Pending Sector Count'); 'C6' = @('회복 불가능 섹터 수', 'Uncorrectable Sector Count'); 'C7' = @('울트라 DMA CRC 오류 횟수', 'UltraDMA CRC Error Count') }
+    $n = $m[([string]$Id).ToUpperInvariant()]; if (-not $n) { $n = @('제조사 고유 항목', 'Vendor Specific') }
+    if ($Ui -and $script:UiLang -eq 'en') { return $n[1] }
+    return $n[0]
+}
+function ConvertFrom-AtaSmart($Data, $Thr) {
+    # SMART READ DATA·THRESHOLDS 섹터(각 512바이트, Windows root/wmi 실패 예측 자료 그대로) 해석 (순수 함수)
+    # 속성 기록 i(최대 30개)는 2 + 12*i 에서 시작: 번호 · 상태 표시 2바이트 · 현재값 · 최악값 · 원시값 6바이트(작은 자리부터) · 예약
+    # 임계값은 임계 섹터에서 같은 번호의 기록 두 번째 바이트 (번호로 짝지음, 없으면 0). 두 섹터가 똑같으면 잘못된 자료 (CrystalDiskInfo 와 같게)
+    $d = [byte[]]@(Get-Arr $Data); $t = [byte[]]@(Get-Arr $Thr)
+    if ($d.Count -lt 362) { return $null }
+    $thrOk = ($t.Count -ge 362); $tm = @{}
+    if ($thrOk) { for ($j = 0; $j -lt 30; $j++) { $o = 2 + 12 * $j; if ($t[$o]) { $tm[[int]$t[$o]] = [int]$t[$o + 1] } } }
+    $same = $thrOk -and $d.Count -eq $t.Count -and ([BitConverter]::ToString($d) -eq [BitConverter]::ToString($t))
+    $attrs = @(); $seen = @{}; $dup = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $o = 2 + 12 * $i; $id = [int]$d[$o]; if (-not $id) { continue }
+        if ($seen.ContainsKey($id)) { $dup = $true }; $seen[$id] = 1
+        $rb = New-Object byte[] 8; [Array]::Copy($d, $o + 5, $rb, 0, 6)
+        $attrs += [ordered]@{
+            Id = $id.ToString('X2'); Cur = [int]$d[$o + 3]; Worst = [int]$d[$o + 4]; Thr = $(if ($tm.ContainsKey($id)) { $tm[$id] } else { 0 })
+            Raw = [BitConverter]::ToUInt64($rb, 0); Raw16 = [int][BitConverter]::ToUInt16($d, $o + 5); Raw32 = [BitConverter]::ToUInt32($d, $o + 5)
+            FF = ($d[$o + 5] -eq 255 -and $d[$o + 6] -eq 255 -and $d[$o + 7] -eq 255 -and $d[$o + 8] -eq 255)
+        }
+    }
+    return [ordered]@{ Attrs = $attrs; Dup = $dup; ThrOk = ($thrOk -and -not $same); Invalid = $same }
+}
+function Get-AtaSmartInfo($Disk) {
+    # SATA(ATA) 디스크 SMART 을 CrystalDiskInfo 기준으로 판정 (순수 함수, CrystalDiskInfo 9.x 의 상태 규칙)
+    # 나쁨 = 현재값이 임계값보다 낮은 항목 (하드디스크는 CrystalDiskInfo 가 보는 항목만, 온도 C2 는 제외) 또는 드라이브 자체 고장 예측
+    # 알 수 없음 = 같은 번호가 두 번·임계값을 못 읽음·하드디스크인데 재할당(05)·대기(C5)·복구 불가(C6) 항목이 없음
+    # 주의 = 하드디스크의 05·C5·C6 원시값(아래 16비트)이 1 이상 (CrystalDiskInfo 기본 기준) · 그 밖은 좋음
+    # 순서: 나쁨 > 알 수 없음 > 주의 > 좋음. 지난 검사 값(SmartPrev)이 있으면 늘어난 항목(Grew)·줄어든 항목(Fell)·케이블 오류 증가(CrcGrew)
+    $r = [ordered]@{ Status = ''; Type = ''; Attrs = @(); ThrOk = $false; Bad = @(); Reasons = @(); Caution = $false; R05 = $null; RC5 = $null; RC6 = $null; RC7 = $null; Predict = $false; Grew = @(); Fell = @(); CrcGrew = 0; PrevT = '' }
+    $sm = Get-Prop $Disk 'Smart'; if (-not $sm) { return $r }
+    $r.Predict = ([string](Get-Prop $sm 'Predict') -match '^(True|1)$')
+    $p = ConvertFrom-AtaSmart (ConvertFrom-HexBytes ([string](Get-Prop $sm 'Data'))) (ConvertFrom-HexBytes ([string](Get-Prop $sm 'Thr')))
+    if (-not $p) {
+        if ($r.Predict) { $r.Status = '나쁨'; $r.Reasons = @('나쁨 드라이브 자체 판정: 고장 예측 (SMART)') }
+        return $r
+    }
+    $r.Attrs = @($p.Attrs); $r.ThrOk = $p.ThrOk
+    $ids = @($r.Attrs | ForEach-Object { $_.Id })
+    # 하드디스크·SSD 구분: Windows 가 알려 준 종류, 모르면(Unspecified) 회전 관련 항목(03 스핀 업·0A 스핀 재시도)이 있으면 하드디스크, 이름에 SSD 가 있으면 SSD
+    $media = Format-DiskMedia (Get-Prop $Disk 'Media')
+    $r.Type = $(if ($media -eq 'HDD') { 'HDD' } elseif ($media -eq 'SSD') { 'SSD' } elseif ($ids -contains '03' -or $ids -contains '0A') { 'HDD' } elseif ([string](Get-Prop $Disk 'Name') -match '(?i)SSD|SOLID') { 'SSD' } else { '' })
+    $hddIds = @(1..13) + @(0x16) + @(0xBB..0xBD) + @(0xBF..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
+    $bad = @()
+    if ($r.ThrOk) {
+        foreach ($a in $r.Attrs) {
+            $n = [Convert]::ToInt32($a.Id, 16)
+            if ($n -eq 0xC2 -or $a.Thr -eq 0 -or $a.Cur -ge $a.Thr) { continue }   # 온도는 판정에서 뺌, 임계 0 은 판정하지 않음, 같으면 통과 (CrystalDiskInfo 는 '<')
+            if ($n -eq 1 -and $a.Cur -eq 0 -and $a.Raw16 -eq 0) { continue }   # SandForce 컨트롤러의 01 값 버그
+            if ($r.Type -eq 'SSD' -or $hddIds -contains $n) { $bad += $a }   # SSD 는 모든 항목, 하드디스크(·종류 모름)는 정해진 항목만
+        }
+    }
+    $r.Bad = @($bad | ForEach-Object { $_.Id })
+    foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'), @('C7', 'RC7'))) {
+        $a = @($r.Attrs | Where-Object { $_.Id -eq $x[0] }) | Select-Object -First 1
+        if ($a -and -not ($a.FF -and $x[0] -ne 'C7')) { $r[$x[1]] = $a.Raw16 }   # 원시값이 FF FF FF FF 면 쓰지 않는 값
+    }
+    $has56 = (@($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' }).Count -gt 0)
+    $anyThr = (@($r.Attrs | Where-Object { $_.Thr -ne 0 }).Count -gt 0)
+    $unknown = ($p.Dup -or $p.Invalid)
+    if ($r.Type -eq 'SSD') { if (-not $anyThr) { $unknown = $true } }
+    elseif ($r.Type -eq 'HDD') { if (-not $has56 -or -not $r.ThrOk) { $unknown = $true } }
+    elseif (-not $has56 -and -not $anyThr) { $unknown = $true }
+    $r.Caution = ($r.Type -eq 'HDD' -and @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and -not $_.FF -and $_.Raw16 -ge 1 }).Count -gt 0)
+    $r.Status = $(if ($bad.Count -or $r.Predict) { '나쁨' } elseif ($unknown) { '알 수 없음' } elseif ($r.Caution) { '주의' } else { '좋음' })
+    # 이유 (CrystalDiskInfo 형식): 나쁨 (번호) 이름 / 주의 [번호] 이름 : 원시값(32비트)
+    # 나쁨 줄은 상태가 나쁨일 때 임계값 아래인 항목 — 하드디스크는 CrystalDiskInfo 의 이유 목록(상태 목록에서 16 을 빼고 BE 를 더함), SSD 는 모든 항목(온도 포함)
+    $lines = @()
+    if ($r.Status -eq '나쁨' -and $r.ThrOk) {
+        $rIds = @(1..13) + @(0xBB..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
+        foreach ($a in $r.Attrs) { if ($a.Thr -ne 0 -and $a.Cur -lt $a.Thr -and ($r.Type -eq 'SSD' -or $rIds -contains [Convert]::ToInt32($a.Id, 16))) { $lines += "나쁨 ($($a.Id)) $(Get-AtaAttrName $a.Id)" } }
+    }
+    if ($r.Predict) { $lines += '나쁨 드라이브 자체 판정: 고장 예측 (SMART)' }
+    if ($r.Type -eq 'HDD' -and $r.Status -in '주의', '나쁨') {
+        foreach ($a in @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and $_.Raw32 -ne 0 -and $_.Raw32 -ne [uint32]::MaxValue })) { $lines += "주의 [$($a.Id)] $(Get-AtaAttrName $a.Id) : $($a.Raw32)" }
+    }
+    $r.Reasons = @($lines)
+    # 지난 검사 대비 (CrystalDiskInfo 의 경고 기록처럼 하드디스크의 05·C5·C6, 케이블 오류 C7 은 모든 SATA 디스크)
+    $pv = Get-Prop $Disk 'SmartPrev'
+    if ($pv) {
+        $r.PrevT = [string](Get-Prop $pv 'T')
+        if ($r.Type -eq 'HDD') {
+            foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'))) {
+                $o = Get-Num (Get-Prop $pv $x[1]); $nv = $r[$x[1]]
+                if ($null -ne $o -and $null -ne $nv -and [int]$nv -ne [int]$o) {
+                    $ln = "($($x[0])) $(Get-AtaAttrName $x[0]) [$([int]$o)->$nv]"
+                    if ([int]$nv -gt [int]$o) { $r.Grew += $ln } else { $r.Fell += $ln }
+                }
+            }
+        }
+        $o = Get-Num (Get-Prop $pv 'RC7'); if ($null -ne $o -and $null -ne $r.RC7 -and $r.RC7 -gt [int]$o) { $r.CrcGrew = $r.RC7 - [int]$o }
+    }
+    return $r
+}
+function Format-AtaSmartCell($Disk, [bool]$IsAdmin = $true) {
+    # 디스크 표의 SMART 칸: 좋음 / 주의 (재할당 8 · 대기 2) / 나쁨 (05) / 알 수 없음 (SATA 인데 관리자가 아니면 권한 필요 표시)
+    $s = Get-AtaSmartInfo $Disk
+    if (-not $s.Status) {
+        if (-not $IsAdmin -and (Format-DiskBus (Get-Prop $Disk 'Bus')) -match '(?i)^(SATA|ATA)$') { return '알 수 없음 (관리자 권한 필요)' }
+        return ''
+    }
+    if ($s.Status -eq '나쁨' -and $s.Bad.Count) { return "나쁨 ($(@($s.Bad) -join ', '))" }
+    if ($s.Status -eq '주의') { return "주의 (재할당 $([int]$s.R05) · 대기 $([int]$s.RC5) · 복구 불가 $([int]$s.RC6))" }
+    return $s.Status
+}
+function Format-AtaRaw($A) {
+    # 속성 표의 원시값: 횟수 항목은 10진수, 온도는 °C, 나머지는 CrystalDiskInfo 처럼 16진수 12자리
+    if ($A.Id -in '04', '05', '09', '0A', '0C', 'BB', 'BC', 'C4', 'C5', 'C6', 'C7') { return [string]$A.Raw32 }
+    $t = $A.Raw16 -band 0xFF
+    if ($A.Id -in 'C2', 'BE' -and $t -ge 1 -and $t -le 99) { return "$t °C" }
+    return ('{0:X12}' -f [uint64]$A.Raw)
+}
+function Get-AtaSmartHtml($Data) {
+    # 디스크별 SMART 속성 표 (CrystalDiskInfo 처럼 번호·이름·현재값·최악값·임계값·원시값) — SATA SMART 자료가 있는 디스크만
+    $out = ''
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        $s = Get-AtaSmartInfo $dk; if (-not @($s.Attrs).Count) { continue }
+        $rows = @($s.Attrs | ForEach-Object { [ordered]@{ Id = $_.Id; N = (Get-AtaAttrName $_.Id -Ui); C = $_.Cur; W = $_.Worst; T = $(if ($s.ThrOk) { $_.Thr } else { '---' }); R = (Format-AtaRaw $_) } })
+        $out += "<h4>$(HtmlEnc "SMART 속성: $(Get-Prop $dk 'Name') — $($s.Status)")</h4>" + (ConvertTo-HtmlTable $rows @('Id', 'N', 'C', 'W', 'T', 'R') @('ID', '속성 이름', '현재값', '최악값', '임계값', '원시값'))
+        if (@($s.Reasons).Count) { $out += "<p class='sub'>$(HtmlEnc (@($s.Reasons) -join ' / '))</p>" }
+    }
+    if ($out) { $out += "<p class='sub'>$(HtmlEnc '판정 기준: CrystalDiskInfo (하드디스크의 재할당·대기·복구 불가 섹터가 1 이상이면 주의, 현재값이 임계값보다 낮으면 나쁨). 원시값의 뜻은 제조사마다 다를 수 있음.')</p>" }
+    return $out
+}
+function Join-AtaSmartData($Drives, $DataRows, $ThrRows, $StatusRows) {
+    # root/wmi 실패 예측 자료를 디스크 번호(Win32_DiskDrive.Index)별로 묶음 (순수 함수)
+    # InstanceName 끝의 '_0' 같은 번호를 떼고 대소문자 무시로 PNPDeviceID 와 비교. 속성 표는 자료·임계 섹터가 모두 있는 SATA(ATA) 디스크만
+    # (임계값 자료는 ATA SMART 디스크에만 있음 — NVMe 등이 주는 다른 형식의 자료를 SATA 속성으로 잘못 읽지 않게)
+    $key = { param($s) ([string]$s -replace '_\d+$', '').ToUpperInvariant() }
+    $dm = @{}; foreach ($x in @(Get-Arr $DataRows)) { if ($null -ne (Get-Prop $x 'VendorSpecific') -and (Get-Prop $x 'Active') -ne $false) { $dm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $tm = @{}; foreach ($x in @(Get-Arr $ThrRows)) { if ($null -ne (Get-Prop $x 'VendorSpecific') -and (Get-Prop $x 'Active') -ne $false) { $tm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $sm = @{}; foreach ($x in @(Get-Arr $StatusRows)) { if ((Get-Prop $x 'Active') -ne $false) { $sm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $out = @{}
+    foreach ($dr in @(Get-Arr $Drives)) {
+        $pk = ([string](Get-Prop $dr 'PNPDeviceID')).ToUpperInvariant(); $ix = Get-Num (Get-Prop $dr 'Index')
+        if (-not $pk -or $null -eq $ix) { continue }
+        $e = [ordered]@{ Data = ''; Thr = ''; Predict = $null }
+        if ($dm.ContainsKey($pk) -and $tm.ContainsKey($pk)) {
+            $db = [byte[]]@(Get-Arr (Get-Prop $dm[$pk] 'VendorSpecific')); $tb = [byte[]]@(Get-Arr (Get-Prop $tm[$pk] 'VendorSpecific'))
+            if ($db.Count -ge 362 -and $tb.Count -ge 362) { $e.Data = ConvertTo-HexString $db; $e.Thr = ConvertTo-HexString $tb }
+        }
+        if ($sm.ContainsKey($pk)) { $e.Predict = [bool](Get-Prop $sm[$pk] 'PredictFailure') }
+        if ($e.Data -or $null -ne $e.Predict) { $out[[string][int]$ix] = $e }
+    }
+    return $out
+}
+function Get-AtaSmartData {
+    # SATA(ATA) 디스크 SMART 원자료: Windows 기본 드라이버가 root/wmi 로 알려 주는 값 (읽기 전용, 보통 관리자 권한 필요 — 실패하면 빈 값)
+    # 세 가지를 따로 물어 하나가 없어도 나머지는 씀
+    $dd = @(); try { $dd = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop) } catch { return @{} }
+    $q = { param($c) try { @(Get-CimInstance -Namespace 'root/wmi' -ClassName $c -ErrorAction Stop) } catch { @() } }
+    return (Join-AtaSmartData $dd (& $q 'MSStorageDriver_FailurePredictData') (& $q 'MSStorageDriver_FailurePredictThresholds') (& $q 'MSStorageDriver_FailurePredictStatus'))
+}
+function Set-DataProp($Obj, [string]$Name, $Value) {
+    # 사전(새로 모은 자료)이든 JSON 에서 읽은 개체든 속성을 넣음
+    if ($null -eq $Obj) { return }
+    if ($Obj -is [System.Collections.IDictionary]) { $Obj[$Name] = $Value } else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
+}
+function Get-DiskHistoryRows($Data) {
+    # 이력에 남길 디스크별 값 (일련번호 대신 짧은 해시) — 다음 검사에서 불량 섹터·케이블 오류가 늘었는지 비교
+    return @(@(Get-Arr (Get-Prop $Data 'Disks')) | ForEach-Object {
+        $k = [string](Get-Prop $_ 'SmartKey')
+        if ($k) { $s = Get-AtaSmartInfo $_; if ($null -ne $s.R05 -or $null -ne $s.RC5 -or $null -ne $s.RC6 -or $null -ne $s.RC7) { [ordered]@{ K = $k; R05 = $s.R05; RC5 = $s.RC5; RC6 = $s.RC6; RC7 = $s.RC7 } } }
+    })
+}
+function Add-DiskBaseline($Data, $History) {
+    # 디스크마다 이 검사보다 앞선 가장 최근 기록의 값을 붙임 (SmartPrev) — 분석(Get-Diagnosis)은 순수하게 두고 -FromJson 으로 다시 만들어도 같은 결과
+    # 같은 디스크(모델·일련번호 해시)면 다른 PC 에서 검사한 기록도 비교 (매장에서 디스크만 옮겨 검사하는 경우)
+    $nowT = ConvertTo-Date (Get-Prop (Get-Prop $Data 'Meta') 'Created'); if (-not $nowT) { $nowT = Get-Date }
+    $hist = @(@(Get-Arr $History) | Where-Object { $t = ConvertTo-Date (Get-Prop $_ 'Created'); $t -and $t -lt $nowT } | Sort-Object { ConvertTo-Date (Get-Prop $_ 'Created') })
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        $k = [string](Get-Prop $dk 'SmartKey'); if (-not $k) { continue }
+        for ($i = $hist.Count - 1; $i -ge 0; $i--) {
+            $e = @(@(Get-Arr (Get-Prop $hist[$i] 'Disks')) | Where-Object { [string](Get-Prop $_ 'K') -eq $k }) | Select-Object -First 1
+            if ($e) {
+                Set-DataProp $dk 'SmartPrev' ([ordered]@{ T = (Format-T (ConvertTo-Date (Get-Prop $hist[$i] 'Created'))); R05 = (Get-Num (Get-Prop $e 'R05')); RC5 = (Get-Num (Get-Prop $e 'RC5')); RC6 = (Get-Num (Get-Prop $e 'RC6')); RC7 = (Get-Num (Get-Prop $e 'RC7')) })
+                break
+            }
+        }
+    }
+}
 function Get-DiskStatus($Disk) {
     # CrystalDiskInfo 의 건강 상태처럼 한 단어로: 좋음 / 주의 / 나쁨 (정보가 하나도 없으면 빈 값)
     $h = [string](Get-Prop $Disk 'Health'); $we = Get-Num (Get-Prop $Disk 'WearPct')
     $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-Num (Get-Prop $Disk 'TempC')
     $hdd = (Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$'
-    # 마모(쓰기 수명 사용률)는 수명 추정일 뿐 고장 상태가 아님 — '나쁨'은 드라이브가 알린 상태 이상으로만 (마모 80% 이상은 '주의')
-    if ($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') { return '나쁨' }
-    if ($h -match '^(Warning|1)$' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge $(if ($hdd) { 55 } else { 70 }))) { return '주의' }
-    if ($h -match '^(Healthy|0)$' -or $null -ne $we) { return '좋음' }
+    $sm = (Get-AtaSmartInfo $Disk).Status   # SATA SMART 속성 판정 (CrystalDiskInfo 기준, 자료가 있을 때만)
+    # 마모(쓰기 수명 사용률)는 수명 추정일 뿐 고장 상태가 아님 — '나쁨'은 드라이브가 알린 상태 이상·SMART 임계값 아래·자체 고장 예측으로만 (마모 80% 이상은 '주의')
+    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or $sm -eq '나쁨') { return '나쁨' }
+    if ($h -match '^(Warning|1)$' -or $sm -eq '주의' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge $(if ($hdd) { 55 } else { 70 }))) { return '주의' }
+    if ($h -match '^(Healthy|0)$' -or $null -ne $we -or $sm -eq '좋음') { return '좋음' }
     return ''
 }
 function Measure-FileReadSpeed([string]$Path, [int]$MaxMB = 128, [double]$MaxSec = 2.0) {
@@ -1704,6 +1916,8 @@ function Get-Diagnosis {
     }
 
     # ---- 9) 디스크
+    # 내부 디스크의 고장 예측 기록(disk 52)이 있으면 아래 52 안내로만 (SMART 자체 판정과 겹쳐 두 번 세지 않음)
+    $has52 = (@($diskEv | Where-Object { [string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52 }).Count -gt 0)
     foreach ($dk in $disks) {
         $h = [string](Get-Prop $dk 'Health')
         # USB 메모리·외장 SSD·카드는 PC 꺼짐·블루스크린의 원인이 아니므로 디스크 원인 점수 없이 안내만 (자료 보호용)
@@ -1718,6 +1932,36 @@ function Get-Diagnosis {
         } elseif ($h -and $h -notmatch '^(Healthy|0|Unknown|5)$') {
             & $add 'DISK' 50 "디스크 상태 이상: $(Get-Prop $dk 'Name')"
             & $find 'bad' 'DISK' "디스크 상태 이상: $(Get-Prop $dk 'Name')" "상태: $h — 즉시 백업하세요." 30
+        }
+        # SATA SMART 속성 (CrystalDiskInfo 기준): 현재값이 임계값 아래 = 나쁨, 하드디스크의 재할당·대기·복구 불가 섹터 = 주의, 지난 검사보다 늘면 위험
+        $sm = Get-AtaSmartInfo $dk; $dn = Get-Prop $dk 'Name'
+        $pt = ([string]$sm.PrevT).Replace('T', ' '); if ($pt.Length -gt 16) { $pt = $pt.Substring(0, 16) }
+        $ptx = $(if ($pt) { "지난 검사 ($pt) 뒤" } else { '지난 검사 뒤' })
+        if (@($sm.Bad).Count) {
+            & $add 'DISK' 50 "SMART 임계값 아래: $dn"
+            # 이유 줄에 나쁨 항목이 없으면(16 처럼 CrystalDiskInfo 이유 목록에 없는 항목) 번호·이름으로
+            $bw = @($sm.Reasons | Where-Object { $_ -like '나쁨 `(*' })
+            if (-not $bw.Count) { $bw = @($sm.Bad | ForEach-Object { '나쁨 ' + [char]40 + $_ + [char]41 + ' ' + (Get-AtaAttrName $_) }) }
+            $bwt = (@($bw) + @($sm.Reasons | Where-Object { $bw -notcontains $_ })) -join ' / '
+            & $find 'bad' 'DISK' "디스크 SMART 항목이 임계값 아래 ($dn)" "$bwt. 드라이브가 정한 한계를 넘었습니다 — 즉시 백업하고 디스크를 교체하세요." 30
+        }
+        # 드라이브 자체 고장 예측 (Windows 기록 52 가 없을 때 — 기록이 지워졌거나 기간 밖), Windows 상태가 이미 '이상'이면 그 안내로
+        if ($sm.Predict -and -not $has52 -and -not ($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$')) {
+            & $add 'DISK' 40 '디스크가 스스로 고장을 예측함 (SMART)'
+            & $find 'bad' 'DISK' "디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업 ($dn)" '드라이브가 SMART 로 곧 고장 날 수 있다고 알렸습니다. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요.' 20
+        }
+        if (@($sm.Grew).Count) {
+            & $add 'DISK' 40 "불량 섹터 증가: $dn"
+            & $find 'bad' 'DISK' "불량 섹터가 늘어나는 중 ($dn)" "$ptx 늘어남: $(@($sm.Grew) -join ' / '). 하드디스크가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요." 25
+        } elseif ($sm.Caution -and -not @($sm.Bad).Count) {
+            & $add 'DISK' 15 "불량 섹터 기록: $dn"
+            & $find 'warn' 'DISK' "불량 섹터 기록 ($dn): 재할당 $([int]$sm.R05) · 대기 $([int]$sm.RC5) · 복구 불가 $([int]$sm.RC6)" "$(@($sm.Reasons) -join ' / ') — CrystalDiskInfo 기준 주의 상태입니다. 지금은 작동해도 숫자가 늘면 고장으로 이어집니다. 중요한 자료를 백업하고, 다음 검사에서 숫자가 늘었는지 확인하세요." 10
+        }
+        if (@($sm.Fell).Count) { & $find 'info' 'DISK' "SMART 값 줄어듦 ($dn)" "$ptx 줄어듦: $(@($sm.Fell) -join ' / '). 드라이브가 값을 다시 계산하면(대기 섹터가 정상으로 확인되는 경우 등) 줄어들 수 있습니다. 참고용입니다." 0 }
+        # UltraDMA CRC 오류(C7)가 늘면 디스크보다 SATA 케이블·포트 문제 (CrystalDiskInfo 도 따로 봄)
+        if ($sm.CrcGrew -gt 0) {
+            & $add 'DISK' 8 "SATA 케이블 오류 증가: $dn"
+            & $find 'warn' 'DISK' "SATA 케이블·포트 오류 증가 ($dn)" "UltraDMA CRC 오류가 지난 검사 뒤 $($sm.CrcGrew) 회 늘었습니다. 디스크 자체보다 SATA 케이블·포트 문제일 때가 많습니다 — 케이블을 새것으로 바꾸거나 다른 SATA 포트에 꽂아 보세요." 5
         }
         $we = Get-Num (Get-Prop $dk 'WearPct')
         if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.' 10 }
@@ -2221,7 +2465,8 @@ function New-HtmlReport {
     $bugRows = @(Get-Arr (Get-Prop $Data 'BugChecks') | ForEach-Object { $bi = Get-BugInfo (Get-Prop $_ 'Code'); [ordered]@{ T = (Get-Prop $_ 'T'); C = (Get-Prop $_ 'Code'); N = $bi.N; D = $bi.D; H = (Get-BugParamHint (Format-BugCode (Get-Prop $_ 'Code')) @(Get-Arr (Get-Prop $_ 'Params'))) } })
     $dumpRows = @(Get-Arr (Get-Prop $Data 'Dumps') | ForEach-Object { $bi = Get-BugInfo (Get-Prop $_ 'Code'); [ordered]@{ T = (Get-Prop $_ 'T'); Name = (Get-Prop $_ 'Name'); C = (Get-Prop $_ 'Code'); N = $(if (Get-Prop $_ 'Code') { $bi.N } else { '' }); H = (Get-BugParamHint (Format-BugCode (Get-Prop $_ 'Code')) @(Get-Arr (Get-Prop $_ 'Params'))); KB = "$(Get-Prop $_ 'SizeKB') KB" } })
     $dimmRows = @(Get-Arr (Get-Prop $Data 'Dimms') | ForEach-Object { [ordered]@{ Slot = (Get-Prop $_ 'Slot'); Sz = "$(Get-Prop $_ 'SizeGB') GB"; Ddr = (Get-Prop $_ 'DDR'); Sp = "$(Get-Prop $_ 'ConfiguredMHz') / $(Get-Prop $_ 'RatedMHz')"; Mk = (Get-Prop $_ 'Maker'); Pt = (Get-Prop $_ 'Part') } })
-    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne (Get-Prop $_ 'TempC')) { "$(Get-Prop $_ 'TempC') °C" }); We = $(if ($null -ne (Get-Prop $_ 'WearPct')) { "$(Get-Prop $_ 'WearPct') %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-Prop $_ 'PowerOnHours') } })
+    $isAdmR = (Get-Prop $m 'IsAdmin') -ne $false
+    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Sm = (Format-AtaSmartCell $_ $isAdmR); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne (Get-Prop $_ 'TempC')) { "$(Get-Prop $_ 'TempC') °C" }); We = $(if ($null -ne (Get-Prop $_ 'WearPct')) { "$(Get-Prop $_ 'WearPct') %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-Prop $_ 'PowerOnHours') } })
     $memD = @(Get-Arr (Get-Prop $Data 'MemDiag'))
     $summary = Get-SummaryText $Data $Dx
     $c = $Dx.Counts
@@ -2380,8 +2625,9 @@ $(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Whea')) | Select-Object -First
 $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','용량','종류','속도 MHz (현재/정격)','제조사','모델'))
 <p class="sub">Windows 메모리 진단: $(HtmlEnc $memDiagText)</p></div></details>
 <details class="sec"><summary>저장장치<span class="cnt">$($diskRows.Count)</span></summary><div>
-$(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)'))
+$(if (@($diskRows | Where-Object { $_.Sm }).Count) { ConvertTo-HtmlTable $diskRows @('Name','St','Sm','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','SMART','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') } else { ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') })
 $(if (@($diskRows | Where-Object { $_.Tx }).Count) { '<p class="sub">' + (HtmlEnc '최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).') + '</p>' })
+$(Get-AtaSmartHtml $Data)
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
 $(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
 $(if (@(Get-Arr (Get-Prop $Data 'NvLogs')).Count) { '<details class="sec"><summary>GPU 상시 기록 (nvidia-smi)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'NvLogs')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = (Get-NvLogEndText $_); G = $(if ($null -ne (Get-Prop $_ 'MaxTempC')) { "$(Get-Prop $_ 'MaxTempC') °C" } else { '-' }); P = $(if ($null -ne (Get-Prop $_ 'MaxPowerW')) { "$(Get-Prop $_ 'MaxPowerW') W" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','P','V') @('파일','시작','길이','끝','GPU 최고','최고 전력','판정')) + "<p class='sub'>$(HtmlEnc '기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.')</p></div></details>" })
@@ -2489,7 +2735,7 @@ function Add-Comparison($Data, $Dx, $History) {
     $Dx.Previous = [ordered]@{ Created = (Format-T $pt); Health = [int](Get-Num (Get-Prop $prev 'Health')); New = $new; NewTotal = $total; Gap = $gap }
 }
 function Add-History($Data, $Dx) {
-    $h = @(Read-History) + @([ordered]@{ Created = (Get-Prop (Get-Prop $Data 'Meta') 'Created'); Computer = (Get-Prop (Get-Prop $Data 'Meta') 'Computer'); Fp = (Get-HwFingerprint $Data); Health = $Dx.Health; Counts = $Dx.Counts })
+    $h = @(Read-History) + @([ordered]@{ Created = (Get-Prop (Get-Prop $Data 'Meta') 'Created'); Computer = (Get-Prop (Get-Prop $Data 'Meta') 'Computer'); Fp = (Get-HwFingerprint $Data); Health = $Dx.Health; Counts = $Dx.Counts; Disks = @(Get-DiskHistoryRows $Data) })
     if ($h.Count -gt 50) { $h = $h[($h.Count - 50)..($h.Count - 1)] }
     $json = ConvertTo-Json -InputObject @($h) -Depth 5
     foreach ($p in (Get-HistoryPaths)) {
@@ -4543,6 +4789,7 @@ function Show-Gui {
             if ($script:ShopText) { $data.Meta.Shop = $script:ShopText }
             if ($script:HideName) { $data = Hide-ComputerName $data }
             $rdir = Get-ReportDir $data $OutDir $script:OutDirDefault (Get-UsbRoot)
+            try { Add-DiskBaseline $data (Read-History) } catch { Write-PCLog "disk baseline failed: $($_.Exception.Message)" }   # 지난 검사의 불량 섹터 수 (증가 추적)
             $dx = Invoke-SafeDiagnosis $data $rdir
             $bar.Value = $bar.Maximum - 1
             $state.Result = Save-Results -Data $data -Dx $dx -Dir $rdir -Track
@@ -4815,6 +5062,35 @@ $script:EnPairs = @(
     @('RE:디스크 읽기 오류 \((.+?)\)', 'Disk read errors ($1)'),
     @('RE:복구 불가 쓰기 오류 (\d+)', 'Uncorrectable write errors: $1'), @('RE:디스크 쓰기 오류 \((.+?)\)', 'Disk write errors ($1)'), @('RE:복구되지 않은 쓰기 오류 (\d+) 회\.', 'Uncorrected write errors: $1.'),
     @('RE:오래 사용한 하드디스크 \((.+?), 약 ([\d\.]+) 년\)', 'Long-used hard disk ($1, about $2 years)'), @('고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.', 'Failure rates rise at this age. Back up important data and plan a replacement.'),
+    # ---- SATA SMART 속성 (CrystalDiskInfo 기준·이름, MIT)
+    @('RE:디스크 SMART 항목이 임계값 아래 \((.+?)\)', 'Disk SMART attribute below threshold ($1)'),
+    @('RE:SMART 임계값 아래: ', 'SMART attribute below threshold: '),
+    @('RE:디스크가 스스로 고장을 예측함 \(SMART\) — 즉시 백업 \((.+?)\)', 'The drive predicts its own failure (SMART) — back up now ($1)'),
+    @('RE:불량 섹터가 늘어나는 중 \((.+?)\)', 'Bad sectors are increasing ($1)'),
+    @('RE:불량 섹터 증가: ', 'Bad sectors increasing: '),
+    @('RE:지난 검사 \(([^)]*)\) 뒤 늘어남: ', 'Increased since the last scan ($1): '), @('RE:지난 검사 뒤 늘어남: ', 'Increased since the last scan: '),
+    @('RE:불량 섹터 기록 \((.+?)\): 재할당 (\d+) · 대기 (\d+) · 복구 불가 (\d+)', 'Bad sectors recorded ($1): reallocated $2 · pending $3 · uncorrectable $4'),
+    @('RE:불량 섹터 기록: ', 'Bad sectors recorded: '),
+    @('RE:\(재할당 (\d+) · 대기 (\d+) · 복구 불가 (\d+)\)', '(reallocated $1 · pending $2 · uncorrectable $3)'),
+    @('RE:SMART 값 줄어듦 \((.+?)\)', 'SMART values decreased ($1)'),
+    @('RE:지난 검사 \(([^)]*)\) 뒤 줄어듦: ', 'Decreased since the last scan ($1): '), @('RE:지난 검사 뒤 줄어듦: ', 'Decreased since the last scan: '),
+    @('RE:SATA 케이블·포트 오류 증가 \((.+?)\)', 'SATA cable/port errors increasing ($1)'),
+    @('RE:SATA 케이블 오류 증가: ', 'SATA cable errors increasing: '),
+    @('RE:UltraDMA CRC 오류가 지난 검사 뒤 (\d+) 회 늘었습니다\.', 'UltraDMA CRC errors rose by $1 since the last scan.'),
+    @('RE:SMART 속성: ', 'SMART attributes: '),
+    @('드라이브가 정한 한계를 넘었습니다 — 즉시 백업하고 디스크를 교체하세요.', 'The drive has crossed its own failure limit — back up now and replace the disk.'),
+    @('드라이브가 SMART 로 곧 고장 날 수 있다고 알렸습니다. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요.', 'The drive reported via SMART that it may fail soon. Back up important data now and prepare to replace the disk.'),
+    @('하드디스크가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요.', 'The hard disk keeps getting worse — back up now and replace it.'),
+    @('CrystalDiskInfo 기준 주의 상태입니다. 지금은 작동해도 숫자가 늘면 고장으로 이어집니다. 중요한 자료를 백업하고, 다음 검사에서 숫자가 늘었는지 확인하세요.', 'Warning status by CrystalDiskInfo rules. The disk still works, but rising counts lead to failure. Back up important data and check at the next scan whether the numbers went up.'),
+    @('드라이브가 값을 다시 계산하면(대기 섹터가 정상으로 확인되는 경우 등) 줄어들 수 있습니다. 참고용입니다.', 'Values can drop when the drive re-evaluates them (for example, pending sectors that turn out fine). For reference only.'),
+    @('디스크 자체보다 SATA 케이블·포트 문제일 때가 많습니다 — 케이블을 새것으로 바꾸거나 다른 SATA 포트에 꽂아 보세요.', 'This is usually the SATA cable or port rather than the disk itself — replace the cable or try another SATA port.'),
+    @('나쁨 드라이브 자체 판정: 고장 예측 (SMART)', 'Bad — the drive predicts its own failure (SMART)'),
+    @('판정 기준: CrystalDiskInfo (하드디스크의 재할당·대기·복구 불가 섹터가 1 이상이면 주의, 현재값이 임계값보다 낮으면 나쁨). 원시값의 뜻은 제조사마다 다를 수 있음.', 'Judged by CrystalDiskInfo rules (Warning when a hard disk has 1 or more reallocated, pending or uncorrectable sectors; Bad when a current value falls below its threshold). Raw values can mean different things for each maker.'),
+    @('속성 이름', 'Attribute'), @('현재값', 'Current'), @('최악값', 'Worst'), @('임계값', 'Threshold'), @('원시값', 'Raw values'),
+    @('읽기 오류율', 'Read Error Rate'), @('스핀 업 시간', 'Spin-Up Time'), @('시작/정지 횟수', 'Start/Stop Count'), @('재할당된 섹터 수', 'Reallocated Sectors Count'),
+    @('탐색 오류율', 'Seek Error Rate'), @('(09) 사용 시간', '(09) Power-On Hours'), @('스핀 재시도 횟수', 'Spin Retry Count'), @('(0C) 사용 횟수', '(0C) Power Cycle Count'),
+    @('회복 불가능 오류 횟수', 'Reported Uncorrectable Errors'), @('명령 시간 초과', 'Command Timeout'), @('헬륨 잔량', 'Current Helium Level'), @('공기 흐름 온도', 'Airflow Temperature'), @('재할당된 이벤트 수', 'Reallocation Event Count'),
+    @('보류 중인 섹터 수', 'Current Pending Sector Count'), @('회복 불가능 섹터 수', 'Uncorrectable Sector Count'), @('울트라 DMA CRC 오류 횟수', 'UltraDMA CRC Error Count'), @('제조사 고유 항목', 'Vendor Specific'),
     @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
     @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
     @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
@@ -5405,6 +5681,7 @@ if ($script:ShopText) { $data.Meta.Shop = $script:ShopText }
 if ($script:HideName) { $data = Hide-ComputerName $data }
 $rdir = Get-ReportDir $data $OutDir $script:OutDirDefault (Get-UsbRoot)
 try {
+    try { Add-DiskBaseline $data (Read-History) } catch { Write-PCLog "disk baseline failed: $($_.Exception.Message)" }   # 지난 검사의 불량 섹터 수 (증가 추적)
     $dx = Invoke-SafeDiagnosis $data $rdir
     $res = Save-Results -Data $data -Dx $dx -Dir $rdir -Track
 } catch { if ($ExitCode) { Write-Error $_ -ErrorAction Continue; exit 3 }; throw }   # 1(주의)과 헷갈리지 않게 실행 실패는 3

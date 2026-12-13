@@ -605,6 +605,9 @@ It '견고성: 숫자 칸에 [N/A]·문자·빈 값이 있어도(손으로 고�
             @('Blackbox.MaxGpuPowerW', { param($d) $d.Blackbox = @([ordered]@{ Level = 'ok'; Cause = ''; Title = 't'; End = (T 1); MaxGpuPowerW = $v }) }),
             @('Blackbox.Cause', { param($d) $d.Blackbox = @([ordered]@{ Level = 'bad'; Cause = $v; Title = 't'; End = (T 1) }) }),
             @('LogCoverage', { param($d) $d.LogCoverage = $v }),
+            @('Encryption', { param($d) $d.Encryption = $v }),
+            @('Encryption.Protection', { param($d) $d.Encryption = [ordered]@{ Source = $v; Drive = $v; Protection = $v; Conversion = $v; RecoveryPassword = $v } }),
+            @('Encryption.On', { param($d) $d.Encryption = [ordered]@{ Source = 'wmi'; Drive = $v; Protection = 'on'; Conversion = $v; RecoveryPassword = $v } }),
             @('LogCoverage.System', { param($d) $d.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = $v; Records = $v; SizeMB = $v; MaxMB = $v; Full = $v }; Clears = @([ordered]@{ T = $v; Channel = 'System' }, $v) } }),
             @('Meta.EventQueries', { param($d) $d.Meta.EventQueries = @($v, [ordered]@{ Log = 'System'; Provider = $v; Ids = $v; Status = $v; Count = $v; Capped = $v }) }))
         foreach ($c in $cases) { $d = New-Scenario @{}; & $c[1] $d; try { $dx = Get-Diagnosis -Data $d; $null = New-HtmlReport -Data $d -Dx $dx; $null = Get-SummaryText $d $dx } catch { $fails += "$($c[0])='$v': $($_.Exception.Message)" } }
@@ -2742,6 +2745,111 @@ It 'RAM 검사 v2: 블랙박스 칸(영역·스레드)과 권장 방법 대비 (
         Assert-Eq (Tr $live) ' · RAM test 0.5 GB · 2 threads · 3 passes · 1 errors (error bits 0x0000000000000010)' '화면 줄'
         Assert-Eq (Tr $c.Got) '4 passes · 16 GB · 8 threads' 'RAM 줄 영어'
     } finally { $script:UiLang = $oldL }
+}
+It 'BitLocker: 상태 해석 (WMI·탐색기 속성), 복구 키는 있는지만 (값·보호기 ID 는 저장 안 함)' {
+    $c = { param($src, $ps, $cs, $rp, $sv) ConvertTo-EncryptionInfo $src $ps $cs $rp $sv }
+    Assert-Eq (& $c 'wmi' 1 1 $true $null).Protection 'on' '보호 켜짐'; Assert-Eq (& $c 'wmi' 1 1 $true $null).RecoveryPassword $true '복구 키 있음'
+    Assert-Eq (& $c 'wmi' 0 1 $null $null).Protection 'suspended' '암호화됐는데 보호 꺼짐 = 일시 중단'
+    Assert-Eq (& $c 'wmi' 0 0 $null $null).Protection 'off' '암호화 안 됨'
+    # 보호 0 + 암호화 진행 중·일시 중지: TPM 보호기가 이미 걸려 있으면 BIOS 작업 때 복구 화면이 뜸 → 켜짐 (탐색기 값 3 '암호화 중'과 같게)
+    Assert-Eq (& $c 'wmi' 0 2 $null $null).Protection 'on' '암호화 진행 중 → 켜짐'; Assert-Eq (& $c 'wmi' 0 4 $null $null).Protection 'on' '암호화 일시 중지 → 켜짐'
+    Assert-Eq (& $c 'wmi' 0 3 $null $null).Protection 'off' '해독 중 → 꺼짐'; Assert-Eq (& $c 'shell' $null $null $null 3).Protection 'on' '탐색기 3 (암호화 중)'
+    Assert-Eq (& $c 'wmi' 2 1 $null $null).Protection 'unknown' '알 수 없음'
+    Assert-Eq (& $c 'wmi' '[N/A]' 'x' 'yes' $null).Protection 'unknown' '이상한 값'; Assert ($null -eq (& $c 'wmi' 1 1 'yes' $null).RecoveryPassword) '참/거짓이 아니면 모름'
+    Assert-Eq (& $c 'shell' $null $null $null 1).Protection 'on' '탐색기 1'; Assert ($null -eq (& $c 'shell' $null $null $true 1).RecoveryPassword) '탐색기로는 복구 키를 모름'
+    Assert-Eq (& $c 'shell' $null $null $null 5).Protection 'suspended' '탐색기 5'; Assert-Eq (& $c 'shell' $null $null $null 2).Protection 'off' '탐색기 2'
+    Assert-Eq (& $c 'shell' $null $null $null 0).Protection 'unknown' '탐색기 0'; Assert-Eq (& $c '' $null $null $null $null).Protection 'unknown' '읽지 못함'
+    try {
+        function Get-CimInstance { param($Namespace, $ClassName, $Filter, $ErrorAction) $script:CimFilter = $Filter; if ($script:FakeEnc -eq 'none') { throw 'Access denied' }; return [pscustomobject]@{ DriveLetter = 'C:'; ProtectionStatus = 1; ConversionStatus = 1 } }
+        function Invoke-CimMethod { param($InputObject, $MethodName, $Arguments, $ErrorAction) $script:CimArgs = $Arguments; if ($script:FakeEnc -eq 'methodfail') { throw 'GetKeyProtectors failed' }; return [pscustomobject]@{ ReturnValue = 0; VolumeKeyProtectorID = $(if ($script:FakeEnc -eq 'nokey') { @() } else { @('{11111111-2222-3333-4444-555555555555}') }) } }
+        $script:FakeEnc = 'key'; $e = Get-SystemEncryption
+        Assert-Eq $e.Source 'wmi' 'WMI'; Assert-Eq $e.Protection 'on' '켜짐'; Assert-Eq $e.RecoveryPassword $true '복구 키 있음'
+        Assert ($script:CimFilter -match "^DriveLetter='[A-Za-z]:'$") "시스템 드라이브만 ($script:CimFilter)"; Assert-Eq ([int]$script:CimArgs.KeyProtectorType) 3 '숫자 암호 보호기만 셈'
+        Assert ((ConvertTo-Json -InputObject $e -Depth 4) -notmatch '11111111') '보호기 ID 는 저장하지 않음'
+        $script:FakeEnc = 'nokey'; Assert-Eq (Get-SystemEncryption).RecoveryPassword $false '복구 키 없음'
+        $script:FakeEnc = 'methodfail'; $em = Get-SystemEncryption; Assert ($em.Source -eq 'wmi' -and $em.Protection -eq 'on' -and $null -eq $em.RecoveryPassword) '보호기를 못 읽으면 복구 키는 모름'
+        Assert-Eq (Get-EncryptionText $em $true) '켜짐 (복구 키 확인 못 함)' '관리자로 실행했으면 관리자 권한 필요라고 하지 않음'
+        $script:FakeEnc = 'none'; $e2 = Get-SystemEncryption; Assert ($e2.Source -in '', 'shell') "WMI 실패 → 탐색기 또는 모름 ($($e2.Source))"
+    } finally { Remove-Item function:Get-CimInstance, function:Invoke-CimMethod -ErrorAction SilentlyContinue; $script:FakeEnc = $null }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -notmatch 'GetKeyProtectorNumericalPassword|Suspend-BitLocker|Disable-BitLocker|Add-BitLockerKeyProtector|-MethodName (DisableKeyProtectors|ProtectKeyWith)') '복구 키 값을 읽거나 설정을 바꾸지 않음'
+}
+It 'BitLocker: 켜져 있으면 BIOS 작업 전 복구 키 안내 (감점·등급 영향 없음), 보고서 배너·시스템 정보·요약 (영어)' {
+    $on = { param($rp, $src = 'wmi') $d = New-Scenario @{}; $d.Encryption = [ordered]@{ Source = $src; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $rp }; $d }
+    $d1 = & $on $true; $dx1 = Get-Diagnosis -Data $d1
+    $f1 = @(@($dx1.Findings) | Where-Object { $_.Title -match '^BitLocker' })
+    Assert ($f1.Count -eq 1 -and $f1[0].Level -eq 'info' -and $f1[0].Category -eq 'META' -and $f1[0].Penalty -eq 0) '복구 키 있음 → 참고'
+    Assert-Eq $dx1.Grade '양호' '등급 그대로'
+    $d2 = & $on $false; $dx2 = Get-Diagnosis -Data $d2
+    $f2 = @(@($dx2.Findings) | Where-Object { $_.Title -match '^BitLocker' })
+    Assert ($f2.Count -eq 1 -and $f2[0].Level -eq 'warn' -and $f2[0].Penalty -eq 0) '복구 키 없음 → 주의 (감점 없음)'
+    Assert ($f2[0].Detail -match "manage-bde -protectors -add C: -RecoveryPassword") '만드는 방법'
+    Assert-Eq $dx2.Grade '양호' '감점 없음 → 양호'; Assert-Eq $dx2.Health $dx1.Health '점수 같음'; Assert-Eq (Get-ResultExitCode $dx2) 0 '종료 코드 0'
+    $d3 = & $on $null 'shell'; $d3.Meta.IsAdmin = $false; $f3 = @(@((Get-Diagnosis -Data $d3).Findings) | Where-Object { $_.Title -match '^BitLocker' })
+    Assert ($f3[0].Level -eq 'info' -and $f3[0].Detail -match '관리자 권한 없이') '탐색기로 확인하면 참고'
+    # 관리자로 실행했는데 WMI 나 보호기 읽기가 실패 → '관리자 권한 없이' 라고 하지 않음
+    $f4 = @(foreach ($s4 in 'shell', 'wmi') { $d4 = & $on $null $s4; @((Get-Diagnosis -Data $d4).Findings) | Where-Object { $_.Title -match '^BitLocker' } })
+    Assert ($f4.Count -eq 2) "관리자 실패 두 경우 ($($f4.Count))"
+    foreach ($x4 in $f4) { Assert ($x4.Level -eq 'info' -and $x4.Detail -notmatch '관리자 권한 없이' -and $x4.Detail -match '\(복구 키가 있는지는 확인하지 못함\)') $x4.Detail }
+    $f1d = @(@($dx1.Findings) | Where-Object { $_.Title -match '^BitLocker' })[0].Detail; Assert ($f1d -notmatch '확인하지 못함') '복구 키를 확인했으면 덧붙이지 않음'
+    foreach ($p in 'off', 'unknown') { $d = New-Scenario @{}; $d.Encryption = [ordered]@{ Source = 'wmi'; Protection = $p }; Assert (-not (@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match 'BitLocker' })) "$p → 안내 없음" }
+    $ds = New-Scenario @{}; $ds.Encryption = [ordered]@{ Source = 'wmi'; Protection = 'suspended'; RecoveryPassword = $true }
+    Assert (@((Get-Diagnosis -Data $ds).Findings) | Where-Object { $_.Title -eq 'BitLocker 일시 중단 상태' -and $_.Level -eq 'info' }) '일시 중단 → 참고'
+    Assert (-not (@((Get-Diagnosis -Data (New-Scenario @{})).Findings) | Where-Object { $_.Title -match 'BitLocker' })) '예전 JSON → 안내 없음'
+    # 보고서 배너(해결 순서 위)·시스템 정보 줄·상담용 요약
+    $h2 = New-HtmlReport -Data $d2 -Dx $dx2
+    Assert ($h2 -match "<h2>가장 의심되는 원인</h2>\s*<p class='note'>BitLocker 켜짐 (·|&#183;) 복구 키 없음: BIOS 업데이트" -and $h2 -match '교체 전에 복구 키를 만들어 백업하세요') '복구 키가 없으면 배너도 만들어 백업 (· 는 HTML 에서 &#183;)'
+    Assert ($h2 -notmatch '48자리 복구 키를 먼저 확인') '없는 복구 키를 확인하라고 하지 않음'
+    Assert ($h2 -match '<tr><td>BitLocker</td><td>켜짐 \(복구 키 없음\)</td></tr>') '시스템 정보 줄'
+    $s2 = Get-SummaryText $d2 $dx2; Assert ($s2 -match 'BitLocker 켜짐 · 복구 키 없음: BIOS' -and $s2 -notmatch '48자리 복구 키를 먼저 확인') '요약에 한 줄 (복구 키 없음)'
+    $h1 = New-HtmlReport -Data $d1 -Dx $dx1
+    Assert ($h1 -match "<h2>가장 의심되는 원인</h2>\s*<p class='note'>BitLocker 켜짐: BIOS 업데이트") '복구 키 있음 → 확인 배너는 해결 순서 위'
+    Assert ($h1 -notmatch "class='next'" -and ([regex]::Matches($h1, "<p class='note'>(\S+ )?BitLocker 켜짐: BIOS")).Count -eq 1) '지금 할 일이 없으면 머리말에는 없음'
+    # '지금 할 일'(첫 단계가 BIOS 초기화일 수 있음)이 머리말에 나오면 바로 아래에 BitLocker 한 줄, 요약에서도 그 앞에
+    $dv = New-Scenario $scenarios['VRAM 불량: Xid 48/63 + TDR 블루스크린'].Data; $dv.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+    $dxv = Get-Diagnosis -Data $dv; $hv = New-HtmlReport -Data $dv -Dx $dxv
+    Assert ($hv -match "<p class='next'>[^\n]*</p>\s*<p class='note'>\S+ BitLocker 켜짐: BIOS 업데이트") '머리말: 지금 할 일 바로 아래'
+    Assert-Eq ([regex]::Matches($hv, "<p class='note'>(\S+ )?BitLocker 켜짐: BIOS")).Count 2 '머리말 + 해결 순서 위'
+    $sv = Get-SummaryText $dv $dxv; $iB = $sv.IndexOf('BitLocker 켜짐: BIOS'); $iN = $sv.IndexOf('지금 할 일:')
+    Assert ($iB -ge 0 -and $iN -gt $iB) "요약: BitLocker 줄이 지금 할 일 앞 ($iB, $iN)"
+    $doff = New-Scenario @{}; $doff.Encryption = [ordered]@{ Source = 'wmi'; Protection = 'off' }; $hoff = New-HtmlReport -Data $doff -Dx (Get-Diagnosis -Data $doff)
+    Assert ($hoff -notmatch "class='note'>BitLocker" -and $hoff -match '<tr><td>BitLocker</td><td>꺼짐</td></tr>') '꺼짐이면 배너 없음'
+    $hold = New-HtmlReport -Data (New-Scenario @{}) -Dx (Get-Diagnosis -Data (New-Scenario @{})); Assert ($hold -notmatch 'BitLocker') '예전 JSON 은 줄 없음'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = ''; Protection = 'unknown' }) $false) '알 수 없음 (관리자 권한 필요)' '관리자 아님'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = ''; Protection = 'unknown' }) $true) '알 수 없음' '관리자'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'shell'; Protection = 'on'; RecoveryPassword = $null }) $false) '켜짐 (복구 키 확인은 관리자 권한 필요)' '관리자 아님 → 관리자 권한 필요'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'shell'; Protection = 'on'; RecoveryPassword = $null }) $true) '켜짐 (복구 키 확인 못 함)' '관리자인데 탐색기로만 읽음'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'wmi'; Protection = 'on'; Conversion = 2; RecoveryPassword = $true }) $true) '켜짐 (복구 키 있음) · 암호화 진행 중' '암호화 진행 중 표시'
+    # 기록이 지워진 PC 에서도 BitLocker 안내(설정 안내)는 판단 보류를 막지 않음
+    $dc = & $on $false; $dc.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
+    Assert-Eq (Get-Diagnosis -Data $dc).Grade '판단 보류 (Windows 기록이 지워짐)' 'META 안내는 판단 보류를 막지 않음'
+    $j = RoundTrip $d2; Assert (@((Get-Diagnosis -Data $j).Findings) | Where-Object { $_.Title -match '^BitLocker 복구 키' }) 'JSON 으로 다시 읽어도'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($f1[0], $f2[0], $f3[0]) + $f4) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        Assert-Eq (Tr $f2[0].Title) 'No BitLocker recovery password - create and back up a recovery key before any BIOS work' '영어 제목'
+        Assert ((Tr $f2[0].Detail) -match "Create one from an administrator command prompt with 'manage-bde -protectors -add C: -RecoveryPassword'") (Tr $f2[0].Detail)
+        foreach ($t in '켜짐 (복구 키 있음)', '켜짐 (복구 키 없음)', '켜짐 (복구 키 확인은 관리자 권한 필요)', '켜짐 (복구 키 확인 못 함)', '켜짐 (복구 키 있음) · 암호화 진행 중', '켜짐 (복구 키 없음) · 암호화 진행 중', '일시 중단', '꺼짐', '알 수 없음 (관리자 권한 필요)', '알 수 없음', (Get-EncryptionBanner $d1), (Get-EncryptionBanner $d2)) { $e = Tr $t; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        Assert-Eq (Tr (Get-EncryptionBanner $d2)) 'BitLocker is on with no recovery key: create and back up a recovery key before BIOS updates, CMOS resets or board replacement' '영어 배너 (복구 키 없음)'
+        $he = New-HtmlReport -Data $d2 -Dx (Get-Diagnosis -Data $d2); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+        Assert ($he -match 'BitLocker is on with no recovery key: create and back up') '영어 배너'
+        $hve = New-HtmlReport -Data $dv -Dx $dxv; $kov = @([regex]::Matches($hve, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $kov.Count 0 "영어 보고서 (머리말 BitLocker): $($kov -join ' | ')"
+        Assert ($hve -match "<p class='note'>\S+ BitLocker is on: confirm the 48-digit recovery key") '영어 머리말 줄'
+    } finally { $script:UiLang = $old }
+}
+It '번역 표: 정규식 치환값($1)은 작은따옴표 안에만 (큰따옴표면 표를 만들 때 빈 값이 됨)' {
+    # PowerShell 구문 분석으로: 큰따옴표 안의 $1 은 변수(빈 값)로 읽힘 — 작은따옴표 안은 글자 그대로
+    $tk = $null; $pe = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'PCCheck.ps1'), [ref]$tk, [ref]$pe)
+    $en = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:EnPairs' }, $true)
+    Assert ($null -ne $en) '번역 표 찾음'
+    $bad = @($en.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -match '^\d+$' }, $true) | ForEach-Object { $_.Parent.Extent.Text })
+    Assert-Eq $bad.Count 0 "큰따옴표 안 치환값: $($bad -join ' | ')"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        $td = Tr "관리자 명령 프롬프트에서 'manage-bde -protectors -add D: -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다)."
+        Assert ($td -match "Create one from an administrator command prompt with 'manage-bde -protectors -add D: -RecoveryPassword'" -and $td -notmatch '[가-힣]') "드라이브 문자 유지 (영어로 번역됨): $td"
+    } finally { $script:UiLang = $old }
 }
 It '블랙박스: 85 °C 이상에서 이어진 하드웨어 감속은 과열 경고 — 통과·확인서·이전 실패 해결로 보지 않음 (GPU 상시 기록도 같은 규칙)' {
     $base = (Rep 10 @('idle', 5, 98, 50, 1, 30, '', 0, '')) + (Rep 10 @('cpu', 100, 98, 60, 1, 30, '', 0, '')) + (Rep 10 @('ram', 30, 98, 50, 1, 30, '', 0, ''))

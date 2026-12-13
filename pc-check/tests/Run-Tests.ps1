@@ -2620,7 +2620,7 @@ It 'Windows 기록 범위: 실제로 남은 기간 계산 (지워짐·설치 뒤
     $c4 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 90); Records = 9000; SizeMB = 8; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 5); Channel = 'Setup' }, [ordered]@{ T = (T 40); Channel = 'System' }) }))
     Assert-Eq $c4.CoveredDays 30 '오래된 기록이 충분하면 요청 기간 전체 (다른 로그·기간 밖 지움은 무시)'; Assert-Eq $c4.Reason '' '이유 없음'
     $c5 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 60); SizeMB = 8; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 2); Channel = 'Application' }) }))
-    Assert (($c5.Reason -eq 'cleared') -and $c5.CoveredDays -eq 2) 'Application 기록을 지운 것도 셈'
+    Assert (($c5.Reason -eq '') -and $c5.CoveredDays -eq 30 -and $c5.AppClearT -and -not $c5.ClearT) 'Application 기록만 지운 것은 System 기록 범위를 줄이지 않음 (따로 표시)'
     $c6 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 0.2); SizeMB = 0.1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 0.2); Channel = 'System' }) }))
     Assert-Eq $c6.CoveredDays 0 '하루 미만'
     $j = RoundTrip (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 900; SizeMB = 1.1; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }))
@@ -2649,8 +2649,8 @@ It 'Windows 기록 범위: 7일 안에 지워지면 판단 보류, 오래전에 
     Assert ($h -match 'Windows 기록 범위' -and $h -match '가장 오래된 기록 2026-11-02 12:00 &#183; 기록 60000 건 &#183; 20/20 MB &#183; 가득 참') '시스템 정보 줄'
     $d4 = New-Scenario @{}; $d4.Meta.EventQueries = @([ordered]@{ Log = 'System'; Provider = 'disk'; Ids = '7,11,51,153'; Status = 'denied'; Count = 0; Capped = $false }, [ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true })
     $dx4 = Get-Diagnosis -Data $d4
-    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 Windows 기록을 읽지 못함 (1 건)' -and $_.Detail -match 'System/disk: 권한 없음' }) '읽기 실패 안내'
-    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (1 종류)' -and $_.Detail -match 'WHEA-Logger: 최근 500 건까지' }) '상한 안내'
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 Windows 기록을 읽지 못함 (1 건)' -and $_.Detail -match 'System/disk \(ID 7,11,51,153\): 권한 없음' }) '읽기 실패 안내'
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (1 종류)' -and $_.Detail -match 'WHEA-Logger \(ID 17\): 최근 500 건까지' }) '상한 안내'
     Assert-Eq $dx4.Grade '양호' '안내만 (감점 없음)'
     $old = $script:UiLang; $script:UiLang = 'en'
     try {
@@ -2699,6 +2699,79 @@ It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 전체 
     Assert ($r2.Ok -and $r2.Got -notmatch '미시험') "대조: 정상이면 충족 ($($r2.Got))"
     $old = $script:UiLang; $script:UiLang = 'en'
     try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]' -and $e -match 'GPU not tested') "영어: $e" } finally { $script:UiLang = $old }
+}
+It 'Windows 기록 범위 (검토 반영): Application 만 지움은 안내만, 작은 경고가 있어도·짧은 기간에도 판단 보류, WHEA 질의 구분, 지난 검사 비교·추세, 정밀 검사 추천 (영어)' {
+    # 1) Application 만 지움: 꺼짐·블루스크린·WHEA 는 System 기록에 그대로 → 판단 보류 아님, 안내만
+    $da = New-Scenario @{}; $da.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 90); Records = 9000; SizeMB = 12; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'Application' }) }
+    $dxa = Get-Diagnosis -Data $da
+    Assert-Eq $dxa.Grade '양호' 'Application 만 지움 → 양호'; Assert-Eq (Get-ResultExitCode $dxa) 0 '종료 코드 0'
+    Assert (-not (@($dxa.Findings) | Where-Object { $_.Title -match '^Windows 기록이 최근' })) 'System 기록 범위 경고 없음'
+    $fa = @(@($dxa.Findings) | Where-Object { $_.Title -match '^프로그램 기록\(Application\)이 .+ 에 지워짐$' })
+    Assert ($fa.Count -eq 1 -and $fa[0].Level -eq 'info' -and $fa[0].Penalty -eq 0 -and $fa[0].Detail -match 'LiveKernelEvent') '프로그램 기록 지움 안내'
+    Assert (@($dxa.Findings) | Where-Object { $_.Category -eq 'OK' -and $_.Title -eq '최근 30 일간 심각한 문제 기록 없음' }) '문제 없음 카드 (요청 기간 전체)'
+    $db = New-Scenario @{}; $db.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 5); Channel = 'Application' }, [ordered]@{ T = (T 2); Channel = 'System' }) }
+    Assert (-not (@((Get-Diagnosis -Data $db).Findings) | Where-Object { $_.Title -match '^프로그램 기록' })) 'System 기록 범위가 더 짧으면 Application 안내는 따로 안 함'
+    # 2) 지운 PC 에 작은 경고(덤프 꺼짐)가 있어도 판단 보류 — 기록을 지우는 정리 프로그램이 함께 끄는 경우가 많음
+    $dc = New-Scenario @{}; $dc.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }; $dc.System.CrashDump = 0
+    $dxc = Get-Diagnosis -Data $dc
+    Assert (@($dxc.Findings) | Where-Object { $_.Title -match '덤프' -and $_.Level -eq 'warn' }) '대조: 덤프 꺼짐 경고가 있음'
+    Assert-Eq $dxc.Grade '판단 보류 (Windows 기록이 지워짐)' '작은 경고가 있어도 판단 보류'; Assert-Eq (Get-ResultExitCode $dxc) 1 '종료 코드 1'
+    # 3) 짧은 기간(-Days 1·2)에서도 기간 안에 지웠으면 판단 보류
+    $dd = New-Scenario @{}; $dd.Meta.Days = 1; $dd.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 0.1); Records = 50; SizeMB = 0.1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 0.1); Channel = 'System' }) }
+    $dxd = Get-Diagnosis -Data $dd
+    Assert-Eq $dxd.Grade '판단 보류 (Windows 기록이 지워짐)' '-Days 1, 2시간 전에 지움 → 판단 보류'
+    Assert (@($dxd.Findings) | Where-Object { $_.Level -eq 'warn' -and $_.Title -eq 'Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 (요청 1 일)' }) '짧은 기간에도 경고'
+    $de = New-Scenario @{}; $de.Meta.Days = 2; $de.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 1.5) }; Clears = @([ordered]@{ T = (T 1.5); Channel = 'System' }) }
+    Assert-Eq (Get-Diagnosis -Data $de).Grade '판단 보류 (Windows 기록이 지워짐)' '-Days 2, 36시간 전에 지움 → 판단 보류'
+    $dk = New-Scenario @{}; $dk.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 8) }; Clears = @([ordered]@{ T = (T 8); Channel = 'System' }) }
+    $dxk = Get-Diagnosis -Data $dk; Assert-Eq $dxk.Grade '양호' '대조: 8일 전에 지움 → 양호 (안내만)'
+    Assert (@($dxk.Findings) | Where-Object { $_.Level -eq 'info' -and $_.Title -match '최근 8 일 분량만' }) '대조: 안내'
+    # 4) WHEA 17 과 '17 제외' 질의를 이름으로 구분
+    $df = New-Scenario @{}; $df.Meta.EventQueries = @([ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true }, [ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '!17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true })
+    $cap = @(@((Get-Diagnosis -Data $df).Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (2 종류)' })
+    Assert ($cap.Count -eq 1 -and $cap[0].Detail -match 'WHEA-Logger \(ID 17\): 최근 500 건까지' -and $cap[0].Detail -match 'WHEA-Logger \(ID 17 제외\): 최근 500 건까지') "WHEA 질의 구분: $($cap[0].Detail)"
+    $oldS = $script:EventQueryStats
+    try {
+        function Get-WinEvent { param($LogName, $FilterXPath, $FilterHashtable, $MaxEvents, $ErrorAction) return @() }
+        $script:EventQueryStats = [System.Collections.Generic.List[object]]::new()
+        $null = Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) 500 (New-EventXPath 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) @(17))
+        $null = Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30))
+        $qs = @($script:EventQueryStats.ToArray()); Assert-Eq $qs[0].Ids '!17' 'XPath 로 뺀 ID 를 기록'; Assert-Eq $qs[1].Ids '17' 'ID 17 질의'
+    } finally { $script:EventQueryStats = $oldS; Remove-Item function:Get-WinEvent -ErrorAction SilentlyContinue }
+    # 5) 지난 검사 뒤에 기록이 지워졌으면 '새 문제 없음 ✓' 이라고 하지 않음
+    $hist = @([ordered]@{ Created = (T 10); Computer = 'TESTPC'; Health = 55 })
+    $dg = New-Scenario @{}; $dg.Meta.Computer = 'TESTPC'; $dg.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }
+    $dxg = Get-Diagnosis -Data $dg; Add-Comparison $dg $dxg $hist
+    Assert ($dxg.Previous -and $dxg.Previous.NewTotal -eq 0 -and $dxg.Previous.Gap) '기록 공백 표시'
+    $hg = New-HtmlReport -Data $dg -Dx $dxg
+    Assert ($hg -notmatch '새로 생긴 문제 없음' -and $hg -match '55점\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음' -and $hg -match 'Windows 기록이 2026-11-11 12:00 부터만 남아 있어') '보고서: 비교할 수 없음'
+    $sg = Get-SummaryText $dg $dxg; Assert ($sg -match '이후 기록 일부가 남아 있지 않아 비교할 수 없음' -and $sg -notmatch '이후 새 문제 없음') '요약: 비교할 수 없음'
+    $dg2 = New-Scenario @{}; $dg2.Meta.Computer = 'TESTPC'; $dg2.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 20); Records = 3000; SizeMB = 3; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 20); Channel = 'System' }) }
+    $dxg2 = Get-Diagnosis -Data $dg2; Add-Comparison $dg2 $dxg2 $hist
+    Assert ($dxg2.Previous.NewTotal -eq 0 -and -not $dxg2.Previous.Gap -and (New-HtmlReport -Data $dg2 -Dx $dxg2) -match '새로 생긴 문제 없음') '대조: 지난 검사보다 먼저 지웠으면 그대로 비교'
+    $dg3 = New-Scenario @{}; $dg3.Meta.Computer = 'TESTPC'; $dxg3 = Get-Diagnosis -Data $dg3; Add-Comparison $dg3 $dxg3 $hist
+    Assert ($dxg3.Previous.NewTotal -eq 0 -and -not $dxg3.Previous.Gap) '대조: 예전 JSON(기록 범위 없음)은 그대로'
+    # 6) 추세: 기록이 없는 기간을 '그 전 0 건' 으로 세지 않음
+    $sd = @(2, 4, 6 | ForEach-Object { [ordered]@{ T = (T $_); Code = ''; PowerButton = $false } })
+    $dt = New-Scenario @{}; $dt.Shutdowns = $sd; $dt.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 9); Records = 900; SizeMB = 1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 9); Channel = 'System' }) }
+    Assert ($null -eq (Get-ProblemTrend $dt)) '그 전 기록이 2일뿐이면 추세 없음'
+    Assert (-not (@((Get-Diagnosis -Data $dt).Findings) | Where-Object { $_.Title -match '최근 들어 문제가 잦아짐' })) '잦아짐 안내 없음'
+    $dt2 = New-Scenario @{}; $dt2.Shutdowns = $sd; $tr2 = Get-ProblemTrend $dt2
+    Assert ($tr2.Rising -and $tr2.EarlierDays -eq 23) '대조: 기록이 다 있으면 그 전 23일과 비교'
+    $dt3 = New-Scenario @{}; $dt3.Shutdowns = $sd; $dt3.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 20) }; Clears = @([ordered]@{ T = (T 20); Channel = 'System' }) }
+    Assert-Eq (Get-ProblemTrend $dt3).EarlierDays 13 '남은 기간만 그 전으로 (20-7=13일)'
+    # 7) 판단 보류(기록 지워짐)면 블랙박스 정밀 검사 추천
+    Assert-Eq (Get-RecommendedTool $dxc) 'auto' '판단 보류 → 정밀 검사 원클릭 추천'
+    Assert ((Get-SummaryText $dc $dxc) -match '다음 정밀 검사 추천') '요약에 추천 줄'
+    Assert-Eq (Get-RecommendedTool $dxa) '' '대조: 양호면 추천 없음'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($dxa, $dxc, $dxd)) { foreach ($fi in @($x.Findings)) { $e = Tr "$($fi.Title) $($fi.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        $e = Tr $cap[0].Detail; Assert ($e -notmatch '[가-힣]' -and $e -match 'WHEA-Logger \(excluding ID 17\)') "영어: $e"
+        $he = New-HtmlReport -Data $dg -Dx $dxg; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+        Assert ($he -match 'Cannot compare with the last scan') '영어 비교 줄'
+        $se = Get-SummaryText $dg $dxg; Assert ($se -notmatch '[가-힣]' -and $se -match 'Cannot compare with the last scan') "영어 요약: $se"
+    } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -288,18 +288,24 @@ function Get-DeviceClassName([string]$PnpClass, [string]$ClassGuid) {
         '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}' { return 'Bluetooth' }
         '{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}' { return 'Camera' }
         '{6bdd1fc6-810f-11d0-bec7-08002be2092f}' { return 'Image' }
+        '{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}' { return 'AudioEndpoint' }
+        '{eec5ad98-8080-425f-922a-dabf3de3f69a}' { return 'WPD' }
     }
     return ''
 }
 function ConvertTo-DeviceRecord($Name, [string]$PnpClass, [string]$ClassGuid, $Code, $Present, [string]$Service, [string]$PnpId) {
-    # Win32_PnPEntity 한 줄 → 저장용 기록 (순수 함수). 블루투스로 연결된 기기 이름에는 사람 이름이 들어갈 수 있어 일반 이름으로
+    # Win32_PnPEntity 한 줄 → 저장용 기록 (순수 함수). 블루투스로 연결된 기기·소리 입출력(블루투스 이어폰 이름이 붙음)·휴대 장치(휴대폰)
+    # 이름에는 사람 이름이 들어갈 수 있어 일반 이름으로
     $ii = Get-PnpIdInfo $PnpId
+    $cls = Get-DeviceClassName $PnpClass $ClassGuid
     $nm = ([string]$Name).Trim()
     if ($ii.Bus -match '^BTH') { $nm = '블루투스 연결 장치' }
+    elseif ($cls -eq 'AudioEndpoint' -or $PnpId -match '^SWD\\MMDEVAPI\\') { $nm = '소리 입출력 장치' }
+    elseif ($cls -eq 'WPD' -or $ii.Bus -eq 'WPDBUSENUM') { $nm = '휴대 장치(휴대폰·카메라 등)' }
     if (-not $nm) { $nm = $(if ($ii.Ids) { "$($ii.Bus) $($ii.Ids)" } else { '(이름 없음)' }) }
     if ($nm.Length -gt 120) { $nm = $nm.Substring(0, 120) }
     $c = Get-Num $Code
-    return [ordered]@{ Name = $nm; Class = (Get-DeviceClassName $PnpClass $ClassGuid); Code = $(if ($null -ne $c -and $c -ge 0 -and $c -le 100000) { [int]$c } else { 0 })
+    return [ordered]@{ Name = $nm; Class = $cls; Code = $(if ($null -ne $c -and $c -ge 0 -and $c -le 100000) { [int]$c } else { 0 })
         Present = $(if ($Present -is [bool]) { $Present } else { $null }); Service = $Service; Bus = $ii.Bus; Ids = $ii.Ids }
 }
 function Get-DeviceCode($Dev) {
@@ -366,6 +372,7 @@ function Get-DeviceClassText([string]$Class) {
         'Monitor' { return '모니터' }
         'SecurityDevices' { return '보안 장치(TPM)' }
         'Printer' { return '프린터' }
+        'WPD' { return '휴대 장치' }
     }
     if ($Class) { return $Class }
     return '알 수 없음'
@@ -374,7 +381,16 @@ function Test-DeviceRecord($Dev) {
     # 판정·표에 쓸 수 있는 장치 기록인지 (손으로 고친 JSON 의 문자·숫자 칸은 건너뜀)
     return ($null -ne $Dev -and -not ($Dev -is [string]) -and -not ($Dev -is [ValueType]))
 }
-function Get-DeviceProblemFindings($Devices, [bool]$IsVM, [bool]$GpuEvidence, [bool]$CrashEvidence) {
+function Test-IntegratedGpuId([string]$Ids) {
+    # CPU·칩셋에 붙은 내장 그래픽(빼서 바꿀 수 없음)인지 장치 번호로 (순수 함수)
+    # Intel: 외장 Arc(DG1 4905~4908·Alchemist 56xx·Battlemage E2xx)가 아니면 내장. AMD: APU 내장 그래픽 번호대(1xxx·96xx~99xx). NVIDIA 등은 외장
+    $m = [regex]::Match([string]$Ids, '^VEN_(8086|1002)&DEV_([0-9A-F]{4})$')
+    if (-not $m.Success) { return $false }
+    $dev = $m.Groups[2].Value
+    if ($m.Groups[1].Value -eq '8086') { return -not ($dev -match '^(56|E2)' -or $dev -match '^490[5-8]$') }
+    return ($dev -match '^(1|9[6-9])')
+}
+function Get-DeviceProblemFindings($Devices, [bool]$IsVM, [bool]$GpuEvidence, [bool]$CrashEvidence, [bool]$IsLaptop) {
     # 장치 관리자 문제 장치 → 발견 사항과 원인 점수 (순수 함수)
     # 연결 안 된 장치(45)·소프트웨어 장치(ROOT)·가상 머신 장치는 빼고, 가상 머신에서 실행했으면 모두 참고(감점·원인 점수 없음)로
     $fs = New-Object System.Collections.ArrayList; $pts = New-Object System.Collections.ArrayList
@@ -398,8 +414,18 @@ function Get-DeviceProblemFindings($Devices, [bool]$IsVM, [bool]$GpuEvidence, [b
         $mean = Get-CmProblemText $code
         if ($cls -eq 'Display') {
             if ($code -eq 43 -and $bus -eq 'PCI') {
-                & $p 'GPU_HW' 15 '그래픽카드 코드 43 (Windows 가 중지함)'; & $p 'GPU_DRIVER' 15 '그래픽카드 코드 43 (Windows 가 중지함)'
-                & $f $(if ($GpuEvidence) { 'bad' } else { 'warn' }) 'GPU_HW' '그래픽카드가 Windows 에 의해 중지됨 (코드 43)' "그래픽 드라이버를 완전히 지우고(DDU 등) 다시 설치하세요. 계속되면 다른 슬롯이나 다른 PC 에서 확인하세요 — 깨끗하게 설치한 드라이버로도 코드 43 이면 하드웨어 고장일 때가 많습니다.$where" $(if ($GpuEvidence) { 25 } else { 15 })
+                $lv43 = $(if ($GpuEvidence) { 'bad' } else { 'warn' }); $pen43 = $(if ($GpuEvidence) { 25 } else { 15 })
+                if (Test-IntegratedGpuId $ids) {
+                    # 내장 그래픽: 빼서 다른 슬롯·PC 에 꽂아 볼 수 없고 코드 43 은 대개 드라이버·BIOS 문제 → 그래픽 드라이버 원인만
+                    & $p 'GPU_DRIVER' 15 '내장 그래픽 코드 43 (Windows 가 중지함)'
+                    & $f $lv43 'GPU_DRIVER' '내장 그래픽이 Windows 에 의해 중지됨 (코드 43)' "그래픽 드라이버를 완전히 지우고(DDU 등) PC(노트북)·메인보드 제조사나 Intel·AMD 사이트의 그래픽 드라이버를 다시 설치하고, BIOS 업데이트도 확인하세요.$where" $pen43
+                } else {
+                    & $p 'GPU_HW' 15 '그래픽카드 코드 43 (Windows 가 중지함)'; & $p 'GPU_DRIVER' 15 '그래픽카드 코드 43 (Windows 가 중지함)'
+                    # 노트북 그래픽 칩은 납땜되어 있어 다른 슬롯·PC 에서 확인할 수 없음 → 제조사 서비스센터
+                    $adv = $(if ($IsLaptop) { '그래픽 드라이버를 완전히 지우고(DDU 등) 노트북 제조사 사이트의 그래픽 드라이버를 다시 설치하세요. 깨끗하게 설치한 드라이버로도 코드 43 이면 그래픽 칩 고장일 때가 많으니 제조사 서비스센터에서 점검받으세요.' }
+                        else { '그래픽 드라이버를 완전히 지우고(DDU 등) 다시 설치하세요. 계속되면 다른 슬롯이나 다른 PC 에서 확인하세요 — 깨끗하게 설치한 드라이버로도 코드 43 이면 하드웨어 고장일 때가 많습니다.' })
+                    & $f $lv43 'GPU_HW' '그래픽카드가 Windows 에 의해 중지됨 (코드 43)' "$adv$where" $pen43
+                }
             } elseif ($code -in 10, 31, 39, 43, 48, 52) {
                 & $p 'GPU_DRIVER' 10 "그래픽 드라이버 문제 (코드 $code)"
                 & $f 'warn' 'GPU_DRIVER' "그래픽 드라이버 문제 (코드 $code)" "$mean. 그래픽 드라이버를 완전히 지우고 그래픽카드 제조사의 최신 드라이버를 다시 설치하세요.$where" 8
@@ -411,6 +437,8 @@ function Get-DeviceProblemFindings($Devices, [bool]$IsVM, [bool]$GpuEvidence, [b
             continue
         }
         if ($cls -in 'SCSIAdapter', 'HDC', 'DiskDrive' -and $code -in 10, 43) {
+            # USB 메모리·외장 케이스(UAS)·SD 카드는 PC 디스크 고장이 아님 (디스크 원인 점수 없이 주변 장치로 — 외장 디스크 상태·이벤트와 같은 기준)
+            if ($bus -in 'USB', 'USBSTOR', 'SD', 'SDBUS' -or [string](Get-Prop $d 'Service') -in 'UASPStor', 'USBSTOR') { [void]$periph.Add($d); continue }
             & $p 'DISK' 10 "저장장치가 작동하지 않음 (코드 $code)"
             & $f 'warn' 'DISK' "저장장치가 작동하지 않음 (코드 $code)" "$mean. 자료를 먼저 백업하고, 메인보드 칩셋·저장장치(Intel RST·NVMe) 드라이버를 다시 설치한 뒤 디스크 연결(SATA 케이블·M.2 슬롯)을 확인하세요.$where" 10
             continue
@@ -1360,6 +1388,12 @@ function Test-Laptop($Data) {
     return [bool](@(Get-Arr (Get-Prop $Data 'Gpus') | Where-Object { [string](Get-Prop $_ 'Name') -match '(?i)\b(Laptop|Mobile)\b|Max-Q' }).Count)
 }
 # 노트북은 교체용 파워가 없으므로 '파워' 원인을 어댑터·배터리 안내로
+$script:LaptopGpuSteps = @(
+    '그래픽카드 오버클럭/언더볼트 설정 해제 (MSI Afterburner 기본값)',
+    'VRAM 검사(memtest_vulkan) 10분 이상 실행 → error 가 나오면 VRAM 불량',
+    '노트북 제조사 사이트에서 그래픽 드라이버·BIOS 업데이트',
+    '그래도 반복되면 노트북 제조사 서비스센터 점검 (진단 보고서 첨부)'
+)
 $script:LaptopPowerSteps = @(
     '정품(같은 와트 수) 전원 어댑터로 연결해 보기 — 와트 수가 낮은 충전기는 고부하에서 꺼짐',
     '배터리 상태 확인: 명령 프롬프트에서 powercfg /batteryreport (마모가 심하면 배터리 교체)',
@@ -1540,7 +1574,7 @@ function Get-Diagnosis {
         & $find $(if ($gpuCount -ge 3) { 'bad' } else { 'warn' }) 'GPU_DRIVER' "그래픽 드라이버 오류 $gpuCount 건" $detail ([math]::Min(25, 4 * $gpuCount))
     }
     # ---- 4-1) 장치 관리자 문제 장치 (그래픽카드 코드 43·기본 디스플레이 드라이버, 저장장치 컨트롤러, 주변 장치)
-    $dvp = Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $sys 'IsVM')) ($gpuCount -gt 0) ($crashes.Count -gt 0)
+    $dvp = Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $sys 'IsVM')) ($gpuCount -gt 0) ($crashes.Count -gt 0) (Test-Laptop $Data)
     foreach ($dvpP in $dvp.Points) { & $add $dvpP.Cause $dvpP.Pts $dvpP.Reason }
     foreach ($dvpF in $dvp.Findings) { & $find $dvpF.Level $dvpF.Category $dvpF.Title $dvpF.Detail $dvpF.Penalty }
 
@@ -1918,6 +1952,7 @@ function Get-Diagnosis {
             $conf = if ($v -ge 60) { '높음' } elseif ($v -ge 30) { '중간' } else { '낮음' }
             $nm = $script:Causes[$k].Name; $steps = $script:Playbook[$k]
             if ($k -eq 'PSU' -and $isLaptop) { $nm = '전원(어댑터·배터리)'; $steps = $script:LaptopPowerSteps }
+            if ($k -eq 'GPU_HW' -and $isLaptop) { $steps = $script:LaptopGpuSteps }
             $ranked += [ordered]@{ Key = $k; Name = $nm; Icon = $script:Causes[$k].Icon; Score = $v; Confidence = $conf; Reasons = @($why[$k]); Steps = $steps }
         }
     }
@@ -2173,7 +2208,7 @@ function New-HtmlReport {
     $devRows = @(Get-DeviceProblemRows (Get-Prop $Data 'Devices'))
     $devSec = ''
     if ($devRows.Count) {
-        $devOpen = @((Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $s 'IsVM')) $false $false).Findings | Where-Object { $_.Level -ne 'info' }).Count -gt 0
+        $devOpen = @((Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $s 'IsVM')) $false $false (Test-Laptop $Data)).Findings | Where-Object { $_.Level -ne 'info' }).Count -gt 0
         $devSec = '<details class="sec"' + $(if ($devOpen) { ' open' } else { '' }) + '><summary>장치 관리자 문제 장치<span class="cnt">' + $devRows.Count + '</span></summary><div>' +
             (ConvertTo-HtmlTable $devRows @('N', 'C', 'K', 'M') @('이름', '종류', '코드', '의미')) +
             '<p class="sub">장치 관리자(devmgmt.msc)에서 노란 느낌표로 보이는 장치와, 제조사 드라이버 없이 기본 드라이버로 동작하는 그래픽카드입니다. 연결되지 않은 장치는 뺐습니다.</p></div></details>'
@@ -4332,11 +4367,13 @@ $script:ExternalTools = @(
 function Get-RecommendedTool($Dx) {
     # 1순위 원인(점수 30 이상)에 맞는 다음 정밀 검사. 원인이 없지만 노하드면 원클릭 정밀 검사(자동 기록)
     $top = @($Dx.Causes) | Select-Object -First 1
+    # 장치 관리자에서 코드 43 으로 멈춘 그래픽은 VRAM 검사 도구(Vulkan)가 열 수 없음 — 다른(내장) 그래픽만 검사해 통과로 보일 수 있어 드라이버 재설치가 먼저
+    $stopped = [bool](@($Dx.Findings) | Where-Object { [string]$_.Title -match 'Windows 에 의해 중지됨 \(코드 43\)' })
     if ($top -and $top.Score -ge 30) {
         switch ($top.Key) {
             # BlueScreenView 는 블루스크린 덤프가 있어야 의미가 있음 (절전 중 꺼짐·TDR 만 있으면 추천하지 않음)
-            'GPU_HW' { return 'vram' } 'RAM' { return 'ram' }
-            'GPU_DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return 'vram' } }
+            'GPU_HW' { if (-not $stopped) { return 'vram' } } 'RAM' { return 'ram' }
+            'GPU_DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } elseif (-not $stopped) { return 'vram' } }
             'DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return '' } }
             'PSU' { return 'auto' } 'THERMAL' { return 'auto' } 'CPU_OC' { return 'auto' } 'DISK' { return '' }
         }
@@ -5194,6 +5231,22 @@ $script:EnPairs = @(
     @('알 수 없는 USB 장치(장치 주소 설정 실패)', 'Unknown USB Device (Set Address Failed)'), @('알 수 없는 장치', 'Unknown device'),
     @('Microsoft 기본 디스플레이 어댑터', 'Microsoft Basic Display Adapter'), @('PCI 단순 통신 컨트롤러', 'PCI Simple Communications Controller'), @('SM 버스 컨트롤러', 'SM Bus Controller'),
     @('기본 시스템 장치', 'Base System Device'), @('PCI 데이터 수집 및 신호 처리 컨트롤러', 'PCI Data Acquisition and Signal Processing Controller'), @('PCI 메모리 컨트롤러', 'PCI Memory Controller'),
+    @('이더넷 컨트롤러', 'Ethernet Controller'), @('네트워크 컨트롤러', 'Network Controller'), @('멀티미디어 오디오 컨트롤러', 'Multimedia Audio Controller'),
+    @('멀티미디어 비디오 컨트롤러', 'Multimedia Video Controller'), @('고화질 오디오 버스의 오디오 장치', 'Audio Device on High Definition Audio Bus'),
+    @('High Definition Audio 장치', 'High Definition Audio Device'), @('고화질 오디오 장치', 'High Definition Audio Device'),
+    @('PCI 암호화/암호 해독 컨트롤러', 'PCI Encryption/Decryption Controller'), @('비디오 컨트롤러(VGA 호환)', 'Video Controller (VGA Compatible)'),
+    @('3D 비디오 컨트롤러', '3D Video Controller'), @('비디오 컨트롤러', 'Video Controller'), @('USB 대용량 저장 장치', 'USB Mass Storage Device'),
+    @('PCI 직렬 포트', 'PCI Serial Port'), @('일반 USB 허브', 'Generic USB Hub'), @('USB 루트 허브', 'USB Root Hub'), @('USB 복합 장치', 'USB Composite Device'),
+    @('USB 입력 장치', 'USB Input Device'), @('USB 직렬 장치', 'USB Serial Device'), @('표준 SATA AHCI 컨트롤러', 'Standard SATA AHCI Controller'),
+    @('표준 NVM Express 컨트롤러', 'Standard NVM Express Controller'), @('HID 규격 마우스', 'HID-compliant mouse'), @('HID 키보드 장치', 'HID Keyboard Device'),
+    @('HID 규격 공급업체 정의 장치', 'HID-compliant vendor-defined device'), @('HID 규격 소비자 제어 장치', 'HID-compliant consumer control device'),
+    @('HID 규격 시스템 컨트롤러', 'HID-compliant system controller'), @('컨트롤러', 'Controller'),
+    @('소리 입출력 장치', 'Audio input/output device'), @('휴대 장치(휴대폰·카메라 등)', 'Portable device (phone, camera, etc.)'), @('휴대 장치', 'Portable device'),
+    @('내장 그래픽이 Windows 에 의해 중지됨 (코드 43)', 'Integrated graphics stopped by Windows (Code 43)'), @('내장 그래픽 코드 43 (Windows 가 중지함)', 'Integrated graphics Code 43 (stopped by Windows)'),
+    @('그래픽 드라이버를 완전히 지우고(DDU 등) PC(노트북)·메인보드 제조사나 Intel·AMD 사이트의 그래픽 드라이버를 다시 설치하고, BIOS 업데이트도 확인하세요.', 'Fully remove the graphics driver (DDU, etc.) and reinstall it from the PC (laptop) or motherboard maker or from Intel/AMD, and check for a BIOS update.'),
+    @('그래픽 드라이버를 완전히 지우고(DDU 등) 노트북 제조사 사이트의 그래픽 드라이버를 다시 설치하세요. 깨끗하게 설치한 드라이버로도 코드 43 이면 그래픽 칩 고장일 때가 많으니 제조사 서비스센터에서 점검받으세요.', "Fully remove the graphics driver (DDU, etc.) and reinstall the one from the laptop maker's site. If Code 43 remains after a clean driver install, the graphics chip has often failed, so have it checked at the maker's service center."),
+    @('노트북 제조사 사이트에서 그래픽 드라이버·BIOS 업데이트', "Update the graphics driver and BIOS from the laptop maker's site"),
+    @('그래도 반복되면 노트북 제조사 서비스센터 점검 (진단 보고서 첨부)', "If it keeps happening, have it checked at the laptop maker's service center (attach the diagnosis report)"),
     @('RE:드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 \((\d+) 건\)\. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요\.', 'The drive told Windows via SMART that it may fail soon ($1 events). Back up important data now and prepare to replace the disk.'),
     @('RE:시스템 디스크 읽기가 매우 느림 \(([\d\.]+) MB/s\)', 'System disk reads very slowly ($1 MB/s)'), @('RE:디스크 읽기 ([\d\.]+) MB/s', 'Disk read $1 MB/s'),
     @('정상 SSD 는 수백 MB/s 이상, 하드디스크도 100 MB/s 안팎입니다. 다른 작업(업데이트·백신 검사)이 없을 때 다시 검사해도 느리면 디스크 노후·불량을 의심하세요.', 'A healthy SSD reads hundreds of MB/s and even a hard disk about 100 MB/s. If it is still slow when nothing else is running (updates, antivirus scans), suspect an aging or failing disk.'),

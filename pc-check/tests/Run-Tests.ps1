@@ -3307,6 +3307,116 @@ It '장치 관리자 문제 장치: 진단 원인·보고서 칸(주의면 펼�
         foreach ($nm in '알 수 없는 USB 장치(장치 설명자 요청 실패)', 'Microsoft 기본 디스플레이 어댑터', 'PCI 단순 통신 컨트롤러', 'SM 버스 컨트롤러', '기본 시스템 장치') { Assert ((Tr $nm) -notmatch '[가-힣]') "한국어 Windows 장치 이름: $(Tr $nm)" }
     } finally { $script:UiLang = $old }
 }
+It '장치 관리자 리뷰 반영: USB·SD 저장장치는 디스크 원인 아님, 내장 그래픽·노트북 코드 43 안내, 코드 43 이면 VRAM 검사 추천 안 함, 소리 입출력·휴대 장치 이름 보호, 기록 지움은 판단 보류, 영어 장치 이름' {
+    $dv = { param($n, $cls, $code, $bus, $ids, $svc) [ordered]@{ Name = $n; Class = $cls; Code = $code; Present = $true; Service = $svc; Bus = $bus; Ids = $ids } }
+    $pts = { param($r) @($r.Points | ForEach-Object { "$($_.Cause)+$($_.Pts)" }) -join ',' }
+    # USB 외장 케이스(UAS)·USB 메모리(USBSTOR)·SD 카드 → 주변 장치 (디스크 원인 점수 없음), 내부 NVMe 는 그대로 디스크
+    $uas = ConvertTo-DeviceRecord 'USB Attached SCSI (UAS) Mass Storage Device' 'SCSIAdapter' '{4d36e97b-e325-11ce-bfc1-08002be10318}' ([uint32]10) $true 'UASPStor' 'USB\VID_174C&PID_55AA\MSFT30123456789ABC'
+    Assert ($uas.Bus -eq 'USB' -and $uas.Class -eq 'SCSIAdapter' -and $uas.Code -eq 10) "UAS 기록: $($uas | ConvertTo-Json -Compress)"
+    $stick = ConvertTo-DeviceRecord 'Generic Flash Disk USB Device' '' '{4d36e967-e325-11ce-bfc1-08002be10318}' ([uint32]43) $true 'disk' 'USBSTOR\DISK&VEN_GENERIC&PROD_FLASH_DISK&REV_8.07\1234567890&0'
+    Assert ($stick.Bus -eq 'USBSTOR' -and $stick.Class -eq 'DiskDrive') "USB 메모리 기록: $($stick | ConvertTo-Json -Compress)"
+    $sd = & $dv 'SD Card' 'DiskDrive' 10 'SD' '' 'disk'
+    $bridge = & $dv 'UAS bridge' 'SCSIAdapter' 10 'XYZ' '' 'UASPStor'
+    $r = Get-DeviceProblemFindings @($uas, $stick, $sd, $bridge) $false $true $true
+    Assert-Eq (@($r.Findings | ForEach-Object { "$($_.Level):$($_.Category):$($_.Title)" }) -join ' / ') 'warn:DRIVER:작동하지 않는 장치 4 개' 'USB·SD 저장장치는 주변 장치'
+    Assert-Eq (& $pts $r) '' 'USB·SD 저장장치는 원인 점수 없음'
+    Assert (@($r.Findings)[0].Detail -match 'USB 장치는 다른 포트·케이블로') '주변 장치 안내 (다른 포트·케이블)'
+    Assert-Eq (& $pts (Get-DeviceProblemFindings @((& $dv 'Standard NVM Express Controller' 'SCSIAdapter' 10 'PCI' 'VEN_144D&DEV_A80A' 'stornvme'), (& $dv 'Standard SATA AHCI Controller' 'HDC' 43 'PCI' 'VEN_8086&DEV_7AE2' 'storahci')) $false $false $false)) 'DISK+10,DISK+10' '내부 NVMe·SATA 컨트롤러는 그대로 디스크'
+    $d = New-Scenario @{}; $d.Devices = @($uas)
+    foreach ($x in @($d, (RoundTrip $d))) {
+        $dx = Get-Diagnosis -Data $x
+        Assert ($dx.Grade -eq '양호' -and -not @($dx.Causes | Where-Object { $_.Key -eq 'DISK' })) "UAS 코드 10 은 양호·디스크 원인 없음: $($dx.Health) $($dx.Grade) $(@($dx.Causes | ForEach-Object { $_.Key }) -join ',')"
+    }
+    # 기록이 지워진 PC: USB 코드 43 장치·기본 디스플레이 드라이버 경고가 있어도 '양호'라고 하지 않음 (판단 보류)
+    foreach ($dev in @((& $dv 'Unknown USB Device (Device Descriptor Request Failed)' 'USB' 43 'USB' 'VID_0000&PID_0002' ''), (& $dv 'Microsoft Basic Display Adapter' 'Display' 0 'PCI' 'VEN_8086&DEV_A780' 'BasicDisplay'), $uas)) {
+        $c = New-Scenario @{}; $c.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
+        $c.Devices = @($dev)
+        $dx = Get-Diagnosis -Data $c
+        Assert-Eq $dx.Grade '판단 보류 (Windows 기록이 지워짐)' "기록 지움 + $($dev.Name) (건강 $($dx.Health))"; Assert-Eq (Get-ResultExitCode $dx) 1 '종료 코드 1'
+    }
+    # 내장 그래픽 판별: Intel(Arc 외장 제외)·AMD APU 번호대
+    foreach ($ids in 'VEN_8086&DEV_46A8', 'VEN_8086&DEV_A780', 'VEN_8086&DEV_7D55', 'VEN_8086&DEV_64A0', 'VEN_1002&DEV_15BF', 'VEN_1002&DEV_164E', 'VEN_1002&DEV_1681', 'VEN_1002&DEV_13C0', 'VEN_1002&DEV_98E4') { Assert (Test-IntegratedGpuId $ids) "내장: $ids" }
+    foreach ($ids in 'VEN_8086&DEV_56A0', 'VEN_8086&DEV_56A5', 'VEN_8086&DEV_E20B', 'VEN_8086&DEV_4905', 'VEN_1002&DEV_744C', 'VEN_1002&DEV_73BF', 'VEN_1002&DEV_7550', 'VEN_1002&DEV_67DF', 'VEN_10DE&DEV_2786', 'VID_8086&PID_0001', '', 'abc', $null) { Assert (-not (Test-IntegratedGpuId $ids)) "외장: '$ids'" }
+    # 내장 그래픽 코드 43 → 그래픽 드라이버만 (GPU_HW·슬롯 안내 없음), 그래픽 오류 기록이 있으면 위험
+    $ig = & $dv 'Intel(R) Iris(R) Xe Graphics' 'Display' 43 'PCI' 'VEN_8086&DEV_46A8' 'igfxn'
+    $r = Get-DeviceProblemFindings @($ig) $false $true $false $true
+    Assert (@($r.Findings).Count -eq 1 -and @($r.Findings)[0].Category -eq 'GPU_DRIVER' -and @($r.Findings)[0].Title -eq '내장 그래픽이 Windows 에 의해 중지됨 (코드 43)' -and @($r.Findings)[0].Level -eq 'bad' -and @($r.Findings)[0].Penalty -eq 25) "내장 그래픽 코드 43: $(@($r.Findings) | ConvertTo-Json -Compress)"
+    Assert (@($r.Findings)[0].Detail -notmatch '슬롯|다른 PC' -and @($r.Findings)[0].Detail -match 'BIOS 업데이트.*\(장치: Intel\(R\) Iris\(R\) Xe Graphics\)$') "슬롯 안내 없음: $(@($r.Findings)[0].Detail)"
+    Assert-Eq (& $pts $r) 'GPU_DRIVER+15' '내장 그래픽은 드라이버 원인만'
+    Assert-Eq (@((Get-DeviceProblemFindings @($ig) $false $false $false $false).Findings)[0].Level) 'warn' '그래픽 오류 기록이 없으면 주의 (데스크톱 내장 그래픽도 같음)'
+    # 노트북 외장 그래픽(NVIDIA) 코드 43 → 원인은 그대로, 슬롯·다른 PC 대신 서비스센터 안내 / 데스크톱은 슬롯 안내 그대로
+    $lg = & $dv 'NVIDIA GeForce RTX 4060 Laptop GPU' 'Display' 43 'PCI' 'VEN_10DE&DEV_28A0' 'nvlddmkm'
+    $r = Get-DeviceProblemFindings @($lg) $false $false $false $true
+    Assert (@($r.Findings)[0].Title -eq '그래픽카드가 Windows 에 의해 중지됨 (코드 43)' -and @($r.Findings)[0].Detail -match '서비스센터' -and @($r.Findings)[0].Detail -notmatch '슬롯|다른 PC') "노트북 그래픽 코드 43: $(@($r.Findings)[0].Detail)"
+    Assert-Eq (& $pts $r) 'GPU_HW+15,GPU_DRIVER+15' '노트북 외장 그래픽은 원인 둘 다'
+    Assert (@((Get-DeviceProblemFindings @($lg) $false $false $false $false).Findings)[0].Detail -match '다른 슬롯이나 다른 PC') '데스크톱은 슬롯 안내'
+    # 진단 전체 (노트북): 내장 그래픽 코드 43 은 GPU_HW 근거 없음, 노트북 NVIDIA 코드 43 의 GPU_HW 해결 순서는 노트북용 (그래픽카드 뽑기 없음)
+    $l = New-Scenario @{ GpuEvents = @([ordered]@{ T = (T 2); Source = 'Display'; Id = 4101; Msg = 'igfxn' }) }; $l.System.IsLaptop = $true; $l.System.CPU = '12th Gen Intel(R) Core(TM) i5-1235U'
+    $l.Gpus = @([ordered]@{ Name = 'Intel(R) Iris(R) Xe Graphics'; Vendor = 'Intel'; VramGB = 1; Driver = '31.0.101.5186'; DriverDate = (T 100); Status = 'Error' })
+    $l.Devices = @($ig)
+    $dx = Get-Diagnosis -Data $l
+    Assert (@($dx.Findings | Where-Object { $_.Title -eq '내장 그래픽이 Windows 에 의해 중지됨 (코드 43)' }).Count -eq 1) '내장 그래픽 발견 사항'
+    Assert (-not @($dx.Causes | Where-Object { $_.Key -eq 'GPU_HW' -and (@($_.Reasons) -match '코드 43') })) "GPU_HW 에 코드 43 근거 없음: $(@($dx.Causes | ForEach-Object { "$($_.Key)=$($_.Score)" }) -join ',')"
+    Assert (@($dx.Causes | Where-Object { $_.Key -eq 'GPU_DRIVER' -and (@($_.Reasons) -contains '내장 그래픽 코드 43 (Windows 가 중지함)') }).Count -eq 1) 'GPU_DRIVER 근거'
+    $l.Devices = @($lg); $l.Gpus = @([ordered]@{ Name = 'NVIDIA GeForce RTX 4060 Laptop GPU'; Vendor = 'NVIDIA'; VramGB = 8; Driver = '32.0.15.6614'; DriverDate = (T 40); Status = 'Error' })
+    $gh = @((Get-Diagnosis -Data $l).Causes | Where-Object { $_.Key -eq 'GPU_HW' })
+    Assert ($gh.Count -eq 1 -and -not (@($gh[0].Steps) -match '뽑았다') -and (@($gh[0].Steps) -match '서비스센터')) "노트북 GPU_HW 해결 순서: $(@($gh[0].Steps) -join ' / ')"
+    $l.System.IsLaptop = $false; $dl = Get-Diagnosis -Data $l
+    Assert (@(@($dl.Findings) | Where-Object { $_.Detail -match '서비스센터' }).Count -eq 1 -and -not (@(@($dl.Causes | Where-Object { $_.Key -eq 'GPU_HW' })[0].Steps) -match '뽑았다')) '그래픽카드 이름(Laptop GPU)으로도 노트북'
+    $l.System.IsLaptop = $false; $l.System.CPU = 'Intel(R) Core(TM) i7-14700K'; $l.Gpus[0].Name = 'NVIDIA GeForce RTX 4060'; $l.Devices = @(& $dv 'NVIDIA GeForce RTX 4060' 'Display' 43 'PCI' 'VEN_10DE&DEV_2882' 'nvlddmkm')
+    $gh = @((Get-Diagnosis -Data $l).Causes | Where-Object { $_.Key -eq 'GPU_HW' })
+    Assert ($gh.Count -eq 1 -and (@($gh[0].Steps) -match '뽑았다')) '데스크톱 GPU_HW 해결 순서는 그대로'
+    # 코드 43 으로 멈춘 그래픽은 VRAM 검사 도구가 열 수 없음 → VRAM 검사 추천 안 함 (블루스크린이 있으면 BlueScreenView, 노하드면 블랙박스는 그대로)
+    $g43f = @([pscustomobject]@{ Title = '그래픽카드가 Windows 에 의해 중지됨 (코드 43)' })
+    $rt = { param($k, $bsod, $fs, $grade = '주의') Get-RecommendedTool ([pscustomobject]@{ Causes = @([pscustomobject]@{ Key = $k; Score = 40 }); Counts = @{ Bsod = $bsod }; Findings = $fs; Grade = $grade }) }
+    Assert-Eq (& $rt 'GPU_HW' 0 @()) 'vram' '기준: GPU_HW → VRAM 검사'
+    Assert-Eq (& $rt 'GPU_HW' 0 $g43f) '' '코드 43 이면 GPU_HW 라도 추천 안 함'
+    Assert-Eq (& $rt 'GPU_DRIVER' 0 $g43f) '' '코드 43 이면 GPU_DRIVER 도 추천 안 함'
+    Assert-Eq (& $rt 'GPU_DRIVER' 0 @([pscustomobject]@{ Title = '내장 그래픽이 Windows 에 의해 중지됨 (코드 43)' })) '' '내장 그래픽 코드 43 도'
+    Assert-Eq (& $rt 'GPU_DRIVER' 2 $g43f) 'bsv' '블루스크린이 있으면 BlueScreenView 그대로'
+    Assert-Eq (& $rt 'GPU_HW' 0 (@($g43f) + @([pscustomobject]@{ Title = '노하드 PC: 블랙박스 기록 필요' }))) 'auto' '노하드면 블랙박스 그대로'
+    $v = New-Scenario @{ GpuEvents = @(1..5 | ForEach-Object { [ordered]@{ T = (T $_); Source = 'Display'; Id = 4101; Msg = 'nvlddmkm' } }) }
+    $v.Gpus = @([ordered]@{ Name = 'NVIDIA GeForce RTX 3060'; Vendor = 'NVIDIA'; VramGB = 12; Driver = '32.0.15.6614'; DriverDate = (T 40); Status = 'Error' })
+    $v.Devices = @(& $dv 'NVIDIA GeForce RTX 3060' 'Display' 43 'PCI' 'VEN_10DE&DEV_2504' 'nvlddmkm')
+    $dx = Get-Diagnosis -Data $v
+    Assert (@($dx.Causes)[0].Key -in 'GPU_DRIVER', 'GPU_HW' -and @($dx.Causes)[0].Score -ge 30) "점수 30 이상: $(@($dx.Causes | ForEach-Object { "$($_.Key)=$($_.Score)" }) -join ',')"
+    Assert-Eq (Get-RecommendedTool $dx) '' '진단 전체: 코드 43 이면 VRAM 검사 추천 안 함'
+    Assert ((Get-SummaryText $v $dx) -notmatch 'VRAM 검사') '요약에도 VRAM 검사 추천 없음'
+    # 이름 보호: 블루투스 이어폰 이름이 붙는 소리 입출력·휴대폰 이름은 저장하지 않음 (PNPClass 가 비어도 ClassGuid 로)
+    $ae = ConvertTo-DeviceRecord '헤드셋(홍길동의 AirPods Pro Hands-Free AG Audio)' 'AudioEndpoint' '{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}' ([uint32]22) $true '' 'SWD\MMDEVAPI\{0.0.0.00000000}.{0D4E7F3A-1234-4F00-9ABC-DEF012345678}'
+    Assert ($ae.Name -eq '소리 입출력 장치' -and $ae.Class -eq 'AudioEndpoint' -and $ae.Bus -eq 'SWD' -and $ae.Code -eq 22) "소리 입출력: $($ae | ConvertTo-Json -Compress)"
+    $ae2 = ConvertTo-DeviceRecord '홍길동의 Buds2 Pro' '' '{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}' 22 $true '' 'SWD\MMDEVAPI\{0.0.1.00000000}.{AB}'
+    Assert ($ae2.Name -eq '소리 입출력 장치' -and $ae2.Class -eq 'AudioEndpoint') 'PNPClass 가 비어도 ClassGuid 로'
+    Assert-Eq (ConvertTo-DeviceRecord '홍길동의 스피커' '' '' 22 $true '' 'SWD\MMDEVAPI\{0.0.0.00000000}.{CD}').Name '소리 입출력 장치' '종류를 몰라도 MMDEVAPI 경로로'
+    $ph = ConvertTo-DeviceRecord '홍길동의 Galaxy S24' 'WPD' '{eec5ad98-8080-425f-922a-dabf3de3f69a}' 28 $true 'WUDFRd' 'USB\VID_04E8&PID_6860&MI_00\6&ABC&0&0000'
+    Assert ($ph.Name -eq '휴대 장치(휴대폰·카메라 등)' -and $ph.Class -eq 'WPD' -and $ph.Ids -eq 'VID_04E8&PID_6860') "휴대 장치: $($ph | ConvertTo-Json -Compress)"
+    Assert-Eq (ConvertTo-DeviceRecord '홍길동의 iPhone' '' '' 28 $true '' 'WPDBUSENUM\{X}').Name '휴대 장치(휴대폰·카메라 등)' 'WPD 버스'
+    Assert-Eq (ConvertTo-DeviceRecord 'Realtek PCIe GbE Family Controller' 'Net' '' 10 $true 'rt640x64' 'PCI\VEN_10EC&DEV_8168\01000000684CE00000').Name 'Realtek PCIe GbE Family Controller' '다른 장치 이름은 그대로'
+    $p = New-Scenario @{}; $p.Devices = @($ae, $ph)
+    foreach ($x in @($p, (RoundTrip $p))) { $h = New-HtmlReport -Data $x -Dx (Get-Diagnosis -Data $x); Assert ($h -notmatch '홍길동' -and $h -match '<td>소리 입출력 장치</td><td>소리 입출력</td>' -and $h -match '<td>휴대 장치\(휴대폰&#183;카메라 등\)</td><td>휴대 장치</td>') '보고서에 사람 이름 없음' }
+    # 영어: 새 문구·노트북 해결 순서·한국어 Windows 의 흔한 장치 이름에 한글 없음
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        $all = @($uas, $stick, $sd, $ig, $lg, $ae, $ph)
+        foreach ($lap in $true, $false) {
+            $rr = Get-DeviceProblemFindings $all $false $true $true $lap
+            foreach ($f in @($rr.Findings) + @($rr.Points)) { foreach ($txt in @((Get-Prop $f 'Title'), (Get-Prop $f 'Detail'), (Get-Prop $f 'Reason'))) { if ($txt) { $e = Tr $txt; Assert ($e -notmatch '[가-힣]') "번역 누락: $e" } } }
+        }
+        foreach ($st in $script:LaptopGpuSteps) { Assert ((Tr $st) -notmatch '[가-힣]') "노트북 해결 순서 번역: $(Tr $st)" }
+        Assert ((Tr (Get-DeviceClassText 'WPD')) -eq 'Portable device') '종류: 휴대 장치'
+        $names = [ordered]@{ '이더넷 컨트롤러' = 'Ethernet Controller'; '네트워크 컨트롤러' = 'Network Controller'; '멀티미디어 오디오 컨트롤러' = 'Multimedia Audio Controller'
+            '고화질 오디오 버스의 오디오 장치' = 'Audio Device on High Definition Audio Bus'; 'PCI 암호화/암호 해독 컨트롤러' = 'PCI Encryption/Decryption Controller'
+            '비디오 컨트롤러(VGA 호환)' = 'Video Controller (VGA Compatible)'; '비디오 컨트롤러' = 'Video Controller'; '3D 비디오 컨트롤러' = '3D Video Controller'
+            'USB 대용량 저장 장치' = 'USB Mass Storage Device'; 'PCI 직렬 포트' = 'PCI Serial Port'; '일반 USB 허브' = 'Generic USB Hub'; '표준 SATA AHCI 컨트롤러' = 'Standard SATA AHCI Controller'
+            'HID 규격 마우스' = 'HID-compliant mouse'; 'High Definition Audio 장치' = 'High Definition Audio Device'; '소리 입출력 장치' = 'Audio input/output device'
+            '휴대 장치(휴대폰·카메라 등)' = 'Portable device (phone, camera, etc.)'; '저장장치 컨트롤러' = 'Storage controller'; 'Intel(R) Smart Sound Technology BUS 컨트롤러' = 'Intel(R) Smart Sound Technology BUS Controller' }
+        foreach ($k in $names.Keys) { Assert-Eq (Tr $k) $names[$k] "장치 이름 번역: $k" }
+        $n = New-Scenario @{}; $n.Devices = @((& $dv '네트워크 컨트롤러' '' 28 'PCI' 'VEN_8086&DEV_51F0' ''), (& $dv '고화질 오디오 버스의 오디오 장치' '' 28 'HDAUDIO' '' ''), (& $dv 'USB 대용량 저장 장치' 'USB' 43 'USB' 'VID_0781&PID_5567' 'USBSTOR'), $ae, $ph, $ig)
+        $dx = Get-Diagnosis -Data $n; $h = New-HtmlReport -Data $n -Dx $dx; $s = Get-SummaryText $n $dx
+        foreach ($txt in @($h, $s)) { $ko = @([regex]::Matches($txt, '[^<>"]{0,20}[가-힣]+[^<>"]{0,20}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어에 한글: $(($ko | Select-Object -First 5) -join ' | ')" }
+        Assert ($h -match 'Integrated graphics stopped by Windows \(Code 43\)' -and $h -match 'Network Controller' -and $h -match 'Portable device \(phone, camera, etc\.\)') '영어 문구'
+    } finally { $script:UiLang = $old }
+}
 It 'Intel 13·14세대 CPU 오류 근거: 0x124 매개변수(PCIe·NMI 제외)·해결된 블랙박스 제외·_M 블루스크린·덤프, 기록 지움은 판단 보류 (영어)' {
     $mk = { param($rev, $over) if (-not $over) { $over = @{} }; $d = New-Scenario $over; $d.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $d.System.CpuSig = '0xB0671'; $d.System.Microcode = $rev; $d }
     $f13 = { param($d) , @(@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match '13·14세대' -or $_.Title -match '인데도 CPU 오류' }) }

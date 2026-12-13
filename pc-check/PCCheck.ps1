@@ -2011,7 +2011,11 @@ function Get-RecommendationCheck($A) {
         $vp = [bool](Get-Prop $A 'VramPassed'); $gf = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
         $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })$(if ($gf) { ' · 시작 실패' })"; Ok = ($vp -or ($sec['gpu'] -ge 360 -and -not $gf)) }
     }
-    if ($sec.ContainsKey('full')) { $fl = $sec['full'] + [double]$sec['pulse']; $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = (& $m $fl); Ok = ($fl -ge 3540) } }
+    if ($sec.ContainsKey('full')) {
+        # GPU 부하 도구가 시작되지 못했으면 전체·출렁임 단계는 CPU 만 돈 것 — CPU+GPU 1시간 '충족' 아님
+        $fl = $sec['full'] + [double]$sec['pulse']; $gff = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
+        $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = "$(& $m $fl)$(if ($gff) { ' · GPU 미시험' })"; Ok = ($fl -ge 3540 -and -not $gff) }
+    }
     if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
     return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
 }
@@ -2459,8 +2463,9 @@ function Read-NvLogAnalysis([string]$Path) {
                 if ($null -eq $codes) { $codes = [string[]]@(((ConvertFrom-NvThrottle $hx.Trim()) -split '\+') | Where-Object { $_ -and $_ -ne 'PWRCAP' }); $thrMemo[$hx] = $codes }
                 foreach ($x in $codes) { $thr[$x] = 1 + [int]$thr[$x] }
                 if ($codes -contains 'PBRAKE') { $sPB = $true }; if ($codes -contains 'HWTHERM') { $sTH = $true }
-                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로
-                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE' -and ($null -eq $tc -or $tc -lt 85)) { $sPure = $true }
+                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로,
+                # 85 °C 이상에서 켜진 것은 과열 신호로 셈 (블랙박스 분석과 같은 규칙)
+                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { if ($null -eq $tc -or $tc -lt 85) { $sPure = $true } else { $sTH = $true } }
             }
             if ($iW -ge 0 -and [double]::TryParse($v[$iW], $nsF, $inv, [ref]$d)) {
                 $mw = $maxWidth[$g]
@@ -3098,14 +3103,17 @@ function Read-BlackboxAnalysis([string]$Path) {
     }
     $thr = @{}; foreach ($r in $rows) { foreach ($x in ([string]$r['GpuThrottle'] -split '\+')) { if ($x -and $x -ne 'PWRCAP') { $thr[$x] = 1 + [int]$thr[$x] } } }
     $res.Throttle = @($thr.Keys | Sort-Object)
-    # 감속 신호는 줄(1초) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호·과열과 함께 켜진 HWSLOW 는 전원 신호 아님)
+    # 감속 신호는 줄(측정 한 번) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호는 무시, 과열과 함께·85 °C 이상에서 켜진 HWSLOW 는 전원이 아닌 과열 신호)
     $nPB = 0; $nPure = 0; $nTH = 0
     foreach ($r in $rows) {
         $tc = [string]$r['GpuThrottle']; if (-not $tc) { continue }
         $codes = $tc -split '\+'
         if ($codes -contains 'PBRAKE') { $nPB++ }
         if ($codes -contains 'HWTHERM' -or $codes -contains 'SWTHERM') { $nTH++ }
-        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { $gt = & $num $r['GpuTempC']; if ($null -eq $gt -or $gt -lt 85) { $nPure++ } }
+        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') {
+            $gt = & $num $r['GpuTempC']
+            if ($null -eq $gt -or $gt -lt 85) { $nPure++ } elseif ($codes -notcontains 'SWTHERM') { $nTH++ }   # SWTHERM 이 함께 있으면 위에서 이미 셈
+        }
     }
     $psuSig = Get-GpuPsuSignal $nPB $nPure; $thermSig = ($nTH -ge 3)
 
@@ -3142,10 +3150,10 @@ function Read-BlackboxAnalysis([string]$Path) {
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
     $cpuSet = @($(if ($byStage.ContainsKey('cpu')) { $byStage['cpu'].ToArray() }) | Where-Object { $null -ne $_ -and (& $num $_['CpuPct']) -ge 80 })
     $perf = @($cpuSet | ForEach-Object { & $num $_['CpuPerfPct'] } | Where-Object { $null -ne $_ -and $_ -gt 0 })
-    # 한 번 순간 하락은 무시 — 부하 측정 5개 이상 중 max(5초, 20%) 이상 60% 아래일 때만 (기록은 1초에 한 줄)
+    # 한 번 순간 하락은 무시 — 부하 측정 5번 이상 중 max(5번, 20%) 이상 60% 아래일 때만 (기록 한 줄 = 측정 한 번, 간격은 1초보다 김 — 초로 표시하지 않음)
     $lowPerf = @($perf | Where-Object { $_ -lt 60 }); $clockNote = $false
     if ($perf.Count -ge 5 -and $lowPerf.Count -ge [math]::Max(5, [math]::Ceiling($perf.Count * 0.2))) {   # int-ok: 정수 개수 비교
-        $clockNote = $true; $res.Notes += "CPU 부하 중 클럭이 $($lowPerf.Count)초 동안 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
+        $clockNote = $true; $res.Notes += "CPU 부하 중 측정 $($lowPerf.Count)번에서 클럭이 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
     }
     $noteText = $(if ($res.Notes.Count) { ' ' + (($res.Notes | ForEach-Object { "[$_]" }) -join ' ') } else { '' })
 
@@ -3218,8 +3226,9 @@ function Read-BlackboxAnalysis([string]$Path) {
         $res.Detail = "최고 GPU $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' }) · CPU 최고 $(if ($null -ne $res.MaxCpuPct) { "$($res.MaxCpuPct)%" } else { '-' }).$noteText"
         # 지속된 온도 제한·클럭 하락은 과열 경고, 도구·기록 문제(GPU 도구 시작 실패·RAM 확보 실패·기록 오류)는 원인 없는 경고,
         # 그 밖의 참고 메모(한 번 순간 감속 신호 등)만 있으면 '이상 없음' 그대로 (GPU 상시 기록 분석과 같게, 파워로 넘겨짚지 않음)
-        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL' }
-        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = '' }
+        # 경고가 되면 제목도 '이상 없음·전 단계 통과' 대신 경고 내용으로 (통과 확인서·이전 실패 해결 처리는 Level ok 만)
+        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL'; $res.Title = "블랙박스: 테스트 중 온도 제한·클럭 하락 ($([math]::Round($res.Minutes)) 분)" }
+        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = ''; $res.Title = "블랙박스: 일부 단계를 확인하지 못함 ($([math]::Round($res.Minutes)) 분)" }
     }
     return $res
 }
@@ -4075,8 +4084,8 @@ $script:EnPairs = @(
     @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
     @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
     @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
-    @('RE:CPU 부하 중 클럭이 (\d+)초 동안 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock stayed below 60% for $1 s under load (lowest $2%) (overheating or power limit)'),
-    @(' · 시작 실패', ' · failed to start'),
+    @('RE:CPU 부하 중 측정 (\d+)번에서 클럭이 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock below 60% in $1 readings under load (lowest $2%) (overheating or power limit)'),
+    @(' · 시작 실패', ' · failed to start'), @(' · GPU 미시험', ' · GPU not tested'),
     @('RE:복구되지 않은 읽기 오류 (\d+) 회\.', 'Uncorrected read errors: $1.'),
     @('RE:SSD 온도 높음 \(([\d\.]+) °C\)', 'SSD temperature high ($1 °C)'),
     @('RE:HDD 온도 높음 \(([\d\.]+) °C\)', 'HDD temperature high ($1 °C)'),
@@ -4416,6 +4425,8 @@ $script:EnPairs = @(
     @('RE:마지막 기록 ([\d\- :]+) · 부하 (\d+)% · GPU ', 'Last record $1 · load $2% · GPU '),
     @('RE:블랙박스: 테스트 중 오류 기록 \((\d+) 분\)', 'Black box: errors recorded during test ($1 min)'),
     @('RE:블랙박스: 테스트 (\d+) 분 동안 이상 없음', 'Black box: no problems during a $1-minute test'),
+    @('RE:블랙박스: 테스트 중 온도 제한·클럭 하락 \((\d+) 분\)', 'Black box: thermal limiting or clock drop during the test ($1 min)'),
+    @('RE:블랙박스: 일부 단계를 확인하지 못함 \((\d+) 분\)', 'Black box: some stages could not be checked ($1 min)'),
     @('RE:기록 중 · (\d+) 분 · (\d+) 줄', 'Recording · $1 min · $2 rows'),
     @('RE:오류 (\d+) 건', 'errors $1'),
     @('RE:(\d+(?:\.\d+)?) 분', '$1 min'),

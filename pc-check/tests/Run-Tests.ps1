@@ -2527,30 +2527,33 @@ It '블랙박스: 한 번 순간 신호·기록 오류로 과열·파워를 넘�
     Assert-Eq $a.Level 'ok' '한 번 클럭 하락은 이상 없음'; Assert (-not (@($a.Notes) -match '클럭').Count) '클럭 메모 없음'
     $a1 = Read-BlackboxAnalysis (New-Bb2File 'p13b.csv' (Rep 6 @('cpu', 100, 45, 60, 1, 30, '', 0, '')) -Stop)
     Assert-Eq $a1.Cause 'THERMAL' '지속 하락은 과열'; Assert-Eq $a1.Level 'warn' '경고'
-    Assert ($a1.Detail -match 'CPU 부하 중 클럭이 6초 동안 60% 아래 \(최저 45%\)') "문구: $($a1.Detail)"
+    Assert ($a1.Detail -match 'CPU 부하 중 측정 6번에서 클럭이 60% 아래 \(최저 45%\)') "문구(초가 아니라 측정 횟수): $($a1.Detail)"
+    Assert ($a1.Title -match '온도 제한·클럭 하락' -and $a1.Title -notmatch '이상 없음|전 단계 통과') "경고면 제목도 경고: $($a1.Title)"
     $a1b = Read-BlackboxAnalysis (New-Bb2File 'p13b2.csv' ((Rep 40 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
-    Assert-Eq $a1b.Level 'ok' '46초 중 6초(20% 미만)는 참고 안 함'
+    Assert-Eq $a1b.Level 'ok' '측정 46번 중 6번(20% 미만)은 참고 안 함'
     $a1c = Read-BlackboxAnalysis (New-Bb2File 'p13b3.csv' ((Rep 20 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
-    Assert-Eq $a1c.Cause 'THERMAL' '26초 중 6초(20% 이상, 5초 이상)는 과열'
+    Assert-Eq $a1c.Cause 'THERMAL' '측정 26번 중 6번(20% 이상, 5번 이상)은 과열'
     $a2 = Read-BlackboxAnalysis (New-Bb2File 'p13c.csv' ((Rep 20 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
     Assert-Eq $a2.Level 'ok' '한 번 감속은 이상 없음'; Assert ($a2.Detail -match '하드웨어 감속') '참고 메모는 남김'; Assert-Eq $a2.Cause '' '원인 없음'
     $a3 = Read-BlackboxAnalysis (New-Bb2File 'p13d.csv' (Rep 5 @('gpu', 5, 100, 88, 99, 250, 'HWSLOW+HWTHERM', 0, '')) -Stop)
     Assert-Eq $a3.Cause 'THERMAL' '과열과 함께 켜진 감속은 과열 (파워 아님)'; Assert-Eq $a3.Level 'warn' '경고'
+    Assert ($a3.Title -match '온도 제한' -and $a3.Title -notmatch '이상 없음|전 단계 통과') "제목: $($a3.Title)"
     $a4 = Read-BlackboxAnalysis (New-Bb2File 'p13e.csv' ((Rep 10 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
     Assert-Eq $a4.Cause 'PSU' '낮은 온도의 순수 감속 3번은 파워'; Assert-Eq $a4.Level 'warn' '경고'
     $a4b = Read-BlackboxAnalysis (New-Bb2File 'p13e2.csv' ((Rep 10 @('gpu', 5, 100, 86, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 86, 99, 250, 'HWSLOW', 0, ''))) -Stop)
-    Assert ($a4b.Cause -ne 'PSU') '85°C 이상에서 켜진 감속은 파워로 보지 않음'
+    Assert-Eq $a4b.Cause 'THERMAL' '85°C 이상에서 이어진 감속은 파워가 아니라 과열'; Assert-Eq $a4b.Level 'warn' '이상 없음으로 사라지지 않음'
     $a5 = Read-BlackboxAnalysis (New-Bb2File 'p13f.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 83, 99, 250, 'SWTHERM', 0, ''))) -Stop)
     Assert-Eq $a5.Level 'ok' '한 번 온도 제한은 참고'
     $a5b = Read-BlackboxAnalysis (New-Bb2File 'p13f2.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 84, 99, 250, 'SWTHERM', 0, ''))) -Stop)
-    Assert-Eq $a5b.Cause 'THERMAL' '3초 이상 온도 제한은 과열 경고'
+    Assert-Eq $a5b.Cause 'THERMAL' '3번 이상 온도 제한은 과열 경고'; Assert ($a5b.Title -notmatch '이상 없음') "제목: $($a5b.Title)"
     $a6 = Read-BlackboxAnalysis (New-Bb2File 'p13g.csv' ((Rep 5 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + @(, @('cpu', 100, 98, 50, 1, 30, '', 0, 'LOGERR'))) -Stop)
     Assert-Eq $a6.Level 'warn' '기록 오류는 경고'; Assert-Eq $a6.Cause '' '원인 없음 (파워 아님)'
+    Assert ($a6.Title -match '일부 단계를 확인하지 못함') "제목: $($a6.Title)"
     $d = New-Scenario @{}; $d.Blackbox = @($a6); $dx = Get-Diagnosis -Data $d
     Assert (-not (@($dx.Causes) | Where-Object { $_.Key -eq 'PSU' })) '기록 오류로 파워 점수 없음'
     Assert (@($dx.Findings) | Where-Object { $_.Category -eq 'META' -and $_.Title -match '블랙박스' }) '원인 없는 안내로 표시'
     $old = $script:UiLang; $script:UiLang = 'en'
-    try { foreach ($x in $a1, $a2, $a4, $a6) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+    try { foreach ($x in $a1, $a2, $a3, $a4, $a4b, $a5b, $a6) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
 }
 It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 VRAM 시간 충족 아님 (JSON 으로 다시 읽어도)' {
     $an = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $false; Events = @{ GPUFAIL = 1 } }
@@ -2657,6 +2660,45 @@ It 'Windows 기록 범위: 7일 안에 지워지면 판단 보류, 오래전에 
         $he = New-HtmlReport -Data $d3 -Dx (Get-Diagnosis -Data $d3); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
         Assert ($he -match 'oldest record 2026-11-02 12:00 &#183; 60000 records &#183; 20/20 MB &#183; full') '영어 시스템 정보 줄'
     } finally { $script:UiLang = $old }
+}
+It '블랙박스: 85 °C 이상에서 이어진 하드웨어 감속은 과열 경고 — 통과·확인서·이전 실패 해결로 보지 않음 (GPU 상시 기록도 같은 규칙)' {
+    $base = (Rep 10 @('idle', 5, 98, 50, 1, 30, '', 0, '')) + (Rep 10 @('cpu', 100, 98, 60, 1, 30, '', 0, '')) + (Rep 10 @('ram', 30, 98, 50, 1, 30, '', 0, ''))
+    $okRun = Read-BlackboxAnalysis (New-Bb2File 'p13h0.csv' ($base + (Rep 60 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 60 @('full', 100, 98, 72, 99, 250, '', 0, '')) + (Rep 60 @('pulse', 100, 98, 72, 99, 250, '', 0, ''))) -Stop)
+    Assert ($okRun.Level -eq 'ok' -and $okRun.Title -match '전 단계 통과') "대조: 정상 6단계는 전 단계 통과 ($($okRun.Title))"
+    $hot = Read-BlackboxAnalysis (New-Bb2File 'p13h.csv' ($base + (Rep 60 @('gpu', 5, 100, 92, 99, 250, 'HWSLOW', 0, '')) + (Rep 60 @('full', 100, 98, 92, 99, 250, 'PWRCAP+HWSLOW', 0, '')) + (Rep 60 @('pulse', 100, 98, 91, 99, 250, 'HWSLOW', 0, ''))) -Stop)
+    Assert-Eq $hot.Level 'warn' '92 °C 하드웨어 감속이 이어지면 경고'; Assert-Eq $hot.Cause 'THERMAL' '과열 (파워 아님)'
+    Assert ($hot.Title -notmatch '전 단계 통과|이상 없음') "제목: $($hot.Title)"
+    $d = New-Scenario @{}; $d.Blackbox = @($hot)
+    Assert-Eq (Get-PassCertificateHtml $d) '' '통과 확인서 없음'
+    $bad = Read-BlackboxAnalysis (New-Bb2File 'p13h_bad.csv' (Rep 6 @('full', 100, 98, 80, 99, 300, '', 0, '')))
+    Assert-Eq $bad.Level 'bad' '대조: 갑자기 끊긴 기록'; $bad.End = '2026-11-13T10:00:00'
+    $d2 = New-Scenario @{}; $d2.Blackbox = @($bad, $hot); $dx = Get-Diagnosis -Data $d2
+    Assert (-not (@($dx.Findings) | Where-Object { $_.Title -match '이후 테스트 통과' })) '앞선 실패 기록이 해결로 바뀌지 않음'
+    Assert (@($dx.Causes) | Where-Object { $_.Key -eq 'THERMAL' }) '과열 원인 점수'
+    $d3 = New-Scenario @{}; $d3.Blackbox = @($bad, $okRun); $dx3 = Get-Diagnosis -Data $d3
+    Assert (@($dx3.Findings) | Where-Object { $_.Title -match '이후 테스트 통과' }) '대조: 정상 통과면 앞선 실패는 해결로 표시'
+    $sw = Read-BlackboxAnalysis (New-Bb2File 'p13h_sw.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 88, 99, 250, 'HWSLOW+SWTHERM', 0, ''))) -Stop)
+    Assert-Eq $sw.Cause 'THERMAL' 'HWSLOW+SWTHERM 3번 (한 줄은 한 번만 셈)'
+    $nv = Read-NvLogAnalysis (New-NvLogFile 'nv_hot_slow.csv' (Rep 3 @(86, 99, 200, '0x0000000000000008', 16)))
+    Assert-Eq $nv.Cause 'THERMAL' "GPU 상시 기록도 85 °C 이상 하드웨어 감속 3번은 과열: $($nv.Title)"; Assert-Eq $nv.Level 'warn' '경고'
+    $nv2 = Read-NvLogAnalysis (New-NvLogFile 'nv_hot_slow2.csv' (Rep 3 @(70, 99, 200, '0x0000000000000008', 16)))
+    Assert-Eq $nv2.Cause 'PSU' '대조: 낮은 온도의 순수 하드웨어 감속은 전원'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in $hot, $sw, $nv) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
+It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 전체 부하(CPU+GPU) 1시간도 충족 아님' {
+    $st = @(@{ Key = 'cpu'; Rows = 900 }, @{ Key = 'ram'; Rows = 600 }, @{ Key = 'gpu'; Rows = 900 }, @{ Key = 'full'; Rows = 3600 }, @{ Key = 'pulse'; Rows = 600 })
+    $an = [ordered]@{ Stages = $st; RamPasses = 4; VramPassed = $false; Events = @{ GPUFAIL = 1 } }
+    $row = @(Get-RecommendationCheck $an) | Where-Object { $_.Test -match '전체 부하' }
+    Assert (-not $row.Ok) 'GPU 미시험이면 전체 부하 미달'; Assert ($row.Got -match '70 분 · GPU 미시험') "표시: $($row.Got)"; Assert-Eq $row.Result '권장 미달' '판정'
+    Assert ((Get-RecommendationCheckText $an) -match '전체 부하') '완료 안내에도 미달로 표시'
+    $j = ConvertTo-Json -InputObject $an -Depth 5 | ConvertFrom-Json
+    Assert (-not (@(Get-RecommendationCheck $j) | Where-Object { $_.Test -match '전체 부하' }).Ok) 'JSON 으로 다시 읽어도 미달'
+    $an2 = [ordered]@{ Stages = $st; RamPasses = 4; VramPassed = $true; Events = @{ VRAMPASS = 1 } }
+    $r2 = @(Get-RecommendationCheck $an2) | Where-Object { $_.Test -match '전체 부하' }
+    Assert ($r2.Ok -and $r2.Got -notmatch '미시험') "대조: 정상이면 충족 ($($r2.Got))"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]' -and $e -match 'GPU not tested') "영어: $e" } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -2541,30 +2541,33 @@ It '블랙박스: 한 번 순간 신호·기록 오류로 과열·파워를 넘�
     Assert-Eq $a.Level 'ok' '한 번 클럭 하락은 이상 없음'; Assert (-not (@($a.Notes) -match '클럭').Count) '클럭 메모 없음'
     $a1 = Read-BlackboxAnalysis (New-Bb2File 'p13b.csv' (Rep 6 @('cpu', 100, 45, 60, 1, 30, '', 0, '')) -Stop)
     Assert-Eq $a1.Cause 'THERMAL' '지속 하락은 과열'; Assert-Eq $a1.Level 'warn' '경고'
-    Assert ($a1.Detail -match 'CPU 부하 중 클럭이 6초 동안 60% 아래 \(최저 45%\)') "문구: $($a1.Detail)"
+    Assert ($a1.Detail -match 'CPU 부하 중 측정 6번에서 클럭이 60% 아래 \(최저 45%\)') "문구(초가 아니라 측정 횟수): $($a1.Detail)"
+    Assert ($a1.Title -match '온도 제한·클럭 하락' -and $a1.Title -notmatch '이상 없음|전 단계 통과') "경고면 제목도 경고: $($a1.Title)"
     $a1b = Read-BlackboxAnalysis (New-Bb2File 'p13b2.csv' ((Rep 40 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
-    Assert-Eq $a1b.Level 'ok' '46초 중 6초(20% 미만)는 참고 안 함'
+    Assert-Eq $a1b.Level 'ok' '측정 46번 중 6번(20% 미만)은 참고 안 함'
     $a1c = Read-BlackboxAnalysis (New-Bb2File 'p13b3.csv' ((Rep 20 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
-    Assert-Eq $a1c.Cause 'THERMAL' '26초 중 6초(20% 이상, 5초 이상)는 과열'
+    Assert-Eq $a1c.Cause 'THERMAL' '측정 26번 중 6번(20% 이상, 5번 이상)은 과열'
     $a2 = Read-BlackboxAnalysis (New-Bb2File 'p13c.csv' ((Rep 20 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
     Assert-Eq $a2.Level 'ok' '한 번 감속은 이상 없음'; Assert ($a2.Detail -match '하드웨어 감속') '참고 메모는 남김'; Assert-Eq $a2.Cause '' '원인 없음'
     $a3 = Read-BlackboxAnalysis (New-Bb2File 'p13d.csv' (Rep 5 @('gpu', 5, 100, 88, 99, 250, 'HWSLOW+HWTHERM', 0, '')) -Stop)
     Assert-Eq $a3.Cause 'THERMAL' '과열과 함께 켜진 감속은 과열 (파워 아님)'; Assert-Eq $a3.Level 'warn' '경고'
+    Assert ($a3.Title -match '온도 제한' -and $a3.Title -notmatch '이상 없음|전 단계 통과') "제목: $($a3.Title)"
     $a4 = Read-BlackboxAnalysis (New-Bb2File 'p13e.csv' ((Rep 10 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
     Assert-Eq $a4.Cause 'PSU' '낮은 온도의 순수 감속 3번은 파워'; Assert-Eq $a4.Level 'warn' '경고'
     $a4b = Read-BlackboxAnalysis (New-Bb2File 'p13e2.csv' ((Rep 10 @('gpu', 5, 100, 86, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 86, 99, 250, 'HWSLOW', 0, ''))) -Stop)
-    Assert ($a4b.Cause -ne 'PSU') '85°C 이상에서 켜진 감속은 파워로 보지 않음'
+    Assert-Eq $a4b.Cause 'THERMAL' '85°C 이상에서 이어진 감속은 파워가 아니라 과열'; Assert-Eq $a4b.Level 'warn' '이상 없음으로 사라지지 않음'
     $a5 = Read-BlackboxAnalysis (New-Bb2File 'p13f.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 83, 99, 250, 'SWTHERM', 0, ''))) -Stop)
     Assert-Eq $a5.Level 'ok' '한 번 온도 제한은 참고'
     $a5b = Read-BlackboxAnalysis (New-Bb2File 'p13f2.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 84, 99, 250, 'SWTHERM', 0, ''))) -Stop)
-    Assert-Eq $a5b.Cause 'THERMAL' '3초 이상 온도 제한은 과열 경고'
+    Assert-Eq $a5b.Cause 'THERMAL' '3번 이상 온도 제한은 과열 경고'; Assert ($a5b.Title -notmatch '이상 없음') "제목: $($a5b.Title)"
     $a6 = Read-BlackboxAnalysis (New-Bb2File 'p13g.csv' ((Rep 5 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + @(, @('cpu', 100, 98, 50, 1, 30, '', 0, 'LOGERR'))) -Stop)
     Assert-Eq $a6.Level 'warn' '기록 오류는 경고'; Assert-Eq $a6.Cause '' '원인 없음 (파워 아님)'
+    Assert ($a6.Title -match '일부 단계를 확인하지 못함') "제목: $($a6.Title)"
     $d = New-Scenario @{}; $d.Blackbox = @($a6); $dx = Get-Diagnosis -Data $d
     Assert (-not (@($dx.Causes) | Where-Object { $_.Key -eq 'PSU' })) '기록 오류로 파워 점수 없음'
     Assert (@($dx.Findings) | Where-Object { $_.Category -eq 'META' -and $_.Title -match '블랙박스' }) '원인 없는 안내로 표시'
     $old = $script:UiLang; $script:UiLang = 'en'
-    try { foreach ($x in $a1, $a2, $a4, $a6) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+    try { foreach ($x in $a1, $a2, $a3, $a4, $a4b, $a5b, $a6) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
 }
 It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 VRAM 시간 충족 아님 (JSON 으로 다시 읽어도)' {
     $an = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $false; Events = @{ GPUFAIL = 1 } }
@@ -2631,7 +2634,7 @@ It 'Windows 기록 범위: 실제로 남은 기간 계산 (지워짐·설치 뒤
     $c4 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 90); Records = 9000; SizeMB = 8; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 5); Channel = 'Setup' }, [ordered]@{ T = (T 40); Channel = 'System' }) }))
     Assert-Eq $c4.CoveredDays 30 '오래된 기록이 충분하면 요청 기간 전체 (다른 로그·기간 밖 지움은 무시)'; Assert-Eq $c4.Reason '' '이유 없음'
     $c5 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 60); SizeMB = 8; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 2); Channel = 'Application' }) }))
-    Assert (($c5.Reason -eq 'cleared') -and $c5.CoveredDays -eq 2) 'Application 기록을 지운 것도 셈'
+    Assert (($c5.Reason -eq '') -and $c5.CoveredDays -eq 30 -and $c5.AppClearT -and -not $c5.ClearT) 'Application 기록만 지운 것은 System 기록 범위를 줄이지 않음 (따로 표시)'
     $c6 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 0.2); SizeMB = 0.1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 0.2); Channel = 'System' }) }))
     Assert-Eq $c6.CoveredDays 0 '하루 미만'
     $j = RoundTrip (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 900; SizeMB = 1.1; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }))
@@ -2660,8 +2663,8 @@ It 'Windows 기록 범위: 7일 안에 지워지면 판단 보류, 오래전에 
     Assert ($h -match 'Windows 기록 범위' -and $h -match '가장 오래된 기록 2026-11-02 12:00 &#183; 기록 60000 건 &#183; 20/20 MB &#183; 가득 참') '시스템 정보 줄'
     $d4 = New-Scenario @{}; $d4.Meta.EventQueries = @([ordered]@{ Log = 'System'; Provider = 'disk'; Ids = '7,11,51,153'; Status = 'denied'; Count = 0; Capped = $false }, [ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true })
     $dx4 = Get-Diagnosis -Data $d4
-    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 Windows 기록을 읽지 못함 (1 건)' -and $_.Detail -match 'System/disk: 권한 없음' }) '읽기 실패 안내'
-    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (1 종류)' -and $_.Detail -match 'WHEA-Logger: 최근 500 건까지' }) '상한 안내'
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 Windows 기록을 읽지 못함 (1 건)' -and $_.Detail -match 'System/disk \(ID 7,11,51,153\): 권한 없음' }) '읽기 실패 안내'
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (1 종류)' -and $_.Detail -match 'WHEA-Logger \(ID 17\): 최근 500 건까지' }) '상한 안내'
     Assert-Eq $dx4.Grade '양호' '안내만 (감점 없음)'
     $old = $script:UiLang; $script:UiLang = 'en'
     try {
@@ -2756,6 +2759,9 @@ It 'BitLocker: 상태 해석 (WMI·탐색기 속성), 복구 키는 있는지만
     Assert-Eq (& $c 'wmi' 1 1 $true $null).Protection 'on' '보호 켜짐'; Assert-Eq (& $c 'wmi' 1 1 $true $null).RecoveryPassword $true '복구 키 있음'
     Assert-Eq (& $c 'wmi' 0 1 $null $null).Protection 'suspended' '암호화됐는데 보호 꺼짐 = 일시 중단'
     Assert-Eq (& $c 'wmi' 0 0 $null $null).Protection 'off' '암호화 안 됨'
+    # 보호 0 + 암호화 진행 중·일시 중지: TPM 보호기가 이미 걸려 있으면 BIOS 작업 때 복구 화면이 뜸 → 켜짐 (탐색기 값 3 '암호화 중'과 같게)
+    Assert-Eq (& $c 'wmi' 0 2 $null $null).Protection 'on' '암호화 진행 중 → 켜짐'; Assert-Eq (& $c 'wmi' 0 4 $null $null).Protection 'on' '암호화 일시 중지 → 켜짐'
+    Assert-Eq (& $c 'wmi' 0 3 $null $null).Protection 'off' '해독 중 → 꺼짐'; Assert-Eq (& $c 'shell' $null $null $null 3).Protection 'on' '탐색기 3 (암호화 중)'
     Assert-Eq (& $c 'wmi' 2 1 $null $null).Protection 'unknown' '알 수 없음'
     Assert-Eq (& $c 'wmi' '[N/A]' 'x' 'yes' $null).Protection 'unknown' '이상한 값'; Assert ($null -eq (& $c 'wmi' 1 1 'yes' $null).RecoveryPassword) '참/거짓이 아니면 모름'
     Assert-Eq (& $c 'shell' $null $null $null 1).Protection 'on' '탐색기 1'; Assert ($null -eq (& $c 'shell' $null $null $true 1).RecoveryPassword) '탐색기로는 복구 키를 모름'
@@ -2763,12 +2769,14 @@ It 'BitLocker: 상태 해석 (WMI·탐색기 속성), 복구 키는 있는지만
     Assert-Eq (& $c 'shell' $null $null $null 0).Protection 'unknown' '탐색기 0'; Assert-Eq (& $c '' $null $null $null $null).Protection 'unknown' '읽지 못함'
     try {
         function Get-CimInstance { param($Namespace, $ClassName, $Filter, $ErrorAction) $script:CimFilter = $Filter; if ($script:FakeEnc -eq 'none') { throw 'Access denied' }; return [pscustomobject]@{ DriveLetter = 'C:'; ProtectionStatus = 1; ConversionStatus = 1 } }
-        function Invoke-CimMethod { param($InputObject, $MethodName, $Arguments, $ErrorAction) $script:CimArgs = $Arguments; return [pscustomobject]@{ ReturnValue = 0; VolumeKeyProtectorID = $(if ($script:FakeEnc -eq 'nokey') { @() } else { @('{11111111-2222-3333-4444-555555555555}') }) } }
+        function Invoke-CimMethod { param($InputObject, $MethodName, $Arguments, $ErrorAction) $script:CimArgs = $Arguments; if ($script:FakeEnc -eq 'methodfail') { throw 'GetKeyProtectors failed' }; return [pscustomobject]@{ ReturnValue = 0; VolumeKeyProtectorID = $(if ($script:FakeEnc -eq 'nokey') { @() } else { @('{11111111-2222-3333-4444-555555555555}') }) } }
         $script:FakeEnc = 'key'; $e = Get-SystemEncryption
         Assert-Eq $e.Source 'wmi' 'WMI'; Assert-Eq $e.Protection 'on' '켜짐'; Assert-Eq $e.RecoveryPassword $true '복구 키 있음'
         Assert ($script:CimFilter -match "^DriveLetter='[A-Za-z]:'$") "시스템 드라이브만 ($script:CimFilter)"; Assert-Eq ([int]$script:CimArgs.KeyProtectorType) 3 '숫자 암호 보호기만 셈'
         Assert ((ConvertTo-Json -InputObject $e -Depth 4) -notmatch '11111111') '보호기 ID 는 저장하지 않음'
         $script:FakeEnc = 'nokey'; Assert-Eq (Get-SystemEncryption).RecoveryPassword $false '복구 키 없음'
+        $script:FakeEnc = 'methodfail'; $em = Get-SystemEncryption; Assert ($em.Source -eq 'wmi' -and $em.Protection -eq 'on' -and $null -eq $em.RecoveryPassword) '보호기를 못 읽으면 복구 키는 모름'
+        Assert-Eq (Get-EncryptionText $em $true) '켜짐 (복구 키 확인 못 함)' '관리자로 실행했으면 관리자 권한 필요라고 하지 않음'
         $script:FakeEnc = 'none'; $e2 = Get-SystemEncryption; Assert ($e2.Source -in '', 'shell') "WMI 실패 → 탐색기 또는 모름 ($($e2.Source))"
     } finally { Remove-Item function:Get-CimInstance, function:Invoke-CimMethod -ErrorAction SilentlyContinue; $script:FakeEnc = $null }
     $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
@@ -2785,34 +2793,56 @@ It 'BitLocker: 켜져 있으면 BIOS 작업 전 복구 키 안내 (감점·등�
     Assert ($f2.Count -eq 1 -and $f2[0].Level -eq 'warn' -and $f2[0].Penalty -eq 0) '복구 키 없음 → 주의 (감점 없음)'
     Assert ($f2[0].Detail -match "manage-bde -protectors -add C: -RecoveryPassword") '만드는 방법'
     Assert-Eq $dx2.Grade '양호' '감점 없음 → 양호'; Assert-Eq $dx2.Health $dx1.Health '점수 같음'; Assert-Eq (Get-ResultExitCode $dx2) 0 '종료 코드 0'
-    $d3 = & $on $null 'shell'; $f3 = @(@((Get-Diagnosis -Data $d3).Findings) | Where-Object { $_.Title -match '^BitLocker' })
+    $d3 = & $on $null 'shell'; $d3.Meta.IsAdmin = $false; $f3 = @(@((Get-Diagnosis -Data $d3).Findings) | Where-Object { $_.Title -match '^BitLocker' })
     Assert ($f3[0].Level -eq 'info' -and $f3[0].Detail -match '관리자 권한 없이') '탐색기로 확인하면 참고'
+    # 관리자로 실행했는데 WMI 나 보호기 읽기가 실패 → '관리자 권한 없이' 라고 하지 않음
+    $f4 = @(foreach ($s4 in 'shell', 'wmi') { $d4 = & $on $null $s4; @((Get-Diagnosis -Data $d4).Findings) | Where-Object { $_.Title -match '^BitLocker' } })
+    Assert ($f4.Count -eq 2) "관리자 실패 두 경우 ($($f4.Count))"
+    foreach ($x4 in $f4) { Assert ($x4.Level -eq 'info' -and $x4.Detail -notmatch '관리자 권한 없이' -and $x4.Detail -match '\(복구 키가 있는지는 확인하지 못함\)') $x4.Detail }
+    $f1d = @(@($dx1.Findings) | Where-Object { $_.Title -match '^BitLocker' })[0].Detail; Assert ($f1d -notmatch '확인하지 못함') '복구 키를 확인했으면 덧붙이지 않음'
     foreach ($p in 'off', 'unknown') { $d = New-Scenario @{}; $d.Encryption = [ordered]@{ Source = 'wmi'; Protection = $p }; Assert (-not (@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match 'BitLocker' })) "$p → 안내 없음" }
     $ds = New-Scenario @{}; $ds.Encryption = [ordered]@{ Source = 'wmi'; Protection = 'suspended'; RecoveryPassword = $true }
     Assert (@((Get-Diagnosis -Data $ds).Findings) | Where-Object { $_.Title -eq 'BitLocker 일시 중단 상태' -and $_.Level -eq 'info' }) '일시 중단 → 참고'
     Assert (-not (@((Get-Diagnosis -Data (New-Scenario @{})).Findings) | Where-Object { $_.Title -match 'BitLocker' })) '예전 JSON → 안내 없음'
     # 보고서 배너(해결 순서 위)·시스템 정보 줄·상담용 요약
     $h2 = New-HtmlReport -Data $d2 -Dx $dx2
-    Assert ($h2 -match "<h2>가장 의심되는 원인</h2>\s*<p class='note'>BitLocker 켜짐: BIOS 업데이트") '배너는 해결 순서 위'
+    Assert ($h2 -match "<h2>가장 의심되는 원인</h2>\s*<p class='note'>BitLocker 켜짐 (·|&#183;) 복구 키 없음: BIOS 업데이트" -and $h2 -match '교체 전에 복구 키를 만들어 백업하세요') '복구 키가 없으면 배너도 만들어 백업 (· 는 HTML 에서 &#183;)'
+    Assert ($h2 -notmatch '48자리 복구 키를 먼저 확인') '없는 복구 키를 확인하라고 하지 않음'
     Assert ($h2 -match '<tr><td>BitLocker</td><td>켜짐 \(복구 키 없음\)</td></tr>') '시스템 정보 줄'
-    Assert ((Get-SummaryText $d2 $dx2) -match 'BitLocker 켜짐: BIOS') '요약에 한 줄'
+    $s2 = Get-SummaryText $d2 $dx2; Assert ($s2 -match 'BitLocker 켜짐 · 복구 키 없음: BIOS' -and $s2 -notmatch '48자리 복구 키를 먼저 확인') '요약에 한 줄 (복구 키 없음)'
+    $h1 = New-HtmlReport -Data $d1 -Dx $dx1
+    Assert ($h1 -match "<h2>가장 의심되는 원인</h2>\s*<p class='note'>BitLocker 켜짐: BIOS 업데이트") '복구 키 있음 → 확인 배너는 해결 순서 위'
+    Assert ($h1 -notmatch "class='next'" -and ([regex]::Matches($h1, "<p class='note'>(\S+ )?BitLocker 켜짐: BIOS")).Count -eq 1) '지금 할 일이 없으면 머리말에는 없음'
+    # '지금 할 일'(첫 단계가 BIOS 초기화일 수 있음)이 머리말에 나오면 바로 아래에 BitLocker 한 줄, 요약에서도 그 앞에
+    $dv = New-Scenario $scenarios['VRAM 불량: Xid 48/63 + TDR 블루스크린'].Data; $dv.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+    $dxv = Get-Diagnosis -Data $dv; $hv = New-HtmlReport -Data $dv -Dx $dxv
+    Assert ($hv -match "<p class='next'>[^\n]*</p>\s*<p class='note'>\S+ BitLocker 켜짐: BIOS 업데이트") '머리말: 지금 할 일 바로 아래'
+    Assert-Eq ([regex]::Matches($hv, "<p class='note'>(\S+ )?BitLocker 켜짐: BIOS")).Count 2 '머리말 + 해결 순서 위'
+    $sv = Get-SummaryText $dv $dxv; $iB = $sv.IndexOf('BitLocker 켜짐: BIOS'); $iN = $sv.IndexOf('지금 할 일:')
+    Assert ($iB -ge 0 -and $iN -gt $iB) "요약: BitLocker 줄이 지금 할 일 앞 ($iB, $iN)"
     $doff = New-Scenario @{}; $doff.Encryption = [ordered]@{ Source = 'wmi'; Protection = 'off' }; $hoff = New-HtmlReport -Data $doff -Dx (Get-Diagnosis -Data $doff)
     Assert ($hoff -notmatch "class='note'>BitLocker" -and $hoff -match '<tr><td>BitLocker</td><td>꺼짐</td></tr>') '꺼짐이면 배너 없음'
     $hold = New-HtmlReport -Data (New-Scenario @{}) -Dx (Get-Diagnosis -Data (New-Scenario @{})); Assert ($hold -notmatch 'BitLocker') '예전 JSON 은 줄 없음'
     Assert-Eq (Get-EncryptionText ([ordered]@{ Source = ''; Protection = 'unknown' }) $false) '알 수 없음 (관리자 권한 필요)' '관리자 아님'
     Assert-Eq (Get-EncryptionText ([ordered]@{ Source = ''; Protection = 'unknown' }) $true) '알 수 없음' '관리자'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'shell'; Protection = 'on'; RecoveryPassword = $null }) $false) '켜짐 (복구 키 확인은 관리자 권한 필요)' '관리자 아님 → 관리자 권한 필요'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'shell'; Protection = 'on'; RecoveryPassword = $null }) $true) '켜짐 (복구 키 확인 못 함)' '관리자인데 탐색기로만 읽음'
+    Assert-Eq (Get-EncryptionText ([ordered]@{ Source = 'wmi'; Protection = 'on'; Conversion = 2; RecoveryPassword = $true }) $true) '켜짐 (복구 키 있음) · 암호화 진행 중' '암호화 진행 중 표시'
     # 기록이 지워진 PC 에서도 BitLocker 안내(설정 안내)는 판단 보류를 막지 않음
     $dc = & $on $false; $dc.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
     Assert-Eq (Get-Diagnosis -Data $dc).Grade '판단 보류 (Windows 기록이 지워짐)' 'META 안내는 판단 보류를 막지 않음'
     $j = RoundTrip $d2; Assert (@((Get-Diagnosis -Data $j).Findings) | Where-Object { $_.Title -match '^BitLocker 복구 키' }) 'JSON 으로 다시 읽어도'
     $old = $script:UiLang; $script:UiLang = 'en'
     try {
-        foreach ($x in @($f1[0], $f2[0], $f3[0])) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        foreach ($x in @($f1[0], $f2[0], $f3[0]) + $f4) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" }
         Assert-Eq (Tr $f2[0].Title) 'No BitLocker recovery password - create and back up a recovery key before any BIOS work' '영어 제목'
         Assert ((Tr $f2[0].Detail) -match "Create one from an administrator command prompt with 'manage-bde -protectors -add C: -RecoveryPassword'") (Tr $f2[0].Detail)
-        foreach ($t in '켜짐 (복구 키 있음)', '켜짐 (복구 키 없음)', '켜짐 (복구 키 확인은 관리자 권한 필요)', '일시 중단', '꺼짐', '알 수 없음 (관리자 권한 필요)', '알 수 없음', (Get-EncryptionBanner $d2)) { $e = Tr $t; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        foreach ($t in '켜짐 (복구 키 있음)', '켜짐 (복구 키 없음)', '켜짐 (복구 키 확인은 관리자 권한 필요)', '켜짐 (복구 키 확인 못 함)', '켜짐 (복구 키 있음) · 암호화 진행 중', '켜짐 (복구 키 없음) · 암호화 진행 중', '일시 중단', '꺼짐', '알 수 없음 (관리자 권한 필요)', '알 수 없음', (Get-EncryptionBanner $d1), (Get-EncryptionBanner $d2)) { $e = Tr $t; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+        Assert-Eq (Tr (Get-EncryptionBanner $d2)) 'BitLocker is on with no recovery key: create and back up a recovery key before BIOS updates, CMOS resets or board replacement' '영어 배너 (복구 키 없음)'
         $he = New-HtmlReport -Data $d2 -Dx (Get-Diagnosis -Data $d2); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
-        Assert ($he -match 'BitLocker is on: confirm the 48-digit recovery key') '영어 배너'
+        Assert ($he -match 'BitLocker is on with no recovery key: create and back up') '영어 배너'
+        $hve = New-HtmlReport -Data $dv -Dx $dxv; $kov = @([regex]::Matches($hve, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $kov.Count 0 "영어 보고서 (머리말 BitLocker): $($kov -join ' | ')"
+        Assert ($hve -match "<p class='note'>\S+ BitLocker is on: confirm the 48-digit recovery key") '영어 머리말 줄'
     } finally { $script:UiLang = $old }
 }
 It '번역 표: 정규식 치환값($1)은 작은따옴표 안에만 (큰따옴표면 표를 만들 때 빈 값이 됨)' {
@@ -2824,7 +2854,173 @@ It '번역 표: 정규식 치환값($1)은 작은따옴표 안에만 (큰따옴�
     $bad = @($en.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.VariablePath.UserPath -match '^\d+$' }, $true) | ForEach-Object { $_.Parent.Extent.Text })
     Assert-Eq $bad.Count 0 "큰따옴표 안 치환값: $($bad -join ' | ')"
     $old = $script:UiLang; $script:UiLang = 'en'
-    try { Assert ((Tr "관리자 명령 프롬프트에서 'manage-bde -protectors -add D: -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다).") -match "-add D: -RecoveryPassword") '드라이브 문자 유지' } finally { $script:UiLang = $old }
+    try {
+        $td = Tr "관리자 명령 프롬프트에서 'manage-bde -protectors -add D: -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다)."
+        Assert ($td -match "Create one from an administrator command prompt with 'manage-bde -protectors -add D: -RecoveryPassword'" -and $td -notmatch '[가-힣]') "드라이브 문자 유지 (영어로 번역됨): $td"
+    } finally { $script:UiLang = $old }
+}
+It '블랙박스: 85 °C 이상에서 이어진 하드웨어 감속은 과열 경고 — 통과·확인서·이전 실패 해결로 보지 않음 (GPU 상시 기록도 같은 규칙)' {
+    $base = (Rep 10 @('idle', 5, 98, 50, 1, 30, '', 0, '')) + (Rep 10 @('cpu', 100, 98, 60, 1, 30, '', 0, '')) + (Rep 10 @('ram', 30, 98, 50, 1, 30, '', 0, ''))
+    $okRun = Read-BlackboxAnalysis (New-Bb2File 'p13h0.csv' ($base + (Rep 60 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 60 @('full', 100, 98, 72, 99, 250, '', 0, '')) + (Rep 60 @('pulse', 100, 98, 72, 99, 250, '', 0, ''))) -Stop)
+    Assert ($okRun.Level -eq 'ok' -and $okRun.Title -match '전 단계 통과') "대조: 정상 6단계는 전 단계 통과 ($($okRun.Title))"
+    $hot = Read-BlackboxAnalysis (New-Bb2File 'p13h.csv' ($base + (Rep 60 @('gpu', 5, 100, 92, 99, 250, 'HWSLOW', 0, '')) + (Rep 60 @('full', 100, 98, 92, 99, 250, 'PWRCAP+HWSLOW', 0, '')) + (Rep 60 @('pulse', 100, 98, 91, 99, 250, 'HWSLOW', 0, ''))) -Stop)
+    Assert-Eq $hot.Level 'warn' '92 °C 하드웨어 감속이 이어지면 경고'; Assert-Eq $hot.Cause 'THERMAL' '과열 (파워 아님)'
+    Assert ($hot.Title -notmatch '전 단계 통과|이상 없음') "제목: $($hot.Title)"
+    $d = New-Scenario @{}; $d.Blackbox = @($hot)
+    Assert-Eq (Get-PassCertificateHtml $d) '' '통과 확인서 없음'
+    $bad = Read-BlackboxAnalysis (New-Bb2File 'p13h_bad.csv' (Rep 6 @('full', 100, 98, 80, 99, 300, '', 0, '')))
+    Assert-Eq $bad.Level 'bad' '대조: 갑자기 끊긴 기록'; $bad.End = '2026-11-13T10:00:00'
+    $d2 = New-Scenario @{}; $d2.Blackbox = @($bad, $hot); $dx = Get-Diagnosis -Data $d2
+    Assert (-not (@($dx.Findings) | Where-Object { $_.Title -match '이후 테스트 통과' })) '앞선 실패 기록이 해결로 바뀌지 않음'
+    Assert (@($dx.Causes) | Where-Object { $_.Key -eq 'THERMAL' }) '과열 원인 점수'
+    $d3 = New-Scenario @{}; $d3.Blackbox = @($bad, $okRun); $dx3 = Get-Diagnosis -Data $d3
+    Assert (@($dx3.Findings) | Where-Object { $_.Title -match '이후 테스트 통과' }) '대조: 정상 통과면 앞선 실패는 해결로 표시'
+    $sw = Read-BlackboxAnalysis (New-Bb2File 'p13h_sw.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 88, 99, 250, 'HWSLOW+SWTHERM', 0, ''))) -Stop)
+    Assert-Eq $sw.Cause 'THERMAL' 'HWSLOW+SWTHERM 3번 (한 줄은 한 번만 셈)'
+    $nv = Read-NvLogAnalysis (New-NvLogFile 'nv_hot_slow.csv' (Rep 3 @(86, 99, 200, '0x0000000000000008', 16)))
+    Assert-Eq $nv.Cause 'THERMAL' "GPU 상시 기록도 85 °C 이상 하드웨어 감속 3번은 과열: $($nv.Title)"; Assert-Eq $nv.Level 'warn' '경고'
+    $nv2 = Read-NvLogAnalysis (New-NvLogFile 'nv_hot_slow2.csv' (Rep 3 @(70, 99, 200, '0x0000000000000008', 16)))
+    Assert-Eq $nv2.Cause 'PSU' '대조: 낮은 온도의 순수 하드웨어 감속은 전원'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in $hot, $sw, $nv) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
+It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 전체 부하(CPU+GPU) 1시간도 충족 아님' {
+    $st = @(@{ Key = 'cpu'; Rows = 900 }, @{ Key = 'ram'; Rows = 600 }, @{ Key = 'gpu'; Rows = 900 }, @{ Key = 'full'; Rows = 3600 }, @{ Key = 'pulse'; Rows = 600 })
+    $an = [ordered]@{ Stages = $st; RamPasses = 4; VramPassed = $false; Events = @{ GPUFAIL = 1 } }
+    $row = @(Get-RecommendationCheck $an) | Where-Object { $_.Test -match '전체 부하' }
+    Assert (-not $row.Ok) 'GPU 미시험이면 전체 부하 미달'; Assert ($row.Got -match '70 분 · GPU 미시험') "표시: $($row.Got)"; Assert-Eq $row.Result '권장 미달' '판정'
+    Assert ((Get-RecommendationCheckText $an) -match '전체 부하') '완료 안내에도 미달로 표시'
+    $j = ConvertTo-Json -InputObject $an -Depth 5 | ConvertFrom-Json
+    Assert (-not (@(Get-RecommendationCheck $j) | Where-Object { $_.Test -match '전체 부하' }).Ok) 'JSON 으로 다시 읽어도 미달'
+    $an2 = [ordered]@{ Stages = $st; RamPasses = 4; VramPassed = $true; Events = @{ VRAMPASS = 1 } }
+    $r2 = @(Get-RecommendationCheck $an2) | Where-Object { $_.Test -match '전체 부하' }
+    Assert ($r2.Ok -and $r2.Got -notmatch '미시험') "대조: 정상이면 충족 ($($r2.Got))"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]' -and $e -match 'GPU not tested') "영어: $e" } finally { $script:UiLang = $old }
+}
+It 'Windows 기록 범위 (검토 반영): Application 만 지움은 안내만, 작은 경고가 있어도·짧은 기간에도 판단 보류, WHEA 질의 구분, 지난 검사 비교·추세, 정밀 검사 추천 (영어)' {
+    # 1) Application 만 지움: 꺼짐·블루스크린·WHEA 는 System 기록에 그대로 → 판단 보류 아님, 안내만
+    $da = New-Scenario @{}; $da.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 90); Records = 9000; SizeMB = 12; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'Application' }) }
+    $dxa = Get-Diagnosis -Data $da
+    Assert-Eq $dxa.Grade '양호' 'Application 만 지움 → 양호'; Assert-Eq (Get-ResultExitCode $dxa) 0 '종료 코드 0'
+    Assert (-not (@($dxa.Findings) | Where-Object { $_.Title -match '^Windows 기록이 최근' })) 'System 기록 범위 경고 없음'
+    $fa = @(@($dxa.Findings) | Where-Object { $_.Title -match '^프로그램 기록\(Application\)이 .+ 에 지워짐$' })
+    Assert ($fa.Count -eq 1 -and $fa[0].Level -eq 'info' -and $fa[0].Penalty -eq 0 -and $fa[0].Detail -match 'LiveKernelEvent') '프로그램 기록 지움 안내'
+    Assert (@($dxa.Findings) | Where-Object { $_.Category -eq 'OK' -and $_.Title -eq '최근 30 일간 심각한 문제 기록 없음' }) '문제 없음 카드 (요청 기간 전체)'
+    $db = New-Scenario @{}; $db.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 5); Channel = 'Application' }, [ordered]@{ T = (T 2); Channel = 'System' }) }
+    Assert (-not (@((Get-Diagnosis -Data $db).Findings) | Where-Object { $_.Title -match '^프로그램 기록' })) 'System 기록 범위가 더 짧으면 Application 안내는 따로 안 함'
+    # 2) 지운 PC 에 작은 경고(덤프 꺼짐)가 있어도 판단 보류 — 기록을 지우는 정리 프로그램이 함께 끄는 경우가 많음
+    $dc = New-Scenario @{}; $dc.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }; $dc.System.CrashDump = 0
+    $dxc = Get-Diagnosis -Data $dc
+    Assert (@($dxc.Findings) | Where-Object { $_.Title -match '덤프' -and $_.Level -eq 'warn' }) '대조: 덤프 꺼짐 경고가 있음'
+    Assert-Eq $dxc.Grade '판단 보류 (Windows 기록이 지워짐)' '작은 경고가 있어도 판단 보류'; Assert-Eq (Get-ResultExitCode $dxc) 1 '종료 코드 1'
+    # 3) 짧은 기간(-Days 1·2)에서도 기간 안에 지웠으면 판단 보류
+    $dd = New-Scenario @{}; $dd.Meta.Days = 1; $dd.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 0.1); Records = 50; SizeMB = 0.1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 0.1); Channel = 'System' }) }
+    $dxd = Get-Diagnosis -Data $dd
+    Assert-Eq $dxd.Grade '판단 보류 (Windows 기록이 지워짐)' '-Days 1, 2시간 전에 지움 → 판단 보류'
+    Assert (@($dxd.Findings) | Where-Object { $_.Level -eq 'warn' -and $_.Title -eq 'Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 (요청 1 일)' }) '짧은 기간에도 경고'
+    $de = New-Scenario @{}; $de.Meta.Days = 2; $de.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 1.5) }; Clears = @([ordered]@{ T = (T 1.5); Channel = 'System' }) }
+    Assert-Eq (Get-Diagnosis -Data $de).Grade '판단 보류 (Windows 기록이 지워짐)' '-Days 2, 36시간 전에 지움 → 판단 보류'
+    $dk = New-Scenario @{}; $dk.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 8) }; Clears = @([ordered]@{ T = (T 8); Channel = 'System' }) }
+    $dxk = Get-Diagnosis -Data $dk; Assert-Eq $dxk.Grade '양호' '대조: 8일 전에 지움 → 양호 (안내만)'
+    Assert (@($dxk.Findings) | Where-Object { $_.Level -eq 'info' -and $_.Title -match '최근 8 일 분량만' }) '대조: 안내'
+    # 4) WHEA 17 과 '17 제외' 질의를 이름으로 구분
+    $df = New-Scenario @{}; $df.Meta.EventQueries = @([ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true }, [ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '!17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true })
+    $cap = @(@((Get-Diagnosis -Data $df).Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (2 종류)' })
+    Assert ($cap.Count -eq 1 -and $cap[0].Detail -match 'WHEA-Logger \(ID 17\): 최근 500 건까지' -and $cap[0].Detail -match 'WHEA-Logger \(ID 17 제외\): 최근 500 건까지') "WHEA 질의 구분: $($cap[0].Detail)"
+    $oldS = $script:EventQueryStats
+    try {
+        function Get-WinEvent { param($LogName, $FilterXPath, $FilterHashtable, $MaxEvents, $ErrorAction) return @() }
+        $script:EventQueryStats = [System.Collections.Generic.List[object]]::new()
+        $null = Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) 500 (New-EventXPath 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) @(17))
+        $null = Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30))
+        $qs = @($script:EventQueryStats.ToArray()); Assert-Eq $qs[0].Ids '!17' 'XPath 로 뺀 ID 를 기록'; Assert-Eq $qs[1].Ids '17' 'ID 17 질의'
+    } finally { $script:EventQueryStats = $oldS; Remove-Item function:Get-WinEvent -ErrorAction SilentlyContinue }
+    # 5) 지난 검사 뒤에 기록이 지워졌으면 '새 문제 없음 ✓' 이라고 하지 않음
+    $hist = @([ordered]@{ Created = (T 10); Computer = 'TESTPC'; Health = 55 })
+    $dg = New-Scenario @{}; $dg.Meta.Computer = 'TESTPC'; $dg.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 300; SizeMB = 0.5; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }
+    $dxg = Get-Diagnosis -Data $dg; Add-Comparison $dg $dxg $hist
+    Assert ($dxg.Previous -and $dxg.Previous.NewTotal -eq 0 -and $dxg.Previous.Gap) '기록 공백 표시'
+    $hg = New-HtmlReport -Data $dg -Dx $dxg
+    Assert ($hg -notmatch '새로 생긴 문제 없음' -and $hg -match '55점\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음' -and $hg -match 'Windows 기록이 2026-11-11 12:00 부터만 남아 있어') '보고서: 비교할 수 없음'
+    $sg = Get-SummaryText $dg $dxg; Assert ($sg -match '이후 기록 일부가 남아 있지 않아 비교할 수 없음' -and $sg -notmatch '이후 새 문제 없음') '요약: 비교할 수 없음'
+    $dg2 = New-Scenario @{}; $dg2.Meta.Computer = 'TESTPC'; $dg2.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 20); Records = 3000; SizeMB = 3; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 20); Channel = 'System' }) }
+    $dxg2 = Get-Diagnosis -Data $dg2; Add-Comparison $dg2 $dxg2 $hist
+    Assert ($dxg2.Previous.NewTotal -eq 0 -and -not $dxg2.Previous.Gap -and (New-HtmlReport -Data $dg2 -Dx $dxg2) -match '새로 생긴 문제 없음') '대조: 지난 검사보다 먼저 지웠으면 그대로 비교'
+    $dg3 = New-Scenario @{}; $dg3.Meta.Computer = 'TESTPC'; $dxg3 = Get-Diagnosis -Data $dg3; Add-Comparison $dg3 $dxg3 $hist
+    Assert ($dxg3.Previous.NewTotal -eq 0 -and -not $dxg3.Previous.Gap) '대조: 예전 JSON(기록 범위 없음)은 그대로'
+    # 6) 추세: 기록이 없는 기간을 '그 전 0 건' 으로 세지 않음
+    $sd = @(2, 4, 6 | ForEach-Object { [ordered]@{ T = (T $_); Code = ''; PowerButton = $false } })
+    $dt = New-Scenario @{}; $dt.Shutdowns = $sd; $dt.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 9); Records = 900; SizeMB = 1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 9); Channel = 'System' }) }
+    Assert ($null -eq (Get-ProblemTrend $dt)) '그 전 기록이 2일뿐이면 추세 없음'
+    Assert (-not (@((Get-Diagnosis -Data $dt).Findings) | Where-Object { $_.Title -match '최근 들어 문제가 잦아짐' })) '잦아짐 안내 없음'
+    $dt2 = New-Scenario @{}; $dt2.Shutdowns = $sd; $tr2 = Get-ProblemTrend $dt2
+    Assert ($tr2.Rising -and $tr2.EarlierDays -eq 23) '대조: 기록이 다 있으면 그 전 23일과 비교'
+    $dt3 = New-Scenario @{}; $dt3.Shutdowns = $sd; $dt3.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 20) }; Clears = @([ordered]@{ T = (T 20); Channel = 'System' }) }
+    Assert-Eq (Get-ProblemTrend $dt3).EarlierDays 13 '남은 기간만 그 전으로 (20-7=13일)'
+    # 7) 판단 보류(기록 지워짐)면 블랙박스 정밀 검사 추천
+    Assert-Eq (Get-RecommendedTool $dxc) 'auto' '판단 보류 → 정밀 검사 원클릭 추천'
+    Assert ((Get-SummaryText $dc $dxc) -match '다음 정밀 검사 추천') '요약에 추천 줄'
+    Assert-Eq (Get-RecommendedTool $dxa) '' '대조: 양호면 추천 없음'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($dxa, $dxc, $dxd)) { foreach ($fi in @($x.Findings)) { $e = Tr "$($fi.Title) $($fi.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        $e = Tr $cap[0].Detail; Assert ($e -notmatch '[가-힣]' -and $e -match 'WHEA-Logger \(excluding ID 17\)') "영어: $e"
+        $he = New-HtmlReport -Data $dg -Dx $dxg; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+        Assert ($he -match 'Cannot compare with the last scan') '영어 비교 줄'
+        $se = Get-SummaryText $dg $dxg; Assert ($se -notmatch '[가-힣]' -and $se -match 'Cannot compare with the last scan') "영어 요약: $se"
+    } finally { $script:UiLang = $old }
+}
+It 'RAM 검사 v2 (검토 반영): 멈춤이 늦어져도 다시 시작한 검사를 옛 실행이 덮어쓰지 않음, 새 기록은 지난 오류·반복을 넘겨받지 않음' {
+    Initialize-RamTest
+    try {
+        Start-RamTest -MB 256 -Threads 1
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-RamTestState).RegionMB -le 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        Assert ((Get-RamTestState).RegionMB -gt 0) '첫 검사 시작'
+        # Stop() 의 Join(15초)이 시간 초과된 경우 흉내: 멈춤 신호와 Running=false 만 — 옛 실행은 아직 살아 있음
+        [PCCheckRamTest]::StopFlag = $true; [PCCheckRamTest]::Running = $false
+        Start-RamTest -MB 256 -Threads 1
+        Start-Sleep -Milliseconds 1500   # 옛 실행이 블록 경계에서 끝나고 finally 를 지나갈 시간
+        Assert ((Get-RamTestState).Running) '옛 실행이 끝나도 새 검사는 Running'
+        $sw.Restart(); while ((Get-RamTestState).RegionMB -le 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        $p1 = (Get-RamTestState).Progress; Start-Sleep -Milliseconds 800; $s = Get-RamTestState
+        Assert ($s.Running -and $s.RegionMB -eq 256 -and $s.Progress -gt $p1) "새 검사가 계속 진행 ($p1 → $($s.Progress), 영역 $($s.RegionMB))"
+        # 검사 중에는 초기화하지 않음
+        [PCCheckRamTest]::ResetCounters(); Assert ((Get-RamTestState).RegionMB -eq 256) '검사 중에는 초기화 안 함'
+        Stop-RamTest
+        # 지난 검사의 오류가 남은 채로 새 기록을 시작하면 0 부터
+        [PCCheckRamTest]::InjectMask = 0x10; [PCCheckRamTest]::InjectIndex = 1000
+        Start-RamTest -MB 128 -Threads 1
+        $sw.Restart(); while ((Get-RamTestState).Errors -lt 1 -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+        Stop-RamTest
+        Assert ((Get-RamTestState).Errors -ge 1) '대조: 멈춘 뒤에도 지난 오류 수는 남아 있음 (화면 표시용)'
+        $job = Start-Blackbox -Dir (Join-Path $OutDir ('bbr_' + [guid]::NewGuid().ToString('N'))) -IntervalSec 0.2 -NoEvents
+        try {
+            $s2 = Get-RamTestState
+            Assert ($s2.Errors -eq 0 -and $s2.Passes -eq 0 -and $s2.RegionMB -eq 0 -and @($s2.Samples).Count -eq 0 -and -not $s2.FailMask) "새 기록 시작 → 지난 오류·반복 초기화 (오류 $($s2.Errors))"
+        } finally { Stop-Blackbox $job }
+    } finally { [PCCheckRamTest]::InjectIndex = -1; Stop-RamTest }
+}
+It '블랙박스 (RAM 검사 v2 검토 반영): 오류 21억 건이 넘어도 RAM 판정, 직접 설정 RAM 검사만 돌던 중 꺼짐은 RAM 쪽으로' {
+    # 칸: Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,RamRegionMB,RamThreads,Event
+    $mk = { param($t, $stage, $cpu, $cs, $gs, $rt, $re) (@((Format-T $t), $stage, $cpu, 100, 60, 40, 45, 3, 20, 300, 500, '', $cs, $gs, $rt, $re, '', 8192, 8, '') -join ',') }
+    $wr = { param($name, $rows) $p = Join-Path $OutDir $name; [IO.File]::WriteAllLines($p, [string[]](@('# PCCheck blackbox,v2,TEST,2026-11-14T10:00:00,2.12.0', $script:BlackboxCols) + @($rows))); $p }
+    $t0 = Get-Date '2026-11-14T10:00:00'
+    $stop = (@((Format-T $t0.AddSeconds(200))) + @('') * ($script:BlackboxCols.Split(',').Count - 2) + @('STOP')) -join ','
+    # 1) 오류 수가 Int32 를 넘어도 분석이 실패하지 않음 (불량 모듈은 몇 분 만에 넘음)
+    $big = Read-BlackboxAnalysis (& $wr 'p7big.csv' (@(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'ram' 98 0 0 1 $(if ($_ -gt 30) { 3000000000 } else { 0 }) }) + @($stop)))
+    Assert ($big.RamErrors -eq 3000000000) "오류 수 그대로 ($($big.RamErrors))"
+    Assert ($big.Level -eq 'bad' -and $big.Cause -eq 'RAM' -and $big.Title -match 'RAM 검사에서 오류 3000000000 건') "RAM 판정 유지 ($($big.Title))"
+    Assert ((Get-BlackboxDoneText (& $wr 'p7big2.csv' (@(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'ram' 98 0 0 1 5100000000 }) + @($stop)))) -match '결과: 블랙박스: RAM 검사에서 오류 5100000000 건') '완료 안내에도 판정'
+    # 2) 직접 설정에서 RAM 검사만 돌던 중 꺼짐 (모든 코어를 써서 CPU 98%) → RAM 쪽 (파워 단정 아님)
+    $man = Read-BlackboxAnalysis (& $wr 'p7man.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 98 0 0 1 0 }))
+    Assert ($man.Abrupt -and $man.Cause -eq 'RAM' -and $man.Title -match 'RAM 검사 중 꺼짐') "RAM 검사만 → RAM ($($man.Cause) $($man.Title))"
+    $manC = Read-BlackboxAnalysis (& $wr 'p7man2.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 98 1 0 1 0 }))
+    Assert ($manC.Cause -eq 'PSU' -and $manC.Title -match '고부하') "대조: CPU 부하도 걸려 있으면 파워 ($($manC.Title))"
+    $manI = Read-BlackboxAnalysis (& $wr 'p7man3.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 5 0 0 0 0 }))
+    Assert ($manI.Title -match '낮은 부하') "대조: 아무 부하 없으면 낮은 부하 ($($manI.Title))"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in @($big, $man)) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
 }
 It 'Intel 13·14세대 마이크로코드: 레지스트리 리비전(8바이트·4바이트·DWORD)·CPU 서명(ProcessorId·Identifier) 해석' {
     Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0))) 0x12B '8바이트: 뒤 4바이트 (0x12B)'

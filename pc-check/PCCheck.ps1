@@ -751,7 +751,8 @@ function Invoke-Collect {
             $ev += Get-EventsSafe 'System' @(129, 153) 'stornvme' $since
             $ev += Get-EventsSafe 'System' @(129) 'storahci' $since
             $letters = Get-DriveLetterDiskMap   # Ntfs 오류의 드라이브 문자(C:) → 디스크 번호
-            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = (Resolve-EventDiskNumber @($_.Properties | ForEach-Object { $_.Value }) $tx $letters); Msg = (Get-FirstLine $tx) } })
+            $extNums = @(Get-ExternalDiskNumbers $letters)   # 지금 USB·SD·MMC 인 디스크 (Windows 디스크 제외) — 이 번호의 오류만 외장(Ext)으로
+            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; $dn = Resolve-EventDiskNumber @($_.Properties | ForEach-Object { $_.Value }) $tx $letters; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = $dn; Ext = [bool]($null -ne $dn -and $extNums -contains $dn); Msg = (Get-FirstLine $tx) } })
             $D.Disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
                 $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
                 [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님)
@@ -925,21 +926,21 @@ function Merge-GpuEvents($Events) {
     return $out
 }
 function Get-EventDiskNumber([string]$Text) {
-    # 디스크 이벤트의 디스크 번호: 장치 경로 '\Device\Harddisk2\DR2'(언어와 무관) → 'Disk 3 (PDO …)'(disk 153·154) → 한국어 '디스크 3' 순서
+    # 디스크 이벤트의 디스크 번호: 장치 경로 '\Device\Harddisk2\DR2'(언어와 무관) → disk 153·154 의 'Disk 3 (PDO …)'·'디스크 3(PDO …)' 순서
+    #  (그냥 'Disk 2'·'디스크 2' 는 번호로 읽지 않음 — Ntfs 설명의 파일 경로 '…\Backup Disk 2' 등을 디스크 번호로 오인하지 않게)
     if ($Text -match 'Harddisk(\d+)') { return [int]$Matches[1] }
-    if ($Text -match '\bDisk\s+(\d+)\b') { return [int]$Matches[1] }
-    if ($Text -match '디스크\s*(\d+)\b') { return [int]$Matches[1] }
+    if ($Text -match '\bDisk\s+(\d+)\s*\(PDO') { return [int]$Matches[1] }
+    if ($Text -match '디스크\s*(\d+)\s*\(PDO') { return [int]$Matches[1] }
     return $null
 }
 function Resolve-EventDiskNumber($Props, [string]$Text, $LetterMap) {
-    # 이벤트의 디스크 번호 (순수 함수): 속성(장치 경로)과 본문에서, 없으면 Ntfs 의 드라이브 문자(C:) → 디스크 번호 표에서. 모르면 $null
+    # 이벤트의 디스크 번호 (순수 함수): Ntfs 의 드라이브 문자 속성(C:) → 디스크 번호 표, 없으면 속성(장치 경로)과 본문에서. 모르면 $null
     $pv = @(@($Props) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-    $n = Get-EventDiskNumber ("$($pv -join ' ') $Text")
-    if ($null -eq $n -and $LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Count) {
+    if ($LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Count) {
         $dl = @($pv | Where-Object { $_ -match '^[A-Za-z]:\\?$' } | Select-Object -First 1)
-        if ($dl.Count) { $k = $dl[0].Substring(0, 2).ToUpperInvariant(); if ($LetterMap.Contains($k)) { $n = [int]$LetterMap[$k] } }
+        if ($dl.Count) { $k = $dl[0].Substring(0, 2).ToUpperInvariant(); if ($LetterMap.Contains($k)) { return [int]$LetterMap[$k] } }
     }
-    return $n
+    return (Get-EventDiskNumber ("$($pv -join ' ') $Text"))
 }
 function Get-DriveLetterDiskMap {
     # 드라이브 문자 → 디스크 번호 ('C:' → 0). 읽기만, 실패하면(일부 RAID 드라이버) 빈 표 — 지금처럼 번호 모름으로
@@ -947,10 +948,21 @@ function Get-DriveLetterDiskMap {
     try { Get-Partition -ErrorAction Stop | Where-Object { "$($_.DriveLetter)" -match '^[A-Za-z]$' } | ForEach-Object { $map["$($_.DriveLetter):".ToUpperInvariant()] = [int]$_.DiskNumber } } catch {}
     return $map
 }
-function Get-ExternalDiskNumbers {
+function Get-ExternalDiskNumbers($LetterMap = $null) {
     # USB·SD·MMC 디스크 번호 (블랙박스 기록용 USB 자체의 재시도 오류를 PC 디스크 오류로 세지 않게). 읽기만, 실패하면 빈 목록
+    #  저가 노트북은 시스템 디스크가 eMMC(SD·MMC 로 보임) — 그 밖의 내부 디스크가 하나도 없으면 빼지 않고(보고서 Split-DiskEvents 와 같게),
+    #  Windows 가 있는 디스크(시스템 드라이브)는 어떤 경우에도 빼지 않음
     $nums = @()
-    try { $nums = @(Get-Disk -ErrorAction Stop | Where-Object { (Format-DiskBus $_.BusType) -match '(?i)^(USB|SD|MMC)$' } | ForEach-Object { [int]$_.Number }) } catch {}
+    try {
+        $all = @(Get-Disk -ErrorAction Stop)
+        $ext = @($all | Where-Object { (Format-DiskBus $_.BusType) -match '(?i)^(USB|SD|MMC)$' })
+        if ($ext.Count -and $ext.Count -lt $all.Count) {
+            if ($null -eq $LetterMap) { $LetterMap = Get-DriveLetterDiskMap }
+            $sd = "$env:SystemDrive".ToUpperInvariant(); $sys = $null
+            if ($sd -match '^[A-Z]:$' -and $LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Contains($sd)) { $sys = [int]$LetterMap[$sd] }
+            $nums = @($ext | ForEach-Object { [int]$_.Number } | Where-Object { $_ -ne $sys })
+        }
+    } catch {}
     return [int[]]$nums
 }
 function Test-SkipLiveDiskEvent($Num, $SkipDisks) {
@@ -958,27 +970,43 @@ function Test-SkipLiveDiskEvent($Num, $SkipDisks) {
     if ($null -eq $Num -or "$Num" -notmatch '^\d+$') { return $false }
     return (@($SkipDisks) -contains [int]$Num)
 }
-function Get-InpageStatus([string]$Code, $Params) {
-    # 0x7A·0x77 (메모리 내용을 디스크에서 다시 읽지 못함) 의 입출력 상태 — WinDbg !analyze 처럼 불량 섹터·케이블·연결 끊김을 구분 (힌트만, 점수 없음)
+function Get-InpageKey([string]$Code, $Params) {
+    # 0x7A·0x77 (메모리 내용을 디스크에서 다시 읽지 못함) 의 입출력 상태 (순수 함수): badsector·cable·gone·missing·resource, 모르면 ''
     if ($Code -notin '0x7a', '0x77') { return '' }
     foreach ($p in @(@($Params) | Select-Object -First 2)) {
         switch (ConvertTo-NtStatus $p) {
-            { $_ -in [uint32]3221225628, [uint32]3221225834 } { return '디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체' }   # 0xC000009C·0xC000016A
-            ([uint32]3221225861) { return '입출력 장치 오류 — SATA 케이블·포트·컨트롤러' }   # 0xC0000185
-            ([uint32]3221225629) { return '디스크 연결 끊김 — 케이블·전원' }   # 0xC000009D
-            ([uint32]3221225486) { return '장치 없음 (디스크가 사라짐) — 연결·전원' }   # 0xC000000E
-            ([uint32]3221225626) { return '메모리 자원 부족 (디스크 고장 아님)' }   # 0xC000009A
+            { $_ -in [uint32]3221225628, [uint32]3221225834 } { return 'badsector' }   # 0xC000009C·0xC000016A
+            ([uint32]3221225861) { return 'cable' }   # 0xC0000185
+            ([uint32]3221225629) { return 'gone' }   # 0xC000009D
+            ([uint32]3221225486) { return 'missing' }   # 0xC000000E
+            ([uint32]3221225626) { return 'resource' }   # 0xC000009A
         }
+    }
+    return ''
+}
+function Get-InpageStatus([string]$Code, $Params) {
+    # 0x7A·0x77 의 입출력 상태 해석 — WinDbg !analyze 처럼 불량 섹터·케이블·연결 끊김을 구분 (블루스크린 표의 힌트, 자원 부족은 디스크 점수에서도 뺌)
+    switch (Get-InpageKey $Code $Params) {
+        'badsector' { return '디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체' }
+        'cable' { return '입출력 장치 오류 — SATA 케이블·포트·컨트롤러' }
+        'gone' { return '디스크 연결 끊김 — 케이블·전원' }
+        'missing' { return '장치 없음 (디스크가 사라짐) — 연결·전원' }
+        'resource' { return '메모리 자원 부족 (디스크 고장 아님)' }
     }
     return ''
 }
 function Split-DiskEvents($Data) {
     # USB·SD 카드(리더) 디스크의 오류는 PC 내부 디스크 문제와 따로 셈 (빈 카드 리더·불량 USB 메모리 때문에 오판하지 않도록)
-    # 내부 디스크 번호 목록. 이벤트의 디스크 번호가 여기 없으면(USB·빈 카드 리더는 목록에 없는 경우가 많음) 외부 장치로 봄
+    # 새 기록: 수집 때 USB·SD·MMC 디스크로 확인한 번호(Ext)만 외장 — 지금 목록에 없는 내부 디스크(저장소 공간·사라진 디스크)의 오류를 외장으로 넘기지 않음
+    # 예전 기록(Ext 없음): 내부 디스크 번호 목록에 없으면(USB·빈 카드 리더는 목록에 없는 경우가 많음) 외부 장치로 봄
     $inner = @{}
     foreach ($d in @(Get-Arr (Get-Prop $Data 'Disks'))) { if ((Format-DiskBus (Get-Prop $d 'Bus')) -notmatch '(?i)^(USB|SD|MMC)$' -and "$(Get-Prop $d 'DeviceId')" -ne '') { $inner["$(Get-Prop $d 'DeviceId')"] = 1 } }
     $int = @(); $usb = @()
-    foreach ($e in @(Get-Arr (Get-Prop $Data 'DiskEvents'))) { $n = Get-Prop $e 'DiskNum'; if ($null -ne $n -and $inner.Count -and -not $inner.ContainsKey("$n")) { $usb += $e } else { $int += $e } }
+    foreach ($e in @(Get-Arr (Get-Prop $Data 'DiskEvents'))) {
+        $x = Get-Prop $e 'Ext'
+        if ($null -ne $x) { if ([bool]$x) { $usb += $e } else { $int += $e }; continue }
+        $n = Get-Prop $e 'DiskNum'; if ($null -ne $n -and $inner.Count -and -not $inner.ContainsKey("$n")) { $usb += $e } else { $int += $e }
+    }
     return [pscustomobject]@{ Internal = $int; External = $usb }
 }
 function Format-DiskBus($v) {
@@ -1196,12 +1224,12 @@ function Get-Diagnosis {
 
     # ---- 1) 블루스크린 코드 모으기 (이벤트 + 덤프, 같은 사건은 중복 제거)
     $crashes = New-Object System.Collections.ArrayList
-    foreach ($b in $bugEv) { $c = Format-BugCode (Get-Prop $b 'Code'); [void]$crashes.Add(@{ T = (ConvertTo-Date (Get-Prop $b 'T')); Code = $c }) }
+    foreach ($b in $bugEv) { $c = Format-BugCode (Get-Prop $b 'Code'); [void]$crashes.Add(@{ T = (ConvertTo-Date (Get-Prop $b 'T')); Code = $c; Params = @(Get-Arr (Get-Prop $b 'Params')) }) }
     foreach ($d in $dumps) {
-        $t = ConvertTo-Date (Get-Prop $d 'T'); $c = Format-BugCode (Get-Prop $d 'Code')
+        $t = ConvertTo-Date (Get-Prop $d 'T'); $c = Format-BugCode (Get-Prop $d 'Code'); $dp = @(Get-Arr (Get-Prop $d 'Params'))
         $dup = $false
-        foreach ($x in $crashes) { if ($x.T -and $t -and [math]::Abs(($x.T - $t).TotalMinutes) -lt 30) { $dup = $true; if (-not $x.Code) { $x.Code = $c }; break } }
-        if (-not $dup) { [void]$crashes.Add(@{ T = $t; Code = $c }) }
+        foreach ($x in $crashes) { if ($x.T -and $t -and [math]::Abs(($x.T - $t).TotalMinutes) -lt 30) { $dup = $true; if (-not $x.Code) { $x.Code = $c }; if (-not @($x.Params).Count) { $x.Params = $dp }; break } }
+        if (-not $dup) { [void]$crashes.Add(@{ T = $t; Code = $c; Params = $dp }) }
     }
     $powerLoss = @(); $bsod41 = @()
     foreach ($s in $shut) {
@@ -1246,7 +1274,12 @@ function Get-Diagnosis {
             $bi = Get-BugInfo $k
             $parts += "$k $($bi.N) $($codeCount[$k])회"
             $mult = [math]::Min(3, $codeCount[$k])
-            foreach ($wk in $bi.W.Keys) { & $add $wk ($bi.W[$wk] * $mult) $(if ($bi.W[$wk] -ge 8) { "블루스크린 $k ($($bi.N))" } else { '' }) }
+            # 0x7A·0x77 인데 입출력 상태가 메모리 자원 부족(0xC000009A)이면 디스크 고장이 아님 — 그 블루스크린은 디스크 점수에서 뺌 (블루스크린 표의 해석과 같게)
+            $nRes = $(if ($k -in '0x7A', '0x77') { @($crashes | Where-Object { $_.Code -eq $k -and (Get-InpageKey $k $_.Params) -eq 'resource' }).Count } else { 0 })
+            foreach ($wk in $bi.W.Keys) {
+                $m2 = $(if ($wk -eq 'DISK' -and $nRes) { [math]::Min(3, [math]::Max(0, $codeCount[$k] - $nRes)) } else { $mult })
+                if ($m2 -gt 0) { & $add $wk ($bi.W[$wk] * $m2) $(if ($bi.W[$wk] -ge 8) { "블루스크린 $k ($($bi.N))" } else { '' }) }
+            }
         }
         if ($codeCount.Count -ge 3 -and $crashes.Count -ge 3) {
             & $add 'RAM' 12 '블루스크린 코드가 매번 다름 (RAM 불량의 전형적 특징)'
@@ -1447,9 +1480,11 @@ function Get-Diagnosis {
         & $add 'DISK' 40 '디스크가 스스로 고장을 예측함 (SMART)'
         & $find 'bad' 'DISK' '디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업' "드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 ($($pred.Count) 건). 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요." 20
     }
-    if ($diskEv.Count) {
-        & $add 'DISK' ([math]::Min(30, 3 * $diskEv.Count)) "디스크 오류 기록 $($diskEv.Count) 건"
-        & $find $(if ($diskEv.Count -ge 5) { 'bad' } else { 'warn' }) 'DISK' "디스크 오류 기록 $($diskEv.Count) 건" '디스크/컨트롤러 오류는 멈춤·블루스크린의 원인이 됩니다. 케이블·펌웨어·SMART 를 확인하세요.' ([math]::Min(20, 3 * $diskEv.Count))
+    #  (Windows 는 고장 예측(52)을 부팅마다 다시 기록 — 위 SMART 안내로만 세고 아래 입출력 오류 수에는 넣지 않음)
+    $ioEv = @($diskEv | Where-Object { -not ([string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52) })
+    if ($ioEv.Count) {
+        & $add 'DISK' ([math]::Min(30, 3 * $ioEv.Count)) "디스크 오류 기록 $($ioEv.Count) 건"
+        & $find $(if ($ioEv.Count -ge 5) { 'bad' } else { 'warn' }) 'DISK' "디스크 오류 기록 $($ioEv.Count) 건" '디스크/컨트롤러 오류는 멈춤·블루스크린의 원인이 됩니다. 케이블·펌웨어·SMART 를 확인하세요.' ([math]::Min(20, 3 * $ioEv.Count))
     }
 
     # ---- 10) 온도
@@ -3174,7 +3209,7 @@ function Start-Blackbox {
     $path = Join-Path $Dir ("PCCheck_blackbox_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
     $sync = [hashtable]::Synchronized(@{ Stop = $false; Path = $path; Rows = 0; Last = $null; Stage = ''; CpuStress = $false; GpuStress = $false; Error = $null; Done = $false; Events = 0; GpuLog = ''; GpuSeen = ''; Pending = ''; Warn = '' })
     # 기록용 USB·카드 리더 자체의 오류를 PC 디스크 오류로 세지 않도록 외장 디스크 번호·드라이브 문자 표를 한 번만 (실패하면 비움 — 지금처럼)
-    if (-not $NoEvents) { $sync.SkipDisks = Get-ExternalDiskNumbers; $sync.LetterMap = Get-DriveLetterDiskMap }
+    if (-not $NoEvents) { $sync.LetterMap = Get-DriveLetterDiskMap; $sync.SkipDisks = Get-ExternalDiskNumbers $sync.LetterMap }
     if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::ResetCounters() }   # 지난 RAM 검사의 오류·반복 수가 이 기록에 넘어오지 않게 (검사 중이면 그대로)
     Write-DurableLine $path ("# PCCheck blackbox,v2,{0},{1},{2}" -f $pcName, (Format-T (Get-Date)), $script:AppVersion)
     Write-DurableLine $path $script:BlackboxCols

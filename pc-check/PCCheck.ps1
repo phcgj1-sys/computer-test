@@ -246,11 +246,92 @@ function New-EmptyData {
         GpuEvents = @(); Whea = @(); DiskEvents = @(); Disks = @(); MemDiag = @()
         DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @(); NvLogs = @()
         LogCoverage = $null   # 실제로 남아 있는 Windows 기록 기간 (System·Application 가장 오래된 기록·크기·지워진 시각)
+        Encryption = $null    # 시스템 드라이브 BitLocker 상태 (BIOS·메인보드 작업 전 복구 키 안내용)
 
         Errors = @()
     }
 }
 
+function ConvertTo-EncryptionInfo([string]$Source, $ProtectionStatus, $ConversionStatus, $RecoveryPassword, $ShellValue, [string]$Drive = 'C:') {
+    # BitLocker 상태 → on(보호 켜짐)·suspended(일시 중단)·off·unknown (순수 함수)
+    $prot = 'unknown'; $conv = $null
+    if ($Source -eq 'wmi') {
+        # Win32_EncryptableVolume: ProtectionStatus 0 꺼짐·1 켜짐·2 알 수 없음, ConversionStatus 0 해독됨·1 암호화됨·2 암호화 중·3 해독 중·4 암호화 일시 중지·5 해독 일시 중지
+        $ps = Get-Num $ProtectionStatus; $cs = Get-Num $ConversionStatus; if ($null -ne $cs) { $conv = [int]$cs }
+        if ($ps -eq 1) { $prot = 'on' }
+        elseif ($ps -eq 0) { $prot = $(if ($cs -in 1, 2, 4) { 'suspended' } else { 'off' }) }   # 암호화돼 있는데 보호가 꺼짐 = 일시 중단 (장치 암호화 '활성화 대기' 포함)
+    } elseif ($Source -eq 'shell') {
+        # 탐색기 속성 System.Volume.BitLockerProtection (공식 문서가 없는 값 — 경고가 아닌 안내에만): 1 켜짐 · 3 암호화 중 · 6 켜짐(잠김) · 5 일시 중단 · 2 꺼짐
+        $sv = Get-Num $ShellValue
+        if ($sv -in 1, 3, 6) { $prot = 'on' } elseif ($sv -eq 5) { $prot = 'suspended' } elseif ($sv -eq 2) { $prot = 'off' }
+    }
+    $rp = $(if ($Source -eq 'wmi' -and $RecoveryPassword -is [bool]) { $RecoveryPassword } else { $null })
+    return [ordered]@{ Source = $Source; Drive = $Drive; Protection = $prot; Conversion = $conv; RecoveryPassword = $rp }
+}
+function Get-SystemEncryption {
+    # 시스템 드라이브 BitLocker 상태 (읽기 전용 — 복구 키 값·보호기 ID 는 읽지도 저장하지도 않고, 설정도 바꾸지 않음)
+    $drv = [string]$env:SystemDrive; if ($drv -notmatch '^[A-Za-z]:$') { $drv = 'C:' }
+    try {
+        $v = @(Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$drv'" -ErrorAction Stop) | Select-Object -First 1
+        if ($v) {
+            $rp = $null
+            try {
+                # 숫자 암호(48자리 복구 키) 보호기가 있는지만 셈 (KeyProtectorType 3)
+                $k = Invoke-CimMethod -InputObject $v -MethodName GetKeyProtectors -Arguments @{ KeyProtectorType = [uint32]3 } -ErrorAction Stop
+                if ($k.ReturnValue -eq 0) { $rp = (@($k.VolumeKeyProtectorID | Where-Object { $_ }).Count -gt 0) }
+            } catch {}
+            return (ConvertTo-EncryptionInfo 'wmi' $v.ProtectionStatus $v.ConversionStatus $rp -Drive $drv)
+        }
+    } catch {}
+    try {
+        # 관리자 권한이 없으면 WMI 를 못 읽음 → 탐색기 속성 (복구 키가 있는지는 모름)
+        $sh = New-Object -ComObject Shell.Application
+        $val = $sh.NameSpace("$drv\").Self.ExtendedProperty('System.Volume.BitLockerProtection')
+        if ($null -ne $val) { return (ConvertTo-EncryptionInfo 'shell' -ShellValue $val -Drive $drv) }
+    } catch {}
+    return (ConvertTo-EncryptionInfo '' -Drive $drv)
+}
+function Get-EncryptionCaution($Enc) {
+    # BIOS 업데이트·CMOS 초기화·메인보드 교체 안내가 나오는 프로그램이므로, BitLocker 가 켜져 있으면 복구 키부터 (안내만 — 감점·등급 영향 없음)
+    if ($null -eq $Enc -or $Enc -is [string]) { return $null }
+    $p = [string](Get-Prop $Enc 'Protection'); $rp = Get-Prop $Enc 'RecoveryPassword'; $src = [string](Get-Prop $Enc 'Source')
+    $drv = [string](Get-Prop $Enc 'Drive'); if ($drv -notmatch '^[A-Za-z]:$') { $drv = 'C:' }
+    $why = 'BIOS 업데이트·설정 초기화(CMOS)·메인보드나 CPU 교체 뒤에는 복구 키를 묻는 화면이 뜰 수 있고, 키가 없으면 데이터를 잃습니다.'
+    if ($p -eq 'on') {
+        if ($src -eq 'wmi' -and $rp -is [bool] -and -not $rp) {
+            return [ordered]@{ Level = 'warn'; Title = 'BitLocker 복구 키(숫자 암호) 없음 — BIOS 작업 전에 복구 키를 만들어 백업하세요'
+                Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다. $why 관리자 명령 프롬프트에서 'manage-bde -protectors -add $drv -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다)." }
+        }
+        return [ordered]@{ Level = 'info'; Title = 'BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요'
+            Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있습니다. $why 복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.$(if ($src -ne 'wmi') { ' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)' })" }
+    }
+    if ($p -eq 'suspended') {
+        return [ordered]@{ Level = 'info'; Title = 'BitLocker 일시 중단 상태'
+            Detail = '드라이브는 암호화돼 있지만 보호가 잠시 꺼져 있어 지금은 BIOS 작업으로 복구 화면이 뜨지 않습니다. 보호가 다시 켜지면(재부팅·Microsoft 계정 로그인 뒤) 같은 주의가 필요하니 복구 키를 미리 확인해 두세요.' }
+    }
+    return $null
+}
+function Get-EncryptionBanner($Data) {
+    # 보고서 '가장 의심되는 원인'(해결 순서에 BIOS·메인보드 작업이 나옴) 위와 상담용 요약의 한 줄
+    $e = Get-Prop $Data 'Encryption'; if ($null -eq $e -or $e -is [string]) { return '' }
+    if ([string](Get-Prop $e 'Protection') -ne 'on') { return '' }
+    return 'BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요'
+}
+function Get-EncryptionText($Enc, $IsAdmin) {
+    # 보고서 '시스템 정보'의 BitLocker 줄 (예전 JSON 은 줄 없음)
+    if ($null -eq $Enc -or $Enc -is [string]) { return '' }
+    $rp = Get-Prop $Enc 'RecoveryPassword'
+    switch ([string](Get-Prop $Enc 'Protection')) {
+        'on' {
+            if ($rp -is [bool]) { if ($rp) { return '켜짐 (복구 키 있음)' } else { return '켜짐 (복구 키 없음)' } }
+            return '켜짐 (복구 키 확인은 관리자 권한 필요)'
+        }
+        'suspended' { return '일시 중단' }
+        'off' { return '꺼짐' }
+    }
+    if ($IsAdmin -eq $false) { return '알 수 없음 (관리자 권한 필요)' }
+    return '알 수 없음'
+}
 function Get-EventQueryStatus($ErrorRecord) {
     # Get-WinEvent 실패 이유 (순수 함수): none 기록 없음(정상) · missing 로그·공급자 없음(정상, 예: AMD PC 의 nvlddmkm) · denied 권한 없음 · error 그 밖
     if ($null -eq $ErrorRecord) { return 'ok' }
@@ -587,6 +668,7 @@ function Invoke-Collect {
                 [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님)
             })
             $D.DiskRead = Measure-SystemDiskRead
+            $D.Encryption = Get-SystemEncryption   # BitLocker (읽기 전용)
         } }
         @{ Name = '메모리 진단 결과';        Run = {
             $D.MemDiag = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-MemoryDiagnostics-Results' } -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object {
@@ -1327,6 +1409,8 @@ function Get-Diagnosis {
     $errs = @(Get-Arr (Get-Prop $Data 'Errors'))
     if (-not (Get-Prop $meta 'IsAdmin')) { & $find 'info' 'META' '관리자 권한 없이 실행됨' '일부 기록(덤프 파일 등)을 읽지 못했을 수 있습니다. 원클릭검사.bat 으로 실행하세요.' 0 }
     if ($errs.Count) { & $find 'info' 'META' "일부 항목 수집 실패 $($errs.Count) 건" (($errs | ForEach-Object { "$(Get-Prop $_ 'Step'): $(Get-Prop $_ 'Msg')" }) -join ' / ') 0 }
+    # ---- BitLocker: BIOS·메인보드 작업 전에 복구 키 (안내만, 감점 없음)
+    if ($enc = Get-EncryptionCaution (Get-Prop $Data 'Encryption')) { & $find $enc.Level 'META' $enc.Title $enc.Detail 0 }
     # ---- Windows 기록 범위 (이벤트 뷰어·신뢰성 모니터처럼 실제로 남은 기간) — 지워졌거나 덮어써졌으면 읽은 만큼만 말함
     $cov = Get-LogCoverage $Data; $covClear = $false
     if ($cov -and $cov.CoveredDays -lt $cov.Requested - 1) {
@@ -1395,7 +1479,8 @@ function Get-Diagnosis {
     # 노하드 + 블랙박스 기록 없음 + 문제 기록 없음: 기록이 지워져 '깨끗해 보일' 뿐이므로 양호라고 하지 않음
     if ($grade -eq '양호' -and $diskless -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (노하드: 블랙박스 기록 필요)' }
     # 최근 7일 안에 기록이 지워짐 + 다른 문제 없음 + 블랙박스 기록 없음: 기록이 없어 깨끗해 보일 뿐이므로 양호라고 하지 않음
-    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count -and -not @($findings | Where-Object { $_.Level -in 'bad', 'warn' -and $_.Title -notmatch '^Windows 기록이 최근' }).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
+    # 설정 안내(META: BitLocker·덤프 꺼짐 등)는 하드웨어 근거가 아니므로 판단 보류를 막지 않음
+    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count -and -not @($findings | Where-Object { $_.Level -in 'bad', 'warn' -and $_.Category -ne 'META' }).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
     $order = @{ bad = 0; warn = 1; info = 2; ok = 3 }
     $sorted = @($findings | Sort-Object @{ e = { $order[$_.Level] } }, @{ e = { - $_.Penalty } })
     if (@($sorted | Where-Object { $_.Level -in 'bad', 'warn' }).Count -eq 0) {
@@ -1587,6 +1672,7 @@ function Get-SummaryText($Data, $Dx) {
     [void]$L.Add("기록: 갑자기꺼짐 $($c.PowerLoss) · 블루스크린 $($c.Bsod) · 그래픽오류 $($c.Gpu) · WHEA $($c.Whea) · 디스크 $($c.Disk)")
     $top = @($Dx.Causes) | Select-Object -First 1
     if ($top -and $top.Score -ge 30) { [void]$L.Add("지금 할 일: $(@($top.Steps)[0])") }
+    if ($ebn = Get-EncryptionBanner $Data) { [void]$L.Add($ebn) }
     # 노하드는 Windows 기록이 비어 있으므로 블랙박스 판정과 지난 검사 대비 결과를 함께 적음
     $bb = @(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1
     if ($bb -and (Get-Prop $bb 'Title')) { [void]$L.Add("블랙박스(최근): $(Get-Prop $bb 'Title')") }
@@ -1742,6 +1828,7 @@ $(Get-PassCertificateHtml $Data)
 $(if (($parts = @(Get-PartsSummary $Data)).Count) { "<h2>부품 요약</h2><div class='card'><table class='kv'>" + (($parts | ForEach-Object { "<tr><td>$(HtmlEnc $_[0])</td><td>$(HtmlEnc $_[1])</td></tr>" }) -join '') + '</table></div>' })
 $cmpHtml
 <h2>가장 의심되는 원인</h2>
+$(if ($ebn = Get-EncryptionBanner $Data) { "<p class='note'>$(HtmlEnc $ebn)</p>" })
 $causeHtml
 <p class="sub">점수는 기록된 증거의 강도입니다 (100 = 매우 강함). 해결 순서대로 하나씩 시도하고 다시 검사해 보세요.</p>
 $(if ($rl = Get-RecommendedToolLabel $Dx) { "<div class='cmp ok'><b>다음 정밀 검사 추천: $(HtmlEnc $rl)</b><p>프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.</p></div>" })
@@ -1767,6 +1854,7 @@ $findHtml
 $(if ($stb = Get-Prop $Data 'Stability') { "<tr><td>Windows 안정성 지수</td><td>최근 $(HtmlEnc (Get-Prop $stb 'Latest')) / 10 · 최저 $(HtmlEnc (Get-Prop $stb 'Min')) · 평균 $(HtmlEnc (Get-Prop $stb 'Avg'))</td></tr>" })
 <tr><td>마지막 부팅</td><td>$(HtmlEnc ([string](Get-Prop $s 'LastBoot')).Replace('T',' '))</td></tr>
 $(if ($lct = Get-LogCoverageText $Data) { "<tr><td>Windows 기록 범위</td><td>$(HtmlEnc $lct)</td></tr>" })
+$(if ($etx = Get-EncryptionText (Get-Prop $Data 'Encryption') (Get-Prop $m 'IsAdmin')) { "<tr><td>BitLocker</td><td>$(HtmlEnc $etx)</td></tr>" })
 <tr><td>전원 관리</td><td>$(HtmlEnc (Get-Prop $s 'PowerPlan')) · 빠른 시작 $(if ((Get-Prop $s 'FastStartup') -eq 1) { '켜짐' } elseif ((Get-Prop $s 'FastStartup') -eq 0) { '꺼짐' } else { '-' })</td></tr>
 </table></div></details>
 <details class="sec"><summary>그래픽카드<span class="cnt">$($gpuRows.Count)</span></summary><div>
@@ -4227,6 +4315,19 @@ $script:EnPairs = @(
     @('RE:일부 기록은 최근 것만 읽음 \((\d+) 종류\)', 'Only the most recent records were read for some logs ($1 kinds)'), @('RE:: 최근 (\d+) 건까지', ': latest $1 only'),
     @(' — 그보다 오래된 같은 종류 기록은 세지 않았습니다.', ' — older records of the same kind were not counted.'),
     @('Windows 기록 범위', 'Windows log coverage'), @('RE:가장 오래된 기록 ([\d\-]+ [\d:]+)', 'oldest record $1'), @('RE: · 기록 (\d+) 건', ' · $1 records'), @(' · 가득 참', ' · full'), @('RE: · ([\d\-]+ [\d:]+) 에 지워짐', ' · cleared on $1'),
+    @('BitLocker 복구 키(숫자 암호) 없음 — BIOS 작업 전에 복구 키를 만들어 백업하세요', 'No BitLocker recovery password - create and back up a recovery key before any BIOS work'),
+    @('BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요', 'BitLocker is on - confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
+    @('BitLocker 일시 중단 상태', 'BitLocker is suspended'),
+    @('BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요', 'BitLocker is on: confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
+    @('시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다.', 'The system drive is encrypted with BitLocker but has no 48-digit recovery key.'),
+    @('시스템 드라이브가 BitLocker 로 암호화돼 있습니다.', 'The system drive is encrypted with BitLocker.'),
+    @('BIOS 업데이트·설정 초기화(CMOS)·메인보드나 CPU 교체 뒤에는 복구 키를 묻는 화면이 뜰 수 있고, 키가 없으면 데이터를 잃습니다.', 'After a BIOS update, a settings reset (CMOS) or a board or CPU swap, Windows may ask for the recovery key, and without it the data is lost.'),
+    @('RE:관리자 명령 프롬프트에서 ''manage-bde -protectors -add ([A-Za-z]:) -RecoveryPassword'' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 \(이 프로그램은 설정을 바꾸지 않습니다\)\.', 'Create one from an administrator command prompt with ''manage-bde -protectors -add $1 -RecoveryPassword'' and back it up to your Microsoft account, a USB stick or paper (this program changes no settings).'),
+    @('복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.', 'The recovery key is in your Microsoft account (account.microsoft.com -> Devices -> Recovery keys), a work account, a printout or a USB stick.'),
+    @(' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)', ' (checked without administrator rights, so whether a recovery key exists is unknown)'),
+    @('드라이브는 암호화돼 있지만 보호가 잠시 꺼져 있어 지금은 BIOS 작업으로 복구 화면이 뜨지 않습니다. 보호가 다시 켜지면(재부팅·Microsoft 계정 로그인 뒤) 같은 주의가 필요하니 복구 키를 미리 확인해 두세요.', 'The drive is encrypted but protection is paused, so BIOS work will not trigger recovery right now. Once protection resumes (after a reboot or a Microsoft account sign-in) the same care is needed, so confirm the recovery key in advance.'),
+    @('켜짐 (복구 키 있음)', 'On (recovery key present)'), @('켜짐 (복구 키 없음)', 'On (no recovery key)'), @('켜짐 (복구 키 확인은 관리자 권한 필요)', 'On (checking the recovery key needs administrator rights)'),
+    @('일시 중단', 'Suspended'), @('알 수 없음 (관리자 권한 필요)', 'Unknown (administrator rights needed)'), @('알 수 없음', 'Unknown'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새로 생긴 문제 없음 ✓', 'No new problems since the last scan ($1 · score $2) ✓'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새 문제 (\d+) 건', '$3 new problem(s) since the last scan ($1 · score $2)'),
     @('RE:지난 검사\(([\d\- :]+)\) 이후 새 문제 (\d+) 건', '$2 new problem(s) since the last scan ($1)'),

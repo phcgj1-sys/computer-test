@@ -245,17 +245,43 @@ function New-EmptyData {
         Shutdowns = @(); Unexpected = @(); CleanShutdowns = @(); Boots = @(); BugChecks = @(); Dumps = @()
         GpuEvents = @(); Whea = @(); DiskEvents = @(); Disks = @(); MemDiag = @()
         DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @(); NvLogs = @()
+        LogCoverage = $null   # 실제로 남아 있는 Windows 기록 기간 (System·Application 가장 오래된 기록·크기·지워진 시각)
 
         Errors = @()
     }
 }
 
-function Get-EventsSafe([string]$Log, $Ids, [string]$Provider, [datetime]$Since, [int]$Max = 500) {
-    $f = @{ LogName = $Log; StartTime = $Since }
-    if ($Ids) { $f.Id = $Ids }
-    if ($Provider) { $f.ProviderName = $Provider }
-    try { return @(Get-WinEvent -FilterHashtable $f -MaxEvents $Max -ErrorAction Stop) }
-    catch { return @() }   # 기록이 없으면 예외가 나므로 빈 배열
+function Get-EventQueryStatus($ErrorRecord) {
+    # Get-WinEvent 실패 이유 (순수 함수): none 기록 없음(정상) · missing 로그·공급자 없음(정상, 예: AMD PC 의 nvlddmkm) · denied 권한 없음 · error 그 밖
+    if ($null -eq $ErrorRecord) { return 'ok' }
+    $id = [string]$ErrorRecord.FullyQualifiedErrorId; $ex = $ErrorRecord.Exception
+    if ($id -match 'NoMatchingEventsFound') { return 'none' }
+    if ($id -match 'NoMatchingLogs?Found|NoMatchingProviders?Found|LogNotFound|ProviderNotFound' -or ($ex -and $ex.GetType().Name -match 'EventLogNotFoundException')) { return 'missing' }
+    if ($ex -is [UnauthorizedAccessException] -or ($ex -and $ex.InnerException -is [UnauthorizedAccessException]) -or $id -match 'Unauthorized|AccessDenied') { return 'denied' }
+    return 'error'
+}
+function New-EventXPath([string]$Provider, [datetime]$Since, [int[]]$NotIds) {
+    # Get-WinEvent -FilterXPath 질의 (공급자·기간 + 뺄 이벤트 ID) — 해시 필터로는 'ID 가 아닌 것'을 고를 수 없음
+    $c = @()
+    if ($Provider) { $c += "Provider[@Name='$Provider']" }
+    foreach ($i in @($NotIds)) { $c += "EventID!=$i" }
+    $c += "TimeCreated[timediff(@SystemTime) <= $([int64][math]::Max([double]0, ((Get-Date) - $Since).TotalMilliseconds))]"
+    return "*[System[$($c -join ' and ')]]"
+}
+function Get-EventsSafe([string]$Log, $Ids, [string]$Provider, [datetime]$Since, [int]$Max = 500, [string]$XPath) {
+    $st = 'ok'; $r = @()
+    try {
+        if ($XPath) { $r = @(Get-WinEvent -LogName $Log -FilterXPath $XPath -MaxEvents $Max -ErrorAction Stop) }
+        else {
+            $f = @{ LogName = $Log; StartTime = $Since }
+            if ($Ids) { $f.Id = $Ids }
+            if ($Provider) { $f.ProviderName = $Provider }
+            $r = @(Get-WinEvent -FilterHashtable $f -MaxEvents $Max -ErrorAction Stop)
+        }
+    } catch { $st = Get-EventQueryStatus $_; $r = @() }   # 기록이 없으면 예외가 나므로 빈 배열
+    # 읽지 못한 기록·상한(최근 N 건)에 걸린 기록을 남김 — 보고서가 읽은 것보다 많이 말하지 않도록 (수집 중에만)
+    if ($null -ne $script:EventQueryStats) { [void]$script:EventQueryStats.Add([ordered]@{ Log = $Log; Provider = $Provider; Ids = (@($Ids) -join ','); Status = $st; Count = $r.Count; Max = $Max; Capped = ($st -eq 'ok' -and $r.Count -ge $Max) }) }
+    return $r
 }
 function Get-EventData($e) {
     # 이벤트의 EventData 를 이름 → 값 사전으로 (속성 순서는 Windows 버전마다 다를 수 있음)
@@ -414,6 +440,7 @@ function Invoke-Collect {
     $D.Meta.Days = $Days
     $D.Meta.IsAdmin = Test-IsAdmin
     $since = (Get-Date).AddDays(-$Days)
+    $script:EventQueryStats = [System.Collections.Generic.List[object]]::new()   # Get-EventsSafe 가 읽기 결과를 남김 (PS7 에서 New-Object 목록을 @() 로 감싸면 오류)
 
     $steps = @(
         @{ Name = '시스템 정보';            Run = {
@@ -435,7 +462,7 @@ function Invoke-Collect {
                 CPU = ($cpu.Name -replace '\s+', ' ').Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
                 Board = ("$($mb.Manufacturer) $($mb.Product)").Trim(); BIOS = $bios.SMBIOSBIOSVersion; BIOSDate = (Format-T $bios.ReleaseDate)
                 RamGB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-                LastBoot = (Format-T $os.LastBootUpTime); PowerPlan = $plan; FastStartup = $fast
+                LastBoot = (Format-T $os.LastBootUpTime); PowerPlan = $plan; FastStartup = $fast; InstallDate = (Format-T $os.InstallDate)   # 설치·대형 업데이트 날짜 (기록이 그 뒤로만 있는지 확인)
                 Model = ("$($cs.Manufacturer) $($cs.Model)").Trim()
                 CrashDump = $dumpCfg; PageFiles = $pageFiles
                 MachineId = (Get-MachineIdHash ([string](Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue).UUID))
@@ -498,6 +525,21 @@ function Invoke-Collect {
             # 정상 종료·재시작 (GPU 상시 기록이 끊긴 이유 구분): 이벤트 로그 서비스 중지(6006) + 종료 시작(Kernel-Power 109, 빠른 시작 종료도 남음)
             $D.CleanShutdowns = @(@(Get-EventsSafe 'System' 6006 'EventLog' $since) + @(Get-EventsSafe 'System' 109 'Microsoft-Windows-Kernel-Power' $since) | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })
             $D.Boots = @(Get-EventsSafe 'System' 27 'Microsoft-Windows-Kernel-Boot' $since | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })   # 부팅 (빠른 시작 포함)
+            # Windows 기록이 실제로 남아 있는 기간 (이벤트 뷰어처럼): 가장 오래된 기록·크기·가득 참, 기록 지움(Eventlog 104, 지운 사람 이름은 저장 안 함)
+            $cov = [ordered]@{ System = $null; Application = $null; Clears = @() }
+            foreach ($ln in 'System', 'Application') {
+                try {
+                    $li = Get-WinEvent -ListLog $ln -ErrorAction Stop; $old = ''
+                    try { $old = Format-T (@(Get-WinEvent -LogName $ln -Oldest -MaxEvents 1 -ErrorAction Stop)[0].TimeCreated) } catch {}
+                    $cov[$ln] = [ordered]@{ Oldest = $old; Records = $li.RecordCount; SizeMB = [math]::Round([double]$li.FileSize / 1MB, 1); MaxMB = [math]::Round([double]$li.MaximumSizeInBytes / 1MB, 1); Full = [bool]$li.IsLogFull }
+                } catch {}
+            }
+            $cov.Clears = @(Get-EventsSafe 'System' 104 'Microsoft-Windows-Eventlog' $since 50 | ForEach-Object {
+                $ch = ''; try { $ch = [string]([xml]$_.ToXml()).Event.UserData.LogFileCleared.Channel } catch {}
+                if (-not $ch) { try { $ch = [string]$_.Properties[2].Value } catch {} }
+                [ordered]@{ T = (Format-T $_.TimeCreated); Channel = $ch }
+            })
+            $D.LogCoverage = $cov
         } }
         @{ Name = '블루스크린 기록';         Run = {
             $D.BugChecks = @(Get-EventsSafe 'System' 1001 $null $since | Where-Object { $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck' } | ForEach-Object {
@@ -525,7 +567,9 @@ function Invoke-Collect {
             })
         } }
         @{ Name = '하드웨어 오류(WHEA)';     Run = {
-            $D.Whea = @(Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' $since | ForEach-Object {
+            # WHEA 17(수정된 PCIe 오류)이 수천 건 쌓여도 18·19·47 이 '최근 500 건'에서 밀려나지 않게 17 과 나머지를 따로 읽음
+            $wh = @(Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' $since) + @(Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' $since 500 (New-EventXPath 'Microsoft-Windows-WHEA-Logger' $since @(17)))
+            $D.Whea = @($wh | Where-Object { $_ } | Sort-Object TimeCreated -Descending | ForEach-Object {
                 $txt = Get-EventText $_; $comp = ''
                 if ($txt -match '(?m)(Component|구성 요소)\s*:\s*(.+)$') { $comp = $Matches[2].Trim() }
                 [ordered]@{ T = (Format-T $_.TimeCreated); Id = $_.Id; Level = [int]$_.Level; Comp = $comp; Msg = (Get-FirstLine $txt) }
@@ -589,6 +633,9 @@ function Invoke-Collect {
     }
     $D.Meta.ScanSec = [math]::Round($all.Elapsed.TotalSeconds, 1)
     $D.Meta.StepSec = $times
+    # 읽지 못한(권한·오류) 기록과 상한에 걸린 기록만 남김 (없는 로그·공급자는 정상 — 예: AMD PC 의 nvlddmkm)
+    $D.Meta.EventQueries = @($script:EventQueryStats | Where-Object { $_.Status -in 'denied', 'error' -or $_.Capped })
+    $script:EventQueryStats = $null
     return $D
 }
 
@@ -625,6 +672,48 @@ function Get-Prop($o, [string]$n) {
     $p = $o.PSObject.Properties[$n]; if ($p) { return $p.Value }; return $null
 }
 
+function Get-LogCoverage($Data) {
+    # 실제로 남아 있는 Windows 기록 기간 (순수 함수) — 요청 기간보다 짧으면 그만큼만 '문제 없음'이라고 말할 수 있음
+    # 시작 = max(요청 기간 시작, System 가장 오래된 기록, 기간 안에서 System·Application 기록을 지운 마지막 시각). 예전 JSON(값 없음)은 $null
+    $lc = Get-Prop $Data 'LogCoverage'; if ($null -eq $lc -or $lc -is [string]) { return $null }
+    $m = Get-Prop $Data 'Meta'
+    $req = [int](Get-Num (Get-Prop $m 'Days')); if ($req -le 0) { $req = 30 }
+    $now = ConvertTo-Date (Get-Prop $m 'Created'); if (-not $now) { return $null }
+    $win = $now.AddDays(-$req); $start = $win
+    $sys = Get-Prop $lc 'System'; if ($sys -is [string]) { $sys = $null }
+    $old = ConvertTo-Date (Get-Prop $sys 'Oldest')
+    if ($old -and $old -gt $start) { $start = $old }
+    $clearT = $null
+    foreach ($c in @(Get-Arr (Get-Prop $lc 'Clears'))) {
+        if ($c -is [string]) { continue }
+        if ([string](Get-Prop $c 'Channel') -notmatch '^(System|Application)$') { continue }   # 다른 로그(Setup 등)를 지운 것은 상관없음
+        $t = ConvertTo-Date (Get-Prop $c 'T'); if ($t -and $t -gt $win -and $t -le $now -and ($null -eq $clearT -or $t -gt $clearT)) { $clearT = $t }
+    }
+    if ($clearT -and $clearT -gt $start) { $start = $clearT }
+    $cd = [int][math]::Max([double]0, [math]::Floor(($now - $start).TotalDays))
+    $inst = ConvertTo-Date (Get-Prop (Get-Prop $Data 'System') 'InstallDate')
+    $size = Get-Num (Get-Prop $sys 'SizeMB'); $max = Get-Num (Get-Prop $sys 'MaxMB')
+    $reason = ''
+    if ($clearT) { $reason = 'cleared' }
+    elseif ($old -and $inst -and [math]::Abs(($inst - $old).TotalDays) -le 1) { $reason = 'install' }
+    elseif ((Get-Prop $sys 'Full') -eq $true -or ($null -ne $size -and $null -ne $max -and $max -gt 0 -and $size -ge 0.9 * $max)) { $reason = 'size' }
+    $fmt = { param($d) if ($d) { $d.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } else { '' } }
+    return [ordered]@{ Requested = $req; CoveredDays = $cd; Oldest = (& $fmt $old); ClearT = (& $fmt $clearT); Reason = $reason; MaxMB = $max }
+}
+function Get-LogCoverageText($Data) {
+    # 보고서 '시스템 정보'의 한 줄: System 로그 가장 오래된 기록·건수·크기 (+ 기간 안에서 지운 시각)
+    $lc = Get-Prop $Data 'LogCoverage'; if ($null -eq $lc -or $lc -is [string]) { return '' }
+    $sys = Get-Prop $lc 'System'; if ($null -eq $sys -or $sys -is [string]) { return '' }
+    $o = ConvertTo-Date (Get-Prop $sys 'Oldest'); if (-not $o) { return '' }
+    $rec = Get-Num (Get-Prop $sys 'Records'); $sz = Get-Num (Get-Prop $sys 'SizeMB'); $mx = Get-Num (Get-Prop $sys 'MaxMB')
+    $t = "가장 오래된 기록 $($o.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))"
+    if ($null -ne $rec) { $t += " · 기록 $([int64]$rec) 건" }
+    if ($null -ne $sz -and $null -ne $mx) { $t += " · $sz/$mx MB" }
+    if ((Get-Prop $sys 'Full') -eq $true) { $t += ' · 가득 참' }
+    $cv = Get-LogCoverage $Data
+    if ($cv -and $cv.ClearT) { $t += " · $($cv.ClearT) 에 지워짐" }
+    return $t
+}
 function Get-ProblemTrend($Data, [int]$RecentDays = 7) {
     # 꺼짐·블루스크린·그래픽 오류·WHEA 의 최근 7일 빈도와 그 이전 빈도 비교
     $m = Get-Prop $Data 'Meta'
@@ -1238,6 +1327,25 @@ function Get-Diagnosis {
     $errs = @(Get-Arr (Get-Prop $Data 'Errors'))
     if (-not (Get-Prop $meta 'IsAdmin')) { & $find 'info' 'META' '관리자 권한 없이 실행됨' '일부 기록(덤프 파일 등)을 읽지 못했을 수 있습니다. 원클릭검사.bat 으로 실행하세요.' 0 }
     if ($errs.Count) { & $find 'info' 'META' "일부 항목 수집 실패 $($errs.Count) 건" (($errs | ForEach-Object { "$(Get-Prop $_ 'Step'): $(Get-Prop $_ 'Msg')" }) -join ' / ') 0 }
+    # ---- Windows 기록 범위 (이벤트 뷰어·신뢰성 모니터처럼 실제로 남은 기간) — 지워졌거나 덮어써졌으면 읽은 만큼만 말함
+    $cov = Get-LogCoverage $Data; $covClear = $false
+    if ($cov -and $cov.CoveredDays -lt $cov.Requested - 1) {
+        $covWhy = switch ($cov.Reason) {
+            'cleared' { "$($cov.ClearT) 에 기록이 지워짐 (정리 프로그램 등). " }
+            'install' { "Windows 설치·대형 업데이트($($cov.Oldest)) 이후 기록만 있음. " }
+            'size' { "기록 크기 한도($($cov.MaxMB) MB)로 오래된 기록이 덮어써짐. " }
+            default { '' }
+        }
+        $covClear = ($cov.Reason -eq 'cleared' -and $cov.CoveredDays -lt 7)
+        $covTitle = $(if ($cov.CoveredDays -lt 1) { "Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 (요청 $($cov.Requested) 일)" } else { "Windows 기록이 최근 $($cov.CoveredDays) 일 분량만 남아 있음 (요청 $($cov.Requested) 일)" })
+        & $find $(if ($covClear) { 'warn' } else { 'info' }) 'META' $covTitle "$($covWhy)그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요." 0
+    }
+    $eq = @(Get-Arr (Get-Prop $meta 'EventQueries') | Where-Object { $_ -and $_ -isnot [string] })
+    $eqLabel = { param($q) $pv = [string](Get-Prop $q 'Provider'); "$(Get-Prop $q 'Log')/$(if ($pv) { $pv } else { "ID $(Get-Prop $q 'Ids')" })" }
+    $eqBad = @($eq | Where-Object { [string](Get-Prop $_ 'Status') -in 'denied', 'error' })
+    if ($eqBad.Count) { & $find 'info' 'META' "일부 Windows 기록을 읽지 못함 ($($eqBad.Count) 건)" ((($eqBad | ForEach-Object { "$(& $eqLabel $_): $(if ([string](Get-Prop $_ 'Status') -eq 'denied') { '권한 없음' } else { '읽기 오류' })" }) -join ' · ') + ' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.') 0 }
+    $eqCap = @($eq | Where-Object { (Get-Prop $_ 'Capped') -eq $true })
+    if ($eqCap.Count) { & $find 'info' 'META' "일부 기록은 최근 것만 읽음 ($($eqCap.Count) 종류)" ((($eqCap | ForEach-Object { "$(& $eqLabel $_): 최근 $(Get-Prop $_ 'Count') 건까지" }) -join ' · ') + ' — 그보다 오래된 같은 종류 기록은 세지 않았습니다.') 0 }
 
     # ---- 권장 파워 용량 (그래픽카드가 있을 때) — 파워가 의심되면 경고로, 아니면 참고로
     $psuE = Get-PsuEstimate $Data
@@ -1286,10 +1394,14 @@ function Get-Diagnosis {
     $grade = if ($health -ge 90) { '양호' } elseif ($health -ge 70) { '주의' } elseif ($health -ge 40) { '점검 필요' } else { '위험' }
     # 노하드 + 블랙박스 기록 없음 + 문제 기록 없음: 기록이 지워져 '깨끗해 보일' 뿐이므로 양호라고 하지 않음
     if ($grade -eq '양호' -and $diskless -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (노하드: 블랙박스 기록 필요)' }
+    # 최근 7일 안에 기록이 지워짐 + 다른 문제 없음 + 블랙박스 기록 없음: 기록이 없어 깨끗해 보일 뿐이므로 양호라고 하지 않음
+    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count -and -not @($findings | Where-Object { $_.Level -in 'bad', 'warn' -and $_.Title -notmatch '^Windows 기록이 최근' }).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
     $order = @{ bad = 0; warn = 1; info = 2; ok = 3 }
     $sorted = @($findings | Sort-Object @{ e = { $order[$_.Level] } }, @{ e = { - $_.Penalty } })
     if (@($sorted | Where-Object { $_.Level -in 'bad', 'warn' }).Count -eq 0) {
-        $sorted = @([ordered]@{ Level = 'ok'; Category = 'OK'; Title = "최근 $days 일간 심각한 문제 기록 없음"; Detail = '증상이 계속된다면 VRAM 검사와 RAM 검사로 직접 부하 테스트를 해 보세요. 기록이 남지 않는 순간 정전(파워 문제)일 수도 있습니다.'; Penalty = 0 }) + $sorted
+        $okDays = $days; $okSfx = ''
+        if ($cov -and $cov.CoveredDays -lt $days) { $okDays = [math]::Max(1, $cov.CoveredDays); $okSfx = ' (남아 있는 기록 기준)' }
+        $sorted = @([ordered]@{ Level = 'ok'; Category = 'OK'; Title = "최근 $okDays 일간 심각한 문제 기록 없음$okSfx"; Detail = '증상이 계속된다면 VRAM 검사와 RAM 검사로 직접 부하 테스트를 해 보세요. 기록이 남지 않는 순간 정전(파워 문제)일 수도 있습니다.'; Penalty = 0 }) + $sorted
     }
 
     return [ordered]@{
@@ -1654,6 +1766,7 @@ $findHtml
 <tr><td>메인보드</td><td>$(HtmlEnc (Get-Prop $s 'Board')) · BIOS $(HtmlEnc (Get-Prop $s 'BIOS')) ($(HtmlEnc ([string](Get-Prop $s 'BIOSDate')).Split('T')[0]))</td></tr>
 $(if ($stb = Get-Prop $Data 'Stability') { "<tr><td>Windows 안정성 지수</td><td>최근 $(HtmlEnc (Get-Prop $stb 'Latest')) / 10 · 최저 $(HtmlEnc (Get-Prop $stb 'Min')) · 평균 $(HtmlEnc (Get-Prop $stb 'Avg'))</td></tr>" })
 <tr><td>마지막 부팅</td><td>$(HtmlEnc ([string](Get-Prop $s 'LastBoot')).Replace('T',' '))</td></tr>
+$(if ($lct = Get-LogCoverageText $Data) { "<tr><td>Windows 기록 범위</td><td>$(HtmlEnc $lct)</td></tr>" })
 <tr><td>전원 관리</td><td>$(HtmlEnc (Get-Prop $s 'PowerPlan')) · 빠른 시작 $(if ((Get-Prop $s 'FastStartup') -eq 1) { '켜짐' } elseif ((Get-Prop $s 'FastStartup') -eq 0) { '꺼짐' } else { '-' })</td></tr>
 </table></div></details>
 <details class="sec"><summary>그래픽카드<span class="cnt">$($gpuRows.Count)</span></summary><div>
@@ -3979,7 +4092,19 @@ $script:EnPairs = @(
     @('RE: 드라이버를 최신 안정 버전으로 업데이트하세요\.', ': update the driver to the latest stable version.'),
     @('RE:메인보드 BIOS 가 오래됨 \((\d{4}-\d{2}-\d{2})\)', 'Motherboard BIOS is old ($1)'),
     @('RE:일부 항목 수집 실패 (\d+) 건', 'Some items could not be collected: $1'),
-    @('RE:최근 (\d+) ?일간 심각한 문제 기록 없음', 'No serious problems recorded in the last $1 days'),
+    @('RE:최근 (\d+) ?일간 심각한 문제 기록 없음', 'No serious problems recorded in the last $1 days'), @(' (남아 있는 기록 기준)', ' (based on the remaining records)'),
+    @('RE:Windows 기록이 최근 (\d+) 일 분량만 남아 있음 \(요청 (\d+) 일\)', 'Windows logs only cover the last $1 days (requested $2)'),
+    @('RE:Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 \(요청 (\d+) 일\)', 'Windows logs cover less than a day (requested $1)'),
+    @('RE:([\d\-]+ [\d:]+) 에 기록이 지워짐 \(정리 프로그램 등\)\. ', 'Logs were cleared on $1 (cleanup tool etc.). '),
+    @('RE:Windows 설치·대형 업데이트\(([\d\-]+ [\d:]+)\) 이후 기록만 있음\. ', 'Only records since Windows was installed or feature-updated ($1). '),
+    @('RE:기록 크기 한도\(([\d.]+) MB\)로 오래된 기록이 덮어써짐\. ', 'Older records were overwritten by the log size limit ($1 MB). '),
+    @('그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.', 'Shutdowns, blue screens and hardware errors before that cannot be checked. If symptoms continue, confirm them directly with a detailed test (blackbox).'),
+    @('판단 보류 (Windows 기록이 지워짐)', 'On hold (Windows logs were cleared)'),
+    @('RE:일부 Windows 기록을 읽지 못함 \((\d+) 건\)', 'Some Windows logs could not be read ($1)'), @('권한 없음', 'access denied'), @('읽기 오류', 'read error'),
+    @(' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.', ' — problems recorded in these logs may be missing from the report.'),
+    @('RE:일부 기록은 최근 것만 읽음 \((\d+) 종류\)', 'Only the most recent records were read for some logs ($1 kinds)'), @('RE:: 최근 (\d+) 건까지', ': latest $1 only'),
+    @(' — 그보다 오래된 같은 종류 기록은 세지 않았습니다.', ' — older records of the same kind were not counted.'),
+    @('Windows 기록 범위', 'Windows log coverage'), @('RE:가장 오래된 기록 ([\d\-]+ [\d:]+)', 'oldest record $1'), @('RE: · 기록 (\d+) 건', ' · $1 records'), @(' · 가득 참', ' · full'), @('RE: · ([\d\-]+ [\d:]+) 에 지워짐', ' · cleared on $1'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새로 생긴 문제 없음 ✓', 'No new problems since the last scan ($1 · score $2) ✓'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새 문제 (\d+) 건', '$3 new problem(s) since the last scan ($1 · score $2)'),
     @('RE:지난 검사\(([\d\- :]+)\) 이후 새 문제 (\d+) 건', '$2 new problem(s) since the last scan ($1)'),

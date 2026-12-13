@@ -603,7 +603,10 @@ It '견고성: 숫자 칸에 [N/A]·문자·빈 값이 있어도(손으로 고�
             @('System.CrashDump', { param($d) $d.System.CrashDump = $v }), @('System.PageFiles', { param($d) $d.System.PageFiles = $v }),
             @('GpuEvents.Xid', { param($d) $d.GpuEvents = @([ordered]@{ T = (T 1); Source = 'nvlddmkm'; Id = 13; Xid = $v; Msg = 'x' }) }),
             @('Blackbox.MaxGpuPowerW', { param($d) $d.Blackbox = @([ordered]@{ Level = 'ok'; Cause = ''; Title = 't'; End = (T 1); MaxGpuPowerW = $v }) }),
-            @('Blackbox.Cause', { param($d) $d.Blackbox = @([ordered]@{ Level = 'bad'; Cause = $v; Title = 't'; End = (T 1) }) }))
+            @('Blackbox.Cause', { param($d) $d.Blackbox = @([ordered]@{ Level = 'bad'; Cause = $v; Title = 't'; End = (T 1) }) }),
+            @('LogCoverage', { param($d) $d.LogCoverage = $v }),
+            @('LogCoverage.System', { param($d) $d.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = $v; Records = $v; SizeMB = $v; MaxMB = $v; Full = $v }; Clears = @([ordered]@{ T = $v; Channel = 'System' }, $v) } }),
+            @('Meta.EventQueries', { param($d) $d.Meta.EventQueries = @($v, [ordered]@{ Log = 'System'; Provider = $v; Ids = $v; Status = $v; Count = $v; Capped = $v }) }))
         foreach ($c in $cases) { $d = New-Scenario @{}; & $c[1] $d; try { $dx = Get-Diagnosis -Data $d; $null = New-HtmlReport -Data $d -Dx $dx; $null = Get-SummaryText $d $dx } catch { $fails += "$($c[0])='$v': $($_.Exception.Message)" } }
     }
     Assert-Eq $fails.Count 0 ($fails -join ' / ')
@@ -2062,7 +2065,7 @@ It 'Where-Object 축약형(Where-Object Key -eq ...) 미사용 — 5.1 에서 �
 It '정수 리터럴 [math]::Min/Max 함정 없음 (소수가 정수로 잘림)' {
     # [math]::Min(1, 0.39) 은 정수 버전이 골라져 0 이 됨 → 소수가 섞이는 식에는 1.0 처럼 실수 리터럴을 써야 함
     $src = [IO.File]::ReadAllLines((Join-Path $root 'PCCheck.ps1'))
-    $bad = @(); for ($i = 0; $i -lt $src.Length; $i++) { if ($src[$i] -notmatch 'int-ok' -and $src[$i] -match '\[math\]::M(in|ax)\(\d+, [^)]*(\d\.\d|/ |\$eff|\$bw|\$v\b|\$score)') { $bad += "$($i + 1)" } }
+    $bad = @(); for ($i = 0; $i -lt $src.Length; $i++) { if ($src[$i] -notmatch 'int-ok' -and ($src[$i] -match '\[math\]::M(in|ax)\(\d+, [^)]*(\d\.\d|/ |\$eff|\$bw|\$v\b|\$score)' -or ($src[$i] -match '\[math\]::M(in|ax)\(\d+,' -and $src[$i] -match '\.Total(Milliseconds|Seconds|Minutes|Hours|Days)\b'))) { $bad += "$($i + 1)" } }   # 시간 간격(Total…)은 실수 — 큰 값이면 정수 변환 오류
     Assert-Eq $bad.Count 0 "줄: $($bad -join ', ')"
 }
 It '프로그램 버전과 변경 이력 최신 버전이 같음' {
@@ -2561,6 +2564,99 @@ It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 VRAM �
     Assert ((@(Get-RecommendationCheck $an3) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) 'PASSed 는 충족'
     $old = $script:UiLang; $script:UiLang = 'en'
     try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]') "영어: $e" } finally { $script:UiLang = $old }
+}
+It 'Windows 기록 범위: Get-WinEvent 실패 이유 분류, 읽기 결과 기록(상한·권한), WHEA 17 분리 질의' {
+    $mk = { param($id, $ex) New-Object System.Management.Automation.ErrorRecord($ex, $id, [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null) }
+    Assert-Eq (Get-EventQueryStatus (& $mk 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand' (New-Object Exception 'x'))) 'none' '기록 없음'
+    Assert-Eq (Get-EventQueryStatus (& $mk 'NoMatchingLogsFound,Microsoft.PowerShell.Commands.GetWinEventCommand' (New-Object Exception 'x'))) 'missing' '로그 없음'
+    Assert-Eq (Get-EventQueryStatus (& $mk 'NoMatchingProvidersFound,Microsoft.PowerShell.Commands.GetWinEventCommand' (New-Object Exception 'x'))) 'missing' '공급자 없음'
+    Assert-Eq (Get-EventQueryStatus (& $mk 'System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.GetWinEventCommand' (New-Object UnauthorizedAccessException 'denied'))) 'denied' '권한 없음'
+    Assert-Eq (Get-EventQueryStatus (& $mk 'X' (New-Object Exception 'wrap', (New-Object UnauthorizedAccessException 'in')))) 'denied' '안쪽 예외가 권한 없음'
+    Assert-Eq (Get-EventQueryStatus (& $mk 'System.Diagnostics.Eventing.Reader.EventLogException,Microsoft.PowerShell.Commands.GetWinEventCommand' (New-Object Exception 'x'))) 'error' '그 밖'
+    Assert-Eq (Get-EventQueryStatus $null) 'ok' '성공'
+    $x = New-EventXPath 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) @(17)
+    Assert ($x -match "^\*\[System\[Provider\[@Name='Microsoft-Windows-WHEA-Logger'\] and EventID!=17 and TimeCreated\[timediff\(@SystemTime\) <= (\d+)\]\]\]$") "XPath: $x"
+    Assert ([int64]$Matches[1] -ge 2591990000 -and [int64]$Matches[1] -le 2592100000) '30일 = 2592000000 ms'
+    $old = $script:EventQueryStats
+    try {
+        function Get-WinEvent { param($FilterHashtable, $MaxEvents, $ErrorAction, $LogName, $FilterXPath)
+            $script:LastWinEventArgs = @{ H = $FilterHashtable; X = $FilterXPath; M = $MaxEvents }
+            if ($script:FakeWinEvent -eq 'denied') { throw (New-Object System.Management.Automation.ErrorRecord((New-Object UnauthorizedAccessException 'Attempted to perform an unauthorized operation.'), 'System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.GetWinEventCommand', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)) }
+            if ($script:FakeWinEvent -eq 'none') { throw (New-Object System.Management.Automation.ErrorRecord((New-Object Exception 'No events were found that match the specified selection criteria.'), 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand', [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)) }
+            return @(1..$MaxEvents | ForEach-Object { [pscustomobject]@{ Id = 17; TimeCreated = (Get-Date).AddMinutes(-$_) } })
+        }
+        $script:EventQueryStats = [System.Collections.Generic.List[object]]::new()
+        $script:FakeWinEvent = 'full'; $r = @(Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) 5)
+        Assert-Eq $r.Count 5 '읽은 기록'; Assert-Eq $script:LastWinEventArgs.H.Id 17 '해시 필터 ID'
+        $script:FakeWinEvent = 'denied'; $r2 = @(Get-EventsSafe 'System' @(7, 11) 'disk' ((Get-Date).AddDays(-30)))
+        Assert-Eq $r2.Count 0 '권한 없으면 빈 배열'
+        $script:FakeWinEvent = 'none'; $null = Get-EventsSafe 'System' 6008 'EventLog' ((Get-Date).AddDays(-30))
+        $script:FakeWinEvent = 'full'; $null = Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' ((Get-Date).AddDays(-30)) 3 'XQ'
+        Assert-Eq $script:LastWinEventArgs.X 'XQ' 'XPath 질의 사용'; Assert ($null -eq $script:LastWinEventArgs.H) 'XPath 일 때 해시 필터 없음'
+        $st = @($script:EventQueryStats.ToArray())
+        Assert-Eq $st.Count 4 '질의마다 기록'
+        Assert ($st[0].Capped -and $st[0].Status -eq 'ok' -and $st[0].Count -eq 5) '상한 도달'
+        Assert-Eq $st[1].Status 'denied' '권한 없음 기록'; Assert-Eq $st[1].Ids '7,11' 'ID 목록'
+        Assert (-not $st[2].Capped -and $st[2].Status -eq 'none') '기록 없음은 정상'
+        $script:EventQueryStats = $null; $null = Get-EventsSafe 'System' 41 'x' ((Get-Date).AddDays(-1))   # 수집 밖에서는 기록하지 않음 (오류 없이)
+    } finally { $script:EventQueryStats = $old; Remove-Item function:Get-WinEvent -ErrorAction SilentlyContinue; $script:FakeWinEvent = $null }
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match "Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' \`$since\) \+ @\(Get-EventsSafe 'System' \`$null 'Microsoft-Windows-WHEA-Logger' \`$since 500 \(New-EventXPath 'Microsoft-Windows-WHEA-Logger' \`$since @\(17\)\)\)") 'WHEA 17 과 나머지를 따로'
+    Assert ($src -match "Get-EventsSafe 'System' 104 'Microsoft-Windows-Eventlog'") '기록 지움(104) 수집'
+}
+It 'Windows 기록 범위: 실제로 남은 기간 계산 (지워짐·설치 뒤·크기 한도), 예전 JSON 은 그대로' {
+    $base = { param($cov, $inst) $d = New-Scenario @{}; $d.LogCoverage = $cov; if ($inst) { $d.System.InstallDate = $inst }; $d }
+    Assert ($null -eq (Get-LogCoverage (New-Scenario @{}))) '기록 범위 없음(예전 JSON) → $null'
+    $c = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 900; SizeMB = 1.1; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }))
+    Assert-Eq $c.Reason 'cleared' '지워짐'; Assert-Eq $c.CoveredDays 3 '3일'; Assert-Eq $c.Requested 30 '요청 30일'
+    Assert-Eq $c.ClearT ((Get-Date '2026-11-11T12:00:00').ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) '지운 시각'
+    $c2 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 10); Records = 5000; SizeMB = 4; MaxMB = 20; Full = $false }; Clears = @() }) (T 10 30))
+    Assert-Eq $c2.Reason 'install' '설치 뒤'; Assert-Eq $c2.CoveredDays 10 '10일'
+    $c3 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 12); Records = 60000; SizeMB = 20; MaxMB = 20; Full = $true }; Clears = @() }))
+    Assert-Eq $c3.Reason 'size' '크기 한도'; Assert-Eq $c3.CoveredDays 12 '12일'
+    $c4 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 90); Records = 9000; SizeMB = 8; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 5); Channel = 'Setup' }, [ordered]@{ T = (T 40); Channel = 'System' }) }))
+    Assert-Eq $c4.CoveredDays 30 '오래된 기록이 충분하면 요청 기간 전체 (다른 로그·기간 밖 지움은 무시)'; Assert-Eq $c4.Reason '' '이유 없음'
+    $c5 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 60); SizeMB = 8; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 2); Channel = 'Application' }) }))
+    Assert (($c5.Reason -eq 'cleared') -and $c5.CoveredDays -eq 2) 'Application 기록을 지운 것도 셈'
+    $c6 = Get-LogCoverage (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 0.2); SizeMB = 0.1; MaxMB = 20 }; Clears = @([ordered]@{ T = (T 0.2); Channel = 'System' }) }))
+    Assert-Eq $c6.CoveredDays 0 '하루 미만'
+    $j = RoundTrip (& $base ([ordered]@{ System = [ordered]@{ Oldest = (T 3); Records = 900; SizeMB = 1.1; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 3); Channel = 'System' }) }))
+    Assert-Eq (Get-LogCoverage $j).CoveredDays 3 'JSON 으로 다시 읽어도'
+}
+It 'Windows 기록 범위: 7일 안에 지워지면 판단 보류, 오래전에 지워지면 남은 기간만 문제 없음 (영어)' {
+    $d = New-Scenario @{}; $d.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
+    $dx = Get-Diagnosis -Data $d
+    Assert-Eq $dx.Grade '판단 보류 (Windows 기록이 지워짐)' '최근에 지워짐 → 판단 보류'; Assert-Eq (Get-ResultExitCode $dx) 1 '종료 코드 1'
+    $f = @(@($dx.Findings) | Where-Object { $_.Title -match '^Windows 기록이 최근' })
+    Assert ($f.Count -eq 1 -and $f[0].Level -eq 'warn' -and $f[0].Penalty -eq 0) '감점 없는 경고'; Assert ($f[0].Title -match '최근 2 일 분량만 남아 있음 \(요청 30 일\)') "제목: $($f[0].Title)"
+    Assert ($f[0].Detail -match '에 기록이 지워짐') '이유'
+    Assert (-not (@($dx.Findings) | Where-Object { $_.Category -eq 'OK' })) "'문제 없음' 카드 없음"
+    $bb = New-Scenario @{}; $bb.LogCoverage = $d.LogCoverage; $bb.Blackbox = @([ordered]@{ Level = 'ok'; Cause = ''; Title = '블랙박스: 테스트 37 분 동안 이상 없음'; End = (T 1) })
+    Assert-Eq (Get-Diagnosis -Data $bb).Grade '양호' '블랙박스로 직접 확인했으면 판단 보류 아님'
+    $d2 = New-Scenario @{}; $d2.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 20); Records = 3000; SizeMB = 3; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 20); Channel = 'System' }) }
+    $dx2 = Get-Diagnosis -Data $d2
+    Assert-Eq $dx2.Grade '양호' '오래전에 지워짐 → 양호'
+    Assert (@($dx2.Findings) | Where-Object { $_.Level -eq 'info' -and $_.Title -match '최근 20 일 분량만' }) '안내'
+    $ok = @(@($dx2.Findings) | Where-Object { $_.Category -eq 'OK' })[0]
+    Assert-Eq $ok.Title '최근 20 일간 심각한 문제 기록 없음 (남아 있는 기록 기준)' '남은 기간만'
+    $d3 = New-Scenario @{}; $d3.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 12); Records = 60000; SizeMB = 20; MaxMB = 20; Full = $true }; Clears = @() }
+    $dx3 = Get-Diagnosis -Data $d3
+    Assert (@($dx3.Findings) | Where-Object { $_.Level -eq 'info' -and $_.Detail -match '기록 크기 한도\(20 MB\)' }) '크기 한도 안내'
+    $h = New-HtmlReport -Data $d3 -Dx $dx3
+    Assert ($h -match 'Windows 기록 범위' -and $h -match '가장 오래된 기록 2026-11-02 12:00 &#183; 기록 60000 건 &#183; 20/20 MB &#183; 가득 참') '시스템 정보 줄'
+    $d4 = New-Scenario @{}; $d4.Meta.EventQueries = @([ordered]@{ Log = 'System'; Provider = 'disk'; Ids = '7,11,51,153'; Status = 'denied'; Count = 0; Capped = $false }, [ordered]@{ Log = 'System'; Provider = 'Microsoft-Windows-WHEA-Logger'; Ids = '17'; Status = 'ok'; Count = 500; Max = 500; Capped = $true })
+    $dx4 = Get-Diagnosis -Data $d4
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 Windows 기록을 읽지 못함 (1 건)' -and $_.Detail -match 'System/disk: 권한 없음' }) '읽기 실패 안내'
+    Assert (@($dx4.Findings) | Where-Object { $_.Title -eq '일부 기록은 최근 것만 읽음 (1 종류)' -and $_.Detail -match 'WHEA-Logger: 최근 500 건까지' }) '상한 안내'
+    Assert-Eq $dx4.Grade '양호' '안내만 (감점 없음)'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($dx, $dx2, $dx3, $dx4)) { foreach ($fi in @($x.Findings)) { $e = Tr "$($fi.Title) $($fi.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        Assert-Eq (Tr $ok.Title) 'No serious problems recorded in the last 20 days (based on the remaining records)' '영어 제목'
+        Assert-Eq (Tr $dx.Grade) 'On hold (Windows logs were cleared)' '영어 등급'
+        $he = New-HtmlReport -Data $d3 -Dx (Get-Diagnosis -Data $d3); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+        Assert ($he -match 'oldest record 2026-11-02 12:00 &#183; 60000 records &#183; 20/20 MB &#183; full') '영어 시스템 정보 줄'
+    } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

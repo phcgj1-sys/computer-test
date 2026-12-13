@@ -32,6 +32,11 @@ if ($j.Meta.StepSec) { Write-Host ('단계별 소요: ' + (($j.Meta.StepSec.PSOb
 Write-Host "GPU 센서(D3DKMT): $(@(Get-GpuSensors).Count) 개 (가상 머신에서는 0 이 정상)"
 
 if (@($j.Errors).Count -gt 0) { $j.Errors | Format-Table | Out-String | Write-Host; throw '수집 단계 오류 발생' }
+# 장치 관리자: 그래픽(디스플레이) 장치는 가상 머신에도 있으므로 하나도 없으면 수집 조건(WMI 필터)이 잘못된 것
+$dvRows = @(Get-DeviceProblemRows $j.Devices)
+Write-Host "장치 관리자 기록 $(@($j.Devices).Count) 개 · 문제 장치 $($dvRows.Count) 개$(if ($dvRows.Count) { ': ' + (($dvRows | Select-Object -First 5 | ForEach-Object { "$($_.N) [$($_.K)]" }) -join ', ') })"
+if (-not @($j.Devices | Where-Object { $_.Class -eq 'Display' }).Count) { throw '그래픽(디스플레이) 장치를 하나도 읽지 못함' }
+if (@($j.Devices | Where-Object { "$($_.Bus) $($_.Ids)" -match 'SUBSYS_|REV_|\\' }).Count) { throw '장치 경로 뒤쪽(일련번호 가능)이 저장됨' }
 $h = [IO.File]::ReadAllText($r.Html)
 if ($h -notmatch '상태:' -or $h -notmatch '</html>') { throw '보고서 내용 이상' }
 $r2 = & $script -Mode Silent -FromJson $r.Json -OutDir (Join-Path $out 'rerender') -NoOpen | Select-Object -Last 1

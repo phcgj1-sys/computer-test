@@ -2855,6 +2855,57 @@ It 'Windows 기록 범위 (검토 반영): Application 만 지움은 안내만, 
         $se = Get-SummaryText $dg $dxg; Assert ($se -notmatch '[가-힣]' -and $se -match 'Cannot compare with the last scan') "영어 요약: $se"
     } finally { $script:UiLang = $old }
 }
+It 'RAM 검사 v2 (검토 반영): 멈춤이 늦어져도 다시 시작한 검사를 옛 실행이 덮어쓰지 않음, 새 기록은 지난 오류·반복을 넘겨받지 않음' {
+    Initialize-RamTest
+    try {
+        Start-RamTest -MB 256 -Threads 1
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ((Get-RamTestState).RegionMB -le 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        Assert ((Get-RamTestState).RegionMB -gt 0) '첫 검사 시작'
+        # Stop() 의 Join(15초)이 시간 초과된 경우 흉내: 멈춤 신호와 Running=false 만 — 옛 실행은 아직 살아 있음
+        [PCCheckRamTest]::StopFlag = $true; [PCCheckRamTest]::Running = $false
+        Start-RamTest -MB 256 -Threads 1
+        Start-Sleep -Milliseconds 1500   # 옛 실행이 블록 경계에서 끝나고 finally 를 지나갈 시간
+        Assert ((Get-RamTestState).Running) '옛 실행이 끝나도 새 검사는 Running'
+        $sw.Restart(); while ((Get-RamTestState).RegionMB -le 0 -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        $p1 = (Get-RamTestState).Progress; Start-Sleep -Milliseconds 800; $s = Get-RamTestState
+        Assert ($s.Running -and $s.RegionMB -eq 256 -and $s.Progress -gt $p1) "새 검사가 계속 진행 ($p1 → $($s.Progress), 영역 $($s.RegionMB))"
+        # 검사 중에는 초기화하지 않음
+        [PCCheckRamTest]::ResetCounters(); Assert ((Get-RamTestState).RegionMB -eq 256) '검사 중에는 초기화 안 함'
+        Stop-RamTest
+        # 지난 검사의 오류가 남은 채로 새 기록을 시작하면 0 부터
+        [PCCheckRamTest]::InjectMask = 0x10; [PCCheckRamTest]::InjectIndex = 1000
+        Start-RamTest -MB 128 -Threads 1
+        $sw.Restart(); while ((Get-RamTestState).Errors -lt 1 -and $sw.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }
+        Stop-RamTest
+        Assert ((Get-RamTestState).Errors -ge 1) '대조: 멈춘 뒤에도 지난 오류 수는 남아 있음 (화면 표시용)'
+        $job = Start-Blackbox -Dir (Join-Path $OutDir ('bbr_' + [guid]::NewGuid().ToString('N'))) -IntervalSec 0.2 -NoEvents
+        try {
+            $s2 = Get-RamTestState
+            Assert ($s2.Errors -eq 0 -and $s2.Passes -eq 0 -and $s2.RegionMB -eq 0 -and @($s2.Samples).Count -eq 0 -and -not $s2.FailMask) "새 기록 시작 → 지난 오류·반복 초기화 (오류 $($s2.Errors))"
+        } finally { Stop-Blackbox $job }
+    } finally { [PCCheckRamTest]::InjectIndex = -1; Stop-RamTest }
+}
+It '블랙박스 (RAM 검사 v2 검토 반영): 오류 21억 건이 넘어도 RAM 판정, 직접 설정 RAM 검사만 돌던 중 꺼짐은 RAM 쪽으로' {
+    # 칸: Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,RamRegionMB,RamThreads,Event
+    $mk = { param($t, $stage, $cpu, $cs, $gs, $rt, $re) (@((Format-T $t), $stage, $cpu, 100, 60, 40, 45, 3, 20, 300, 500, '', $cs, $gs, $rt, $re, '', 8192, 8, '') -join ',') }
+    $wr = { param($name, $rows) $p = Join-Path $OutDir $name; [IO.File]::WriteAllLines($p, [string[]](@('# PCCheck blackbox,v2,TEST,2026-11-14T10:00:00,2.12.0', $script:BlackboxCols) + @($rows))); $p }
+    $t0 = Get-Date '2026-11-14T10:00:00'
+    $stop = (@((Format-T $t0.AddSeconds(200))) + @('') * ($script:BlackboxCols.Split(',').Count - 2) + @('STOP')) -join ','
+    # 1) 오류 수가 Int32 를 넘어도 분석이 실패하지 않음 (불량 모듈은 몇 분 만에 넘음)
+    $big = Read-BlackboxAnalysis (& $wr 'p7big.csv' (@(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'ram' 98 0 0 1 $(if ($_ -gt 30) { 3000000000 } else { 0 }) }) + @($stop)))
+    Assert ($big.RamErrors -eq 3000000000) "오류 수 그대로 ($($big.RamErrors))"
+    Assert ($big.Level -eq 'bad' -and $big.Cause -eq 'RAM' -and $big.Title -match 'RAM 검사에서 오류 3000000000 건') "RAM 판정 유지 ($($big.Title))"
+    Assert ((Get-BlackboxDoneText (& $wr 'p7big2.csv' (@(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'ram' 98 0 0 1 5100000000 }) + @($stop)))) -match '결과: 블랙박스: RAM 검사에서 오류 5100000000 건') '완료 안내에도 판정'
+    # 2) 직접 설정에서 RAM 검사만 돌던 중 꺼짐 (모든 코어를 써서 CPU 98%) → RAM 쪽 (파워 단정 아님)
+    $man = Read-BlackboxAnalysis (& $wr 'p7man.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 98 0 0 1 0 }))
+    Assert ($man.Abrupt -and $man.Cause -eq 'RAM' -and $man.Title -match 'RAM 검사 중 꺼짐') "RAM 검사만 → RAM ($($man.Cause) $($man.Title))"
+    $manC = Read-BlackboxAnalysis (& $wr 'p7man2.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 98 1 0 1 0 }))
+    Assert ($manC.Cause -eq 'PSU' -and $manC.Title -match '고부하') "대조: CPU 부하도 걸려 있으면 파워 ($($manC.Title))"
+    $manI = Read-BlackboxAnalysis (& $wr 'p7man3.csv' @(1..120 | ForEach-Object { & $mk ($t0.AddSeconds($_)) 'manual' 5 0 0 0 0 }))
+    Assert ($manI.Title -match '낮은 부하') "대조: 아무 부하 없으면 낮은 부하 ($($manI.Title))"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in @($big, $man)) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 if ($script:fail) { exit 1 } else { exit 0 }   # 테스트 중 실행한 자식 프로세스의 종료 코드가 남지 않도록

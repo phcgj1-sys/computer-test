@@ -1550,7 +1550,7 @@ function Get-PassCertificateHtml($Data) {
     if (-not $pass.Count) { return '' }
     $p = $pass[0]; $end = ([string](Get-Prop $p 'End')).Replace('T', ' '); $min = [int](Get-Num (Get-Prop $p 'Minutes'))
     $shop = [string](Get-Prop (Get-Prop $Data 'Meta') 'Shop')
-    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([int](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
+    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([long](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
     return "<h2>정밀 테스트 통과 확인서</h2><div class='card cmp ok'><p><b>$(HtmlEnc "이 PC 는 $end 에 끝난 단계별 정밀 테스트($min 분)를 모두 통과했습니다.")</b></p>" +
         "<p>$(HtmlEnc '대기 → CPU(연산 검증) → RAM 검사 → GPU·VRAM → 전체 부하 → 전력 출렁임 단계를 꺼짐·오류 없이 마쳤습니다.')</p><p>$(HtmlEnc $err)</p>" +
         (Get-BlackboxStageTable $p) + (Get-RecommendationCheckHtml $p) + "$(if ($shop) { "<p>$(HtmlEnc "점검: $shop")</p>" })<p class='sub'>$(HtmlEnc '확인자 서명: ____________________')</p></div>"
@@ -2125,8 +2125,6 @@ public static class PCCheckRamTest {
     static readonly object lk = new object();
     static readonly List<string> samples = new List<string>();
     static Thread main;
-    static long[][] region;
-    static long[] threadPasses;
     static int generation;
     static Stopwatch clock = new Stopwatch();
     public static string[] Samples { get { lock (lk) { return samples.ToArray(); } } }
@@ -2171,6 +2169,13 @@ public static class PCCheckRamTest {
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     }
     static bool Go(int gen) { return !StopFlag && gen == Volatile.Read(ref generation); }
+    static bool Current(int gen) { return gen == Volatile.Read(ref generation); }
+    // 새 기록을 시작할 때 지난 검사의 오류·반복 수가 넘어오지 않게 (검사가 돌고 있으면 그대로)
+    public static void ResetCounters() {
+        if (Running) return;
+        Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; FailMask = 0; FirstErrorSec = -1; LastError = ""; Threads = 0; RegionMB = 0;
+        lock (lk) { samples.Clear(); }
+    }
     static void Run(int megabytes, int threads, int gen) {
         var bl = new List<long[]>();
         Thread[] ws = null;
@@ -2180,25 +2185,25 @@ public static class PCCheckRamTest {
                 try { bl.Add(new long[BlockLongs]); } catch (OutOfMemoryException) { break; }
             }
             // 한 블록도 못 잡으면 아무것도 시험하지 않은 채 '오류 0' 으로 도는 것을 막음 (화면에서 RAMFAIL 로 기록)
+            if (!Current(gen)) return;   // 메모리를 잡는 사이 새 검사가 시작됨 → 새 검사의 상태를 건드리지 않음
             if (bl.Count == 0) { LastError = "memory allocation failed"; return; }
-            long[][] r = bl.ToArray(); region = r; RegionMB = r.Length * 64;
+            long[][] r = bl.ToArray(); RegionMB = r.Length * 64;
             int n = PlanThreads(r.Length, threads, Environment.ProcessorCount);
-            threadPasses = new long[n]; Threads = n;
+            long[] tp = new long[n]; Threads = n;
             ws = new Thread[n];
             for (int k = 0; k < n; k++) {
                 int id = k, lo = (int)((long)r.Length * k / n), hi = (int)((long)r.Length * (k + 1) / n);
-                ws[k] = new Thread(() => Work(id, lo, hi, gen)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
+                ws[k] = new Thread(() => Work(id, lo, hi, gen, r, tp)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
             }
             foreach (Thread t in ws) t.Start();
             foreach (Thread t in ws) t.Join();
         } catch (Exception e) {
-            LastError = e.Message; StopFlag = true;
+            if (Current(gen)) { LastError = e.Message; StopFlag = true; }
             if (ws != null) foreach (Thread t in ws) { try { if (t != null && t.IsAlive) t.Join(5000); } catch (Exception) { } }
         }
-        finally { region = null; bl.Clear(); Running = false; }
+        finally { bl.Clear(); if (Current(gen)) Running = false; }   // 옛 실행이 끝날 때 새 검사의 Running 을 끄지 않음
     }
-    static void Work(int id, int lo, int hi, int gen) {
-        long[][] r = region; long[] tp = threadPasses; if (r == null || tp == null) return;
+    static void Work(int id, int lo, int hi, int gen, long[][] r, long[] tp) {
         long pass = 0;
         try {
             while (Go(gen)) {
@@ -2220,7 +2225,7 @@ public static class PCCheckRamTest {
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                             a[i] = ~want;
                         }
-                        Done(id, b, g + first, p, 'B', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'B', errs, mask, fw, fg);
                     }
                     // C) 내림차순: ~P 확인 → P (주소 순서를 거꾸로 — 이웃 셀 간섭)
                     for (int b = hi - 1; b >= lo && Go(gen); b--) {
@@ -2231,7 +2236,7 @@ public static class PCCheckRamTest {
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                             a[i] = ~want;
                         }
-                        Done(id, b, g + first, p, 'C', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'C', errs, mask, fw, fg);
                     }
                     // D) 오름차순: P 확인
                     for (int b = lo; b < hi && Go(gen); b++) {
@@ -2241,7 +2246,7 @@ public static class PCCheckRamTest {
                             long want = Base(p, g + i, seed), got = a[i];
                             if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
                         }
-                        Done(id, b, g + first, p, 'D', errs, mask, fw, fg);
+                        Done(gen, id, b, g + first, p, 'D', errs, mask, fw, fg);
                     }
                 }
                 if (!Go(gen)) break;   // 중간에 멈춘 반복은 세지 않음
@@ -2249,17 +2254,18 @@ public static class PCCheckRamTest {
                 lock (lk) {
                     tp[id] = pass;
                     long m = long.MaxValue; foreach (long x in tp) { if (x < m) m = x; }
-                    Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
+                    if (Current(gen)) Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
                 }
             }
-        } catch (Exception e) { lock (lk) { LastError = e.Message; } }
+        } catch (Exception e) { if (Current(gen)) lock (lk) { LastError = e.Message; } }
     }
     static void Inject(long[] a, long g) {
         long ix = Interlocked.Read(ref InjectIndex);
         if (ix < g || ix >= g + a.Length) return;
         if (Interlocked.CompareExchange(ref InjectIndex, -1, ix) == ix) a[ix - g] ^= InjectMask;
     }
-    static void Done(int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+    static void Done(int gen, int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+        if (!Current(gen)) return;   // 옛 실행의 마지막 블록은 새 검사의 진행·오류에 더하지 않음
         Interlocked.Add(ref Progress, 64); Interlocked.Add(ref TestedMB, 64);
         if (errs == 0) return;
         Interlocked.Add(ref Errors, errs);
@@ -2905,6 +2911,7 @@ function Start-Blackbox {
     $pcName = $(if ($script:HideName) { Get-AnonName $env:COMPUTERNAME } else { $env:COMPUTERNAME })
     $path = Join-Path $Dir ("PCCheck_blackbox_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
     $sync = [hashtable]::Synchronized(@{ Stop = $false; Path = $path; Rows = 0; Last = $null; Stage = ''; CpuStress = $false; GpuStress = $false; Error = $null; Done = $false; Events = 0; GpuLog = ''; GpuSeen = ''; Pending = ''; Warn = '' })
+    if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::ResetCounters() }   # 지난 RAM 검사의 오류·반복 수가 이 기록에 넘어오지 않게 (검사 중이면 그대로)
     Write-DurableLine $path ("# PCCheck blackbox,v2,{0},{1},{2}" -f $pcName, (Format-T (Get-Date)), $script:AppVersion)
     Write-DurableLine $path $script:BlackboxCols
     $rs = New-PCRunspace
@@ -3215,7 +3222,7 @@ function Read-BlackboxAnalysis([string]$Path) {
         File = [IO.Path]::GetFileName($Path); Rows = $rows.Count; Stopped = $stopped; Abrupt = $false
         Start = $null; End = $null; Minutes = 0
         MaxGpuTempC = (& $maxOf $rows 'GpuTempC'); MaxGpuPowerW = (& $maxOf $rows 'GpuPowerW'); MaxCpuPct = (& $maxOf $rows 'CpuPct'); MaxBoardTempC = (& $maxOf $rows 'BoardTempC')
-        RamErrors = [int](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
+        RamErrors = [long](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
         RamRegionMB = $(if ($null -ne $ramRegion) { [int]$ramRegion }); RamThreads = $(if ($null -ne $ramThreads) { [int]$ramThreads })
         Last = $null; Events = $events; Level = 'ok'; Cause = ''; Title = ''; Detail = ''
     }
@@ -3262,13 +3269,14 @@ function Read-BlackboxAnalysis([string]$Path) {
 
     # 직전 상태 (마지막 5줄)
     $tail = @($rows | Select-Object -Last 5)
-    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false
+    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false; $ramTail = $false
     foreach ($r in $tail) {
         $c = & $num $r['CpuPct']; $g = & $num $r['GpuUtilPct']; $t = & $num $r['GpuTempC']; $p = & $num $r['GpuPowerW']
         if ($null -ne $c -and $c -gt $lastLoad) { $lastLoad = $c }; if ($null -ne $g -and $g -gt $lastLoad) { $lastLoad = $g }
         if ($null -ne $t -and ($null -eq $lastTemp -or $t -gt $lastTemp)) { $lastTemp = $t }
         if ($null -ne $p -and ($null -eq $lastPow -or $p -gt $lastPow)) { $lastPow = $p }
         if ($r['CpuStress'] -eq '1' -or $r['GpuStress'] -eq '1') { $stress = $true }
+        if ($r['RamTest'] -eq '1') { $ramTail = $true }
     }
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
     # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
@@ -3304,6 +3312,8 @@ function Read-BlackboxAnalysis([string]$Path) {
     $effStage = $res.LastStage
     if ($events.ContainsKey('GPUFAIL')) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
     if ($events.ContainsKey('RAMFAIL') -and $effStage -eq 'ram') { $effStage = 'idle' }   # RAM 검사가 돌지 않았으면 RAM 단계는 사실상 대기
+    # 직접 설정에서 RAM 검사만 돌던 중 꺼짐 → RAM 단계처럼 (RAM 검사 v2 는 모든 코어를 써서 CPU 사용률만 보면 '고부하' 로 보임)
+    if ($effStage -eq 'manual' -and $ramTail -and -not $stress) { $effStage = 'ram' }
     if (-not $stopped) {
         $res.Abrupt = $true; $res.Level = 'bad'
         $stName = $(if ($res.LastStage -and $stageNames.ContainsKey($res.LastStage)) { $stageNames[$res.LastStage] } else { '' })
@@ -3569,7 +3579,7 @@ function Show-BlackboxDialog {
             # VRAM 단독 설정을 그대로 두었으면 정해진 시간 테스트로 (바꿨으면 직접 설정대로)
             $useVram = ($st.PresetPlan -and $manR.Checked -and $gpuChk.Checked -and -not $cpuChk.Checked -and -not $ramChk.Checked)
             $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.RamErrSeen = 0; $st.Hold = 0.0
-            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = 0
+            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = [long](Get-RamTestState).Passes
             if ($st.Auto -or $gpuChk.Checked) {
                 # GPU 부하 도구를 미리 준비 (노하드는 재부팅마다 지워지므로 매번 받음). 실패하면 바로 알림
                 $live.Text = Tr 'GPU 부하 도구 준비 중...'; [Windows.Forms.Application]::DoEvents()

@@ -221,10 +221,15 @@ It 'XMP 판정: Core Ultra 200S 의 기본 DDR5-6400 은 XMP 아님, 다른 CPU 
     Assert-Eq (& $mk 'AMD Ryzen 7 9800X3D' 6000) 1 'Ryzen 6000 은 EXPO'
     Assert-Eq (& $mk 'AMD Ryzen 7 9800X3D' 5600) 0 'Ryzen 5600 은 기본'
 }
-It 'Intel 13·14세대 안내: 대상 데스크톱 모델만 (i5-13400·노트북 제외)' {
-    $mk = { param($cpu) $d = New-Scenario @{}; $d.System.CPU = $cpu; @((Get-Diagnosis -Data $d).Findings | Where-Object { $_.Title -match '13·14세대' }).Count }
-    foreach ($c in '13th Gen Intel(R) Core(TM) i9-13900K', '14th Gen Intel(R) Core(TM) i7-14700KF', '13th Gen Intel(R) Core(TM) i5-13600K', '14th Gen Intel(R) Core(TM) i9-14900') { Assert-Eq (& $mk $c) 1 $c }
-    foreach ($c in '13th Gen Intel(R) Core(TM) i5-13400F', '13th Gen Intel(R) Core(TM) i7-13700H', '13th Gen Intel(R) Core(TM) i5-1335U', 'Intel(R) Core(TM) i7-12700K') { Assert-Eq (& $mk $c) 0 $c }
+It 'Intel 13·14세대 안내: Intel 이 보증을 연장한 데스크톱 24개 모델만 (i5 일반형·T·HX·노트북·가상 머신 제외)' {
+    $mk = { param($cpu, $vm) $d = New-Scenario @{}; $d.System.CPU = $cpu; if ($vm) { $d.System.IsVM = $true }; @((Get-Diagnosis -Data $d).Findings | Where-Object { $_.Title -match '13·14세대' }).Count }
+    foreach ($c in '13th Gen Intel(R) Core(TM) i9-13900K', 'Intel(R) Core(TM) i7-14700KF', '13th Gen Intel(R) Core(TM) i5-13600K', 'Intel(R) Core(TM) i9-14900', 'Intel(R) Core(TM) i9-14900KS', 'Intel(R) Core(TM) i7-14790F', '13th Gen Intel(R) Core(TM) i7-13700F', 'Intel(R) Core(TM) i5-14600KF') { Assert-Eq (& $mk $c) 1 $c }
+    foreach ($c in '13th Gen Intel(R) Core(TM) i5-13400F', '13th Gen Intel(R) Core(TM) i7-13700H', '13th Gen Intel(R) Core(TM) i5-1335U', 'Intel(R) Core(TM) i7-12700K', '13th Gen Intel(R) Core(TM) i9-13900T', 'Intel(R) Core(TM) i7-14700T', 'Intel(R) Core(TM) i5-14600', '13th Gen Intel(R) Core(TM) i5-13600T', '13th Gen Intel(R) Core(TM) i7-13650HX', 'Intel(R) Core(TM) i9-14900HX', '13th Gen Intel(R) Core(TM) i9-13980HX', '13th Gen Intel(R) Core(TM) i7-13700TE', 'Intel(R) Core(TM) i3-14100') { Assert-Eq (& $mk $c) 0 $c }
+    Assert-Eq (& $mk 'Intel(R) Core(TM) i9-14900K' $true) 0 '가상 머신은 판단하지 않음'
+    # Intel 보증 연장 24개 모델 전부 (두 가지 이름 형식) — 정규식에서 한 모델이 빠져도 잡히게
+    $sku = @(foreach ($g in 13, 14) { "i9-${g}900KS", "i9-${g}900K", "i9-${g}900KF", "i9-${g}900F", "i9-${g}900", "i7-${g}700K", "i7-${g}700KF", "i7-${g}700F", "i7-${g}700", "i7-${g}790F", "i5-${g}600K", "i5-${g}600KF" })
+    Assert-Eq $sku.Count 24 '24개 모델'
+    foreach ($s in $sku) { foreach ($pre in '13th Gen Intel(R) Core(TM) ', 'Intel(R) Core(TM) ') { Assert (Get-RaptorVminStatus ([ordered]@{ System = [ordered]@{ CPU = "$pre$s" } })).Applies "$pre$s" } }
 }
 It 'JSON 재분석(-FromJson): PowerShell 7 에서도 날짜가 원래 형식 유지 (11/19/2026 같은 지역 형식 아님)' {
     $d = New-Scenario @{ Shutdowns = @([ordered]@{ T = (T 2); Code = ''; PowerButton = $false }) }
@@ -606,6 +611,7 @@ It '견고성: 숫자 칸에 [N/A]·문자·빈 값이 있어도(손으로 고�
             @('Blackbox.Cause', { param($d) $d.Blackbox = @([ordered]@{ Level = 'bad'; Cause = $v; Title = 't'; End = (T 1) }) }),
             @('LogCoverage', { param($d) $d.LogCoverage = $v }),
             @('Encryption', { param($d) $d.Encryption = $v }),
+            @('System.Microcode', { param($d) $d.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $d.System.CpuSig = $v; $d.System.Microcode = $v; $d.System.MicrocodeBios = $v }),
             @('Encryption.Protection', { param($d) $d.Encryption = [ordered]@{ Source = $v; Drive = $v; Protection = $v; Conversion = $v; RecoveryPassword = $v } }),
             @('Encryption.On', { param($d) $d.Encryption = [ordered]@{ Source = 'wmi'; Drive = $v; Protection = 'on'; Conversion = $v; RecoveryPassword = $v } }),
             @('LogCoverage.System', { param($d) $d.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = $v; Records = $v; SizeMB = $v; MaxMB = $v; Full = $v }; Clears = @([ordered]@{ T = $v; Channel = 'System' }, $v) } }),
@@ -2019,6 +2025,13 @@ It '영어 보고서·요약에 한글이 남지 않음 (모든 시나리오)' {
         $x.Blackbox += (Read-BlackboxAnalysis (New-Bb2File 'en-g.csv' (Rep 3 @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUFAIL ; GPULOST', 3)) -Stop))
 
         $all += $x
+        # 가상 머신이 아닌 Intel 13·14세대 (위 $x 는 가상 머신 안내용이라 Intel 안내가 빠짐): 예전·근본 수정·최신 마이크로코드 + CPU 오류 + BitLocker
+        foreach ($mc in '0x129', '0x12B', '0x12F') {
+            $iv = New-Scenario @{ Whea = @([ordered]@{ T = (T 2); Id = 19; Level = 3; Comp = 'Processor Core'; Msg = 'x' }) }
+            $iv.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $iv.System.CpuSig = '0xB0671'; $iv.System.Microcode = $mc; $iv.System.MicrocodeBios = '0x11D'
+            $iv.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+            $all += $iv
+        }
         foreach ($d in $all) {
             $dx = Get-Diagnosis -Data $d
             $dx.Previous = [ordered]@{ Created = (T 3); Health = 50; New = [ordered]@{ PowerLoss = 1; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0 }; NewTotal = 1 }
@@ -3013,6 +3026,138 @@ It '블랙박스 (RAM 검사 v2 검토 반영): 오류 21억 건이 넘어도 RA
     Assert ($manI.Title -match '낮은 부하') "대조: 아무 부하 없으면 낮은 부하 ($($manI.Title))"
     $old = $script:UiLang; $script:UiLang = 'en'
     try { foreach ($x in @($big, $man)) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
+It 'Intel 13·14세대 마이크로코드: 레지스트리 리비전(8바이트·4바이트·DWORD)·CPU 서명(ProcessorId·Identifier) 해석' {
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0))) 0x12B '8바이트: 뒤 4바이트 (0x12B)'
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0, 0, 0, 0, 9, 8, 0, 0))) 0x809 '실제 reg 출력 0000000009080000 → 0x809'
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0, 0, 0, 0, 0x1E, 0, 0, 0))) 0x1E 'Mozilla 예 000000001E000000 → 0x1E'
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0x2F, 1, 0, 0))) 0x12F '새 Windows 11 4바이트 2F010000 → 0x12F'
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0x1D, 1, 0, 0))) 0x11D '1D 01 00 00 → 0x11D'
+    Assert-Eq (ConvertFrom-UpdateRevision ([byte[]](0x15, 0x12, 0x20, 0x0A, 0, 0, 0, 0))) 0x0A201215 '뒤가 0 이면 앞 4바이트 (AMD)'
+    Assert-Eq (ConvertFrom-UpdateRevision 303) 0x12F 'DWORD (Current Record Version)'
+    foreach ($x in @($null, ([byte[]](0, 0, 0, 0, 0, 0, 0, 0)), ([byte[]](255, 255, 255, 255)), -1, 0, 'abc', ([byte[]](1, 2)))) { Assert ($null -eq (ConvertFrom-UpdateRevision $x)) "모름: $x" }
+    Assert-Eq (Get-CpuSignature 'BFEBFBFF000B0671' '') 0xB0671 'ProcessorId 뒤 8자리 (i9-13900K)'
+    Assert-Eq (Get-CpuSignature 'BFEBFBFF000B06F2' '') 0xB06F2 'C0 (i5-13400)'
+    Assert-Eq (Get-CpuSignature '178BFBFF00A20F12' '') 0xA20F12 'AMD'
+    Assert-Eq (Get-CpuSignature '' 'Intel64 Family 6 Model 183 Stepping 1') 0xB0671 'Identifier 에서 (모델 183 = 0xB7)'
+    Assert-Eq (Get-CpuSignature '0000000000000000' 'Intel64 Family 6 Model 191 Stepping 2') 0xB06F2 'ProcessorId 가 0 이면 Identifier'
+    Assert-Eq (Get-CpuSignature $null 'AMD64 Family 25 Model 33 Stepping 2') 0xA20F12 'AMD 확장 패밀리'
+    Assert ($null -eq (Get-CpuSignature '' '')) '모름'; Assert ($null -eq (Get-CpuSignature 'xyz' 'Family 6 Model 999 Stepping 1')) '잘못된 값'
+    $old = [pscustomobject]@{ Identifier = 'Intel64 Family 6 Model 183 Stepping 1'; 'Update Revision' = [byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0); 'Previous Update Revision' = [byte[]](0, 0, 0, 0, 0x1D, 1, 0, 0) }
+    $mi = Get-MicrocodeInfo '' $old
+    Assert-Eq $mi.Sig '0xB0671' '서명'; Assert-Eq $mi.Rev '0x12B' '실행 중'; Assert-Eq $mi.BiosRev '0x11D' 'BIOS'
+    # 두 형식이 함께 있으면 새 값(Current/Firmware Record Version)이 우선 — 예전 값은 일부러 다르게 (0x12B·0x11D)
+    $new = [pscustomobject]@{ 'Current Record Version' = 303; 'Firmware Record Version' = 299; 'Update Revision' = [byte[]](0x2B, 1, 0, 0); 'Previous Update Revision' = [byte[]](0, 0, 0, 0, 0x1D, 1, 0, 0) }
+    $mi2 = Get-MicrocodeInfo 'BFEBFBFF000B0671' $new
+    Assert-Eq $mi2.Rev '0x12F' '새 Windows 11: Current Record Version'; Assert-Eq $mi2.BiosRev '0x12B' 'Firmware Record Version'; Assert-Eq $mi2.Sig '0xB0671' 'ProcessorId'
+    $none = Get-MicrocodeInfo 'BFEBFBFF000B0671' $null
+    Assert ($none.Rev -eq '' -and $none.BiosRev -eq '' -and $none.Sig -eq '0xB0671') '레지스트리를 못 읽으면 빈 값'
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    Assert ($src -match 'Get-MicrocodeInfo \(\[string\]\$cpu\.ProcessorId\) \$cpuReg') '수집 단계에서 사용'
+    Assert ($src -match "Get-ItemProperty 'HKLM:\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0'") '읽기 전용 레지스트리'
+}
+It 'Intel 13·14세대 마이크로코드: 0x12B 전이면 BIOS 업데이트 경고, 0x12B~0x12F 전은 권장, 최신이면 보호됨, 최신인데 CPU 오류면 열화·보증 안내 (영어)' {
+    $mk = { param($cpu, $sig, $rev, $over) if (-not $over) { $over = @{} }; $d = New-Scenario $over; $d.System.CPU = $cpu; $d.System.CpuSig = $sig; $d.System.Microcode = $rev; $d }
+    $f13 = { param($dx) , @(@($dx.Findings) | Where-Object { $_.Title -match '13·14세대' }) }   # 한 개여도 배열로 (풀리면 사전의 Count·[0] 이 됨)
+    $a = & $mk '13th Gen Intel(R) Core(TM) i9-13900K' '0xB0671' '0x129'
+    Assert-Eq (Get-RaptorVminStatus $a).State 'old' '0x129 는 근본 수정 전'
+    $dx = Get-Diagnosis -Data $a; $f = & $f13 $dx
+    Assert ($f.Count -eq 1 -and $f[0].Level -eq 'warn' -and $f[0].Title -match 'BIOS 업데이트 필요 \(마이크로코드 0x129 → 0x12F 이상\)') "old: $($f.Title)"
+    Assert ($f[0].Detail -match '근본 수정\(0x12B\)이 없습니다' -and $f[0].Detail -notmatch 'RMA') '오류가 없으면 보증 안내 없음'
+    Assert (-not (@($dx.Causes) | Where-Object { $_.Key -eq 'CPU_OC' })) '오류가 없으면 원인 점수 없음'
+    $b = & $mk 'Intel(R) Core(TM) i7-14700K' '0xB0671' '0x12B'; $fb = & $f13 (Get-Diagnosis -Data $b)
+    Assert ($fb[0].Level -eq 'info' -and $fb[0].Title -match '마이크로코드 0x12B \(근본 수정 적용, 0x12F 이상 권장\)') "partial: $($fb.Title)"
+    $c = & $mk 'Intel(R) Core(TM) i9-14900KF' '0xB0671' '0x12F'; $dc = Get-Diagnosis -Data $c; $fc = & $f13 $dc
+    Assert ($fc[0].Level -eq 'info' -and $fc[0].Title -match '마이크로코드 0x12F \(보호 적용됨\)') "ok: $($fc.Title)"; Assert-Eq $dc.Grade '양호' '최신이면 양호'
+    Assert-Eq (Get-RaptorVminStatus (& $mk 'Intel(R) Core(TM) i9-14900K' '0xB0671' '0x137')).State 'ok' '더 새 리비전(0x137)도 보호됨'
+    $w = & $mk 'Intel(R) Core(TM) i9-14900K' '0xB0671' '0x12F' @{ Whea = @([ordered]@{ T = (T 1); Id = 19; Level = 3; Comp = 'Processor Core'; Msg = 'corrected' }) }
+    $dw = Get-Diagnosis -Data $w; $fw = & $f13 $dw
+    Assert ($fw[0].Level -eq 'warn' -and $fw[0].Title -match '마이크로코드 0x12F 인데도 CPU 오류') "최신인데 WHEA 19: $($fw.Title)"
+    Assert ($fw[0].Detail -match 'RMA' -and $fw[0].Detail -match '최대 5년') '보증 안내'; Assert (@($dw.Causes) | Where-Object { $_.Key -eq 'CPU_OC' }) 'CPU 원인 점수 (+10)'
+    $ill = & $mk 'Intel(R) Core(TM) i9-14900K' '0xB0671' '0x12F' @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x1e'; Params = @('0xffffffffc000001d', '0x0', '0x0', '0x0') }) }
+    Assert ((& $f13 (Get-Diagnosis -Data $ill))[0].Title -match '인데도 CPU 오류') '잘못된 CPU 명령(0xC000001D)도 CPU 오류 근거'
+    Assert ((Get-BugParamHint '0x1e' @('0xffffffffc000001d')) -match '잘못된 CPU 명령') '블루스크린 매개변수 해석'
+    $gpu = & $mk 'Intel(R) Core(TM) i9-14900K' '0xB0671' '0x12F' @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x116' }) }
+    Assert ((& $f13 (Get-Diagnosis -Data $gpu))[0].Level -eq 'info') '그래픽 블루스크린(0x116)은 CPU 열화 근거 아님'
+    $ow = & $mk '13th Gen Intel(R) Core(TM) i9-13900K' '0xB0671' '0x11D' @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x124' }) }
+    $ow.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+    $ow.System.BIOSDate = (T 1500)
+    $dow = Get-Diagnosis -Data $ow; $fo = & $f13 $dow
+    Assert ($fo[0].Detail -match '업데이트 뒤에도 계속되면 CPU 보증\(RMA\)' -and $fo[0].Detail -match 'BitLocker') "오류 + 예전 마이크로코드 + BitLocker: $($fo[0].Detail)"
+    Assert (-not (@($dow.Findings) | Where-Object { $_.Title -match 'BIOS 가 오래됨' })) 'BIOS 업데이트 안내가 겹치지 않게'
+    $amd = New-Scenario @{ BugChecks = @([ordered]@{ T = (T 1); Code = '0x124' }) }; $amd.System.BIOSDate = (T 1500)
+    Assert (@((Get-Diagnosis -Data $amd).Findings) | Where-Object { $_.Title -match 'BIOS 가 오래됨' }) '대조: 다른 CPU 는 오래된 BIOS 안내 그대로'
+    $un = & $mk '13th Gen Intel(R) Core(TM) i9-13900K' '' ''; $fu = & $f13 (Get-Diagnosis -Data (RoundTrip $un))
+    Assert ($fu[0].Title -eq 'Intel 13·14세대 CPU' -and $fu[0].Detail -match '0x12F 이상') '마이크로코드를 모르면(예전 JSON) BIOS 업데이트 안내만'
+    $mis = & $mk 'Intel(R) Core(TM) i9-14900K' '0xB06F2' '0x3E'
+    Assert (-not (Get-RaptorVminStatus $mis).Applies) '서명이 다르면(0xB06F2) 0x12B 와 비교하지 않음'
+    $hx = & $mk '13th Gen Intel(R) Core(TM) i7-13650HX' '0xB0671' '0x12B'
+    Assert (-not (Get-RaptorVminStatus $hx).Applies) 'HX 노트북은 같은 서명이어도 대상 아님'
+    $rep = & $mk 'Intel(R) Core(TM) i7-14700K' '0xB0671' '0x12B'; $rep.System.MicrocodeBios = '0x11D'; $rep.System.Cores = 20; $rep.System.Threads = 28
+    $h = New-HtmlReport -Data $rep -Dx (Get-Diagnosis -Data $rep)
+    Assert ($h -match 'CPU 서명 / 마이크로코드</td><td>0xB0671 / 0x12B \(BIOS 가 넣은 것은 0x11D') '시스템 정보 줄'
+    Assert ($h -match '\(20C/28T\) &#183; 마이크로코드 0x12B') '부품 요약 CPU 줄'
+    Assert ((New-HtmlReport -Data (New-Scenario @{}) -Dx (Get-Diagnosis -Data (New-Scenario @{}))) -notmatch 'CPU 서명') '예전 JSON 은 줄 없음'
+    Assert-Eq (Get-MicrocodeText ([ordered]@{ CpuSig = '0xB0671'; Microcode = '0x12F'; MicrocodeBios = '0x12F' })) '0xB0671 / 0x12F' '같으면 BIOS 표시 없음'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($d in $a, $b, $c, $w, $ow, $un) { foreach ($x in (& $f13 (Get-Diagnosis -Data $d))) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        $e = Tr (Get-BugParamHint '0x1e' @('0xffffffffc000001d')); Assert ($e -notmatch '[가-힣]') "영어: $e"
+        $he = New-HtmlReport -Data $rep -Dx (Get-Diagnosis -Data $rep); $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+        Assert ($he -match 'CPU signature / microcode' -and $he -match 'BIOS provided 0x11D') '영어 줄'
+    } finally { $script:UiLang = $old }
+}
+It 'Intel 13·14세대 CPU 오류 근거: 0x124 매개변수(PCIe·NMI 제외)·해결된 블랙박스 제외·_M 블루스크린·덤프, 기록 지움은 판단 보류 (영어)' {
+    $mk = { param($rev, $over) if (-not $over) { $over = @{} }; $d = New-Scenario $over; $d.System.CPU = 'Intel(R) Core(TM) i9-14900K'; $d.System.CpuSig = '0xB0671'; $d.System.Microcode = $rev; $d }
+    $f13 = { param($d) , @(@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match '13·14세대' -or $_.Title -match '인데도 CPU 오류' }) }
+    $ev = { param($d) (& $f13 $d)[0].Title -match '인데도 CPU 오류' }
+    # 0x124: 첫 매개변수 4(PCIe)·3(NMI)는 장치·메인보드 쪽 — CPU 열화 근거 아님, 0(Machine Check)·1(CMC)·모름은 근거
+    $pcie = & $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x4', '0xffffb30f2c8a4028', '0xb2000000', '0x10005') }) }
+    Assert (-not (& $ev $pcie)) 'PCIe 오류(매개변수 4)는 CPU 근거 아님'
+    Assert (-not (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x3', '0x0', '0x0', '0x0') }) }))) 'NMI(매개변수 3)도 아님'
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x0', '0xffffb30f2c8a4028', '0xbe000000', '0x800400') }) })) 'Machine Check(매개변수 0)는 근거'
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x124' }) })) '매개변수를 모르면 근거 (예전 JSON)'
+    # 갑작스런 종료 기록(41)의 0x124 는 매개변수가 없음 — 같은 때 블루스크린 기록에 매개변수가 있으면 그것으로 판단
+    $sh = & $mk '0x12F' @{ Shutdowns = @([ordered]@{ T = (T 3); Code = '0x124'; PowerButton = $false; Sleep = $false }); BugChecks = @([ordered]@{ T = (T 3); Code = '0x124'; Params = @('0x4', '0x0', '0x0', '0x0') }) }
+    Assert (-not (& $ev $sh)) '같은 사건의 매개변수 4 를 따름'
+    Assert (& $ev (& $mk '0x12F' @{ Shutdowns = @([ordered]@{ T = (T 3); Code = '0x124'; PowerButton = $false; Sleep = $false }) })) '41 만 있으면(매개변수 모름) 근거'
+    $dm = & $mk '0x12F' @{ Dumps = @([ordered]@{ T = (T 3); Name = 'a.dmp'; Code = '0x124'; Params = @('0x0', '0x0', '0x0', '0x0'); SizeKB = 300 }) }
+    Assert (& $ev $dm) '덤프의 Machine Check 도 근거'
+    Assert (& $ev (& $mk '0x12F' @{ Dumps = @([ordered]@{ T = (T 3); Name = 'b.dmp'; Code = '0x1000007e'; Params = @('0xffffffffc000001d', '0x0', '0x0', '0x0'); SizeKB = 300 }) })) '덤프의 잘못된 CPU 명령도 근거'
+    # _M 형식(0x1000007E·0x1000008E)도 0xC000001D 로 근거 + 보고서 해석
+    Assert (& $ev (& $mk '0x12F' @{ BugChecks = @([ordered]@{ T = (T 3); Code = '0x1000007e'; Params = @('0xffffffffc000001d', '0xfffff80312345678', '0x0', '0x0') }) })) '0x1000007E 도 근거'
+    Assert ((Get-BugParamHint '0x1000008E' @('0xffffffffc000001d')) -match '잘못된 CPU 명령') '0x1000008E 해석'
+    Assert ((Get-BugParamHint '0x1000007E' @('0xffffffffc0000005')) -match 'Access violation') '0x1000007E 접근 위반 해석'
+    # 블랙박스 CPU 연산 오류: 뒤에 전 단계 통과 기록이 있으면 해결된 것 — 근거 아님 (보고서가 서로 다른 말을 하지 않게)
+    $bad = [ordered]@{ Level = 'bad'; Cause = 'CPU_OC'; Title = '블랙박스: CPU 연산 오류 3 건 뒤 꺼짐 (CPU 불안정 의심)'; Detail = 'x'; End = (T 10); CpuErrors = 3 }
+    $pass = [ordered]@{ Level = 'ok'; Cause = ''; Title = '블랙박스: 단계별 정밀 테스트 전 단계 통과 (60 분)'; Detail = 'x'; End = (T 2); CpuErrors = 0 }
+    $fixd = & $mk '0x12F'; $fixd.Blackbox = @($bad, $pass)
+    Assert (-not (& $ev $fixd)) '해결된 블랙박스 오류는 근거 아님'; Assert (-not (& $ev (RoundTrip $fixd))) 'JSON 으로 다시 읽어도'
+    $dfx = Get-Diagnosis -Data $fixd
+    Assert (@($dfx.Findings) | Where-Object { $_.Title -match '\(이후 테스트 통과\)' }) '블랙박스는 해결로 표시'
+    $still = & $mk '0x12F'; $still.Blackbox = @($bad)
+    Assert (& $ev $still) '대조: 통과 기록이 없으면 근거'
+    $later = & $mk '0x12F'; $later.Blackbox = @($pass, [ordered]@{ Level = 'bad'; Cause = 'CPU_OC'; Title = 'x'; Detail = 'x'; End = (T 1); CpuErrors = 2 })
+    Assert (& $ev $later) '통과 뒤에 다시 생긴 오류는 근거'
+    # 근본 수정(0x12B~0x12E) + CPU 오류 + BitLocker: 0x12F 업데이트 먼저·열화·복구 키
+    $pe = & $mk '0x12B' @{ Whea = @([ordered]@{ T = (T 1); Id = 19; Level = 3; Comp = 'Processor Core'; Msg = 'x' }) }
+    $pe.Encryption = [ordered]@{ Source = 'wmi'; Drive = 'C:'; Protection = 'on'; Conversion = 1; RecoveryPassword = $true }
+    $fp = & $f13 $pe
+    Assert ($fp.Count -eq 1 -and $fp[0].Level -eq 'warn' -and $fp[0].Title -match '마이크로코드 0x12B 인데도 CPU 오류') "partial + 오류: $($fp.Title)"
+    Assert ($fp[0].Detail -match '먼저 마이크로코드 0x12F 이상이 들어간 BIOS' -and $fp[0].Detail -match 'RMA' -and $fp[0].Detail -match 'BitLocker') "자세히: $($fp[0].Detail)"
+    $pb = & $mk '0x12B'; $pb.Encryption = $pe.Encryption; $fpb = & $f13 $pb
+    Assert ($fpb[0].Level -eq 'info' -and $fpb[0].Detail -match 'BitLocker') "partial + BitLocker: $($fpb[0].Detail)"
+    $okb = & $mk '0x12F' @{ Whea = @([ordered]@{ T = (T 1); Id = 18; Level = 2; Comp = 'Processor Core'; Msg = 'x' }) }; $okb.Encryption = $pe.Encryption
+    Assert ((& $f13 $okb)[0].Detail -match 'BitLocker') '최신 + 오류 + BitLocker'
+    # 예전 마이크로코드(경고)여도 Windows 기록이 최근 지워졌으면 '양호' 대신 판단 보류 (163회 규칙)
+    $cl = & $mk '0x129'; $cl.LogCoverage = [ordered]@{ System = [ordered]@{ Oldest = (T 2); Records = 300; SizeMB = 0.5; MaxMB = 20; Full = $false }; Clears = @([ordered]@{ T = (T 2); Channel = 'System' }) }
+    $dcl = Get-Diagnosis -Data $cl
+    Assert-Eq $dcl.Grade '판단 보류 (Windows 기록이 지워짐)' "기록 지움 + 예전 마이크로코드: $($dcl.Grade) $($dcl.Health)"; Assert-Eq (Get-ResultExitCode $dcl) 1 '초록 아님'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($d in $pe, $pb, $okb, $dm) { foreach ($x in (& $f13 $d)) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } }
+        foreach ($h in (Get-BugParamHint '0x1000008E' @('0xffffffffc000001d')), (Get-BugParamHint '0x124' @('0x4'))) { $e = Tr $h; Assert ($e -notmatch '[가-힣]') "영어: $e" }
+    } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

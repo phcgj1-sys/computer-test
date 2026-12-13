@@ -411,6 +411,77 @@ function ConvertTo-NtStatus($v) {
     if ($h -and [uint32]::TryParse($h, [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$r)) { return $r }
     return $null
 }
+function Get-VminRule {
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정 — Intel 발표 기준을 한곳에서 관리 (릴리스 전에 Intel 최신 안내 확인)
+    #  서명 0xB0671 (Raptor Lake B0) · 0x12B 근본 수정 · Intel 현재 권장 0x12F 이상 (메인보드 BIOS 로 배포)
+    return @{ Sig = 0xB0671; Fix = 0x12B; Recommended = 0x12F }
+}
+function ConvertFrom-UpdateRevision($Value) {
+    # 레지스트리 HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0 의 마이크로코드 리비전 → 정수 (순수 함수)
+    #  'Update Revision'·'Previous Update Revision' (REG_BINARY): 8바이트(Windows 10·예전 11 — MSR 0x8B 값, 리비전은 뒤 4바이트) 또는 4바이트(새 Windows 11)
+    #  'Current Record Version'·'Firmware Record Version' (REG_DWORD). 0·0xFFFFFFFF·없음은 모름($null)
+    if ($null -eq $Value) { return $null }
+    $r = $null
+    if ($Value -is [array]) {
+        $b = $null; try { $b = [byte[]]$Value } catch { return $null }
+        if ($b.Length -ge 8) { $r = [int64][BitConverter]::ToUInt32($b, 4); if ($r -eq 0) { $r = [int64][BitConverter]::ToUInt32($b, 0) } }   # 뒤 4바이트가 0 이면 앞 4바이트 (AMD)
+        elseif ($b.Length -ge 4) { $r = [int64][BitConverter]::ToUInt32($b, 0) }
+    } else {
+        try { $r = [int64]$Value -band [int64]4294967295 } catch { return $null }   # DWORD 는 Int32 로 읽혀 음수일 수 있음
+    }
+    if ($null -eq $r -or $r -eq 0 -or $r -eq [int64]4294967295) { return $null }
+    return $r
+}
+function Get-CpuSignature([string]$ProcessorId, [string]$Identifier) {
+    # CPU 서명 = CPUID 1 EAX (패밀리·모델·스테핑) (순수 함수)
+    #  Win32_Processor.ProcessorId 는 EDX 8자리 + EAX 8자리 (예: BFEBFBFF000B0671), 없으면 'Intel64 Family 6 Model 183 Stepping 1' 에서 계산
+    $id = "$ProcessorId".Trim()
+    if ($id -match '^[0-9A-Fa-f]{16}$') {
+        $eax = [Convert]::ToInt64($id.Substring(8, 8), 16) -band 0x0FFF3FFF   # 프로세서 종류·예약 비트 제외
+        if ($eax -ne 0) { return [int64]$eax }
+    }
+    if ("$Identifier" -match 'Family (\d+) Model (\d+) Stepping (\d+)') {
+        $f = [int]$Matches[1]; $m = [int]$Matches[2]; $s = [int]$Matches[3]
+        if ($f -lt 1 -or $f -gt 270 -or $m -gt 255 -or $s -gt 15) { return $null }
+        if ($f -ne 6 -and $f -lt 15 -and $m -gt 15) { return $null }   # 확장 모델은 패밀리 6·15 이상만
+        $bf = [math]::Min($f, 15); $ef = $f - $bf   # 패밀리 15 넘는 부분은 확장 패밀리 (AMD)
+        return [int64](($ef -shl 20) -bor (($m -shr 4) -shl 16) -bor ($bf -shl 8) -bor (($m -band 15) -shl 4) -bor $s)
+    }
+    return $null
+}
+function Get-MicrocodeInfo([string]$ProcessorId, $Reg) {
+    # CPU 서명·지금 쓰는 마이크로코드·BIOS 가 넣은 마이크로코드 → '0xB0671' 같은 글자, 모르면 '' (순수 함수 — 레지스트리는 부르는 쪽에서 읽어 넘김)
+    #  새 Windows 11: 'Current Record Version'(실행 중)·'Firmware Record Version'(BIOS), 그 전: 'Update Revision'·'Previous Update Revision'
+    $sig = Get-CpuSignature $ProcessorId ([string](Get-Prop $Reg 'Identifier'))
+    $cur = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Current Record Version'); if ($null -eq $cur) { $cur = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Update Revision') }
+    $fw = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Firmware Record Version'); if ($null -eq $fw) { $fw = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Previous Update Revision') }
+    $hx = { param($v) if ($null -eq $v) { '' } else { '0x{0:X}' -f $v } }
+    return [ordered]@{ Sig = (& $hx $sig); Rev = (& $hx $cur); BiosRev = (& $hx $fw) }
+}
+function Get-RaptorVminStatus($Data) {
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정 대상인지와 지금 마이크로코드 상태: old(0x12B 전)·partial(0x12B~0x12F 전)·ok·unknown (순수 함수)
+    #  대상 = Intel 이 보증을 연장한 데스크톱 24개 모델 (i9-13900·14900, i7-13700·14700 의 K/KF/KS/F/일반형, i7-13790F·14790F, i5-13600K/KF·14600K/KF)
+    #  T·E·TE·H·HX·U·P·i5 일반형·i3 는 대상 아님. 서명을 알면 0xB0671 일 때만, 가상 머신은 판단하지 않음
+    $res = [ordered]@{ Applies = $false; Rev = $null; BiosRev = $null; State = '' }
+    $sys = Get-Prop $Data 'System'; $k = Get-VminRule
+    if ([bool](Get-Prop $sys 'IsVM')) { return $res }
+    if ([string](Get-Prop $sys 'CPU') -notmatch '(?<![\w-])(i9-1[34]900(KS|KF|K|F)?|i7-1[34]700(KF|K|F)?|i7-1[34]790F|i5-1[34]600(KF|K))(?!\w)') { return $res }
+    $sig = ConvertFrom-HexParam ([string](Get-Prop $sys 'CpuSig'))
+    if ($null -ne $sig -and $sig -ne $k.Sig) { return $res }   # 다른 서명 (자료가 서로 안 맞음) — 넘겨짚지 않음
+    $res.Applies = $true
+    $res.Rev = ConvertFrom-HexParam ([string](Get-Prop $sys 'Microcode')); $res.BiosRev = ConvertFrom-HexParam ([string](Get-Prop $sys 'MicrocodeBios'))
+    $res.State = $(if ($null -eq $res.Rev -or $res.Rev -eq 0) { 'unknown' } elseif ($res.Rev -lt $k.Fix) { 'old' } elseif ($res.Rev -lt $k.Recommended) { 'partial' } else { 'ok' })
+    return $res
+}
+function Get-MicrocodeText($Sys) {
+    # 보고서 '시스템 정보'의 CPU 서명·마이크로코드 줄 (예전 JSON 은 줄 없음)
+    $sig = [string](Get-Prop $Sys 'CpuSig'); $rev = [string](Get-Prop $Sys 'Microcode'); $bios = [string](Get-Prop $Sys 'MicrocodeBios')
+    if (-not $sig -and -not $rev) { return '' }
+    $t = "$(if ($sig) { $sig } else { '-' }) / $(if ($rev) { $rev } else { '-' })"
+    $rv = ConvertFrom-HexParam $rev; $bv = ConvertFrom-HexParam $bios
+    if ($null -ne $rv -and $null -ne $bv -and $rv -gt $bv) { $t += " (BIOS 가 넣은 것은 $bios — Windows 가 더 새 마이크로코드를 넣음)" }
+    return $t
+}
 function Get-BugParamHint([string]$Code, $Params) {
     # 블루스크린 매개변수로 원인을 한 단계 더 좁힘 (흔한 코드만, 모르면 빈 값)
     $p = @($Params | ForEach-Object { ConvertFrom-HexParam $_ })
@@ -423,8 +494,9 @@ function Get-BugParamHint([string]$Code, $Params) {
         '0x9f' { if ($p[0] -eq 3) { return '장치가 절전·깨우기 전환을 끝내지 못함 — 장치 드라이버(USB·네트워크·그래픽) 업데이트' } elseif ($p[0] -eq 4) { return '전원 전환 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x133' { if ($p[0] -eq 0) { return '한 드라이버 작업이 너무 오래 걸림 — 저장장치(SSD 펌웨어)·네트워크 드라이버' } elseif ($p[0] -eq 1) { return '드라이버 작업이 누적되어 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x1a' { if ($p[0] -eq 0x41790) { return '메모리 페이지 표 손상 — RAM 불량에서 흔함 (XMP 끄고 RAM 검사)' } elseif ($p[0] -eq 0x61941) { return '잘못된 메모리 주소 참조 — 드라이버 또는 RAM' } }
-        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
- return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($st -eq [uint32]2147483651) { return '디버그 중단점 — 드라이버 오류' } }
+        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
+ return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($st -eq [uint32]2147483651) { return '디버그 중단점 — 드라이버 오류' }
+            elseif ($st -eq [uint32]3221225501) { return '잘못된 CPU 명령(Illegal instruction) — CPU 불안정(전압·오버클럭) 또는 드라이버' } }   # 0xC000001D
     }
     return ''
 }
@@ -561,6 +633,10 @@ function Invoke-Collect {
                 IsLaptop = [bool]($cs.PCSystemType -eq 2)   # 2 = Mobile (노트북)
                 IsVM = [bool]($cs.HypervisorPresent -and ("$($cs.Manufacturer) $($cs.Model)" -match 'Virtual|VMware|QEMU|KVM|Xen|Parallels|VirtualBox|Hyper-V|Amazon EC2|Google Compute'))
             }
+            # CPU 서명(CPUID)·마이크로코드 리비전 — Intel 13·14세대 전압 문제 확인용 (레지스트리 읽기만)
+            $cpuReg = $null; try { $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop } catch {}
+            $mc = Get-MicrocodeInfo ([string]$cpu.ProcessorId) $cpuReg
+            $D.System.CpuSig = $mc.Sig; $D.System.Microcode = $mc.Rev; $D.System.MicrocodeBios = $mc.BiosRev
             $D.Batteries = @(Get-BatteryInfo)
         } }
         @{ Name = '그래픽카드';             Run = {
@@ -959,7 +1035,7 @@ function Get-BatteryWearPct($Battery) {
 function Get-PartsSummary($Data) {
     # AIDA64 요약처럼 부품을 한눈에 (보고서 위쪽 표) — 항목·내용 쌍
     $s = Get-Prop $Data 'System'; $rows = @()
-    $cpu = [string](Get-Prop $s 'CPU'); if ($cpu) { $rows += , @('CPU', "$cpu$(if (Get-Prop $s 'Cores') { " ($(Get-Prop $s 'Cores')C/$(Get-Prop $s 'Threads')T)" })") }
+    $cpu = [string](Get-Prop $s 'CPU'); if ($cpu) { $rows += , @('CPU', "$cpu$(if (Get-Prop $s 'Cores') { " ($(Get-Prop $s 'Cores')C/$(Get-Prop $s 'Threads')T)" })$(if ($mcv = [string](Get-Prop $s 'Microcode')) { " · 마이크로코드 $mcv" })") }
     $mb = [string](Get-Prop $s 'Board'); if ($mb) { $rows += , @('메인보드', "$mb$(if (Get-Prop $s 'BIOS') { " · BIOS $(Get-Prop $s 'BIOS')" })") }
     $dm = @(Get-Arr (Get-Prop $Data 'Dimms'))
     if ($dm.Count) {
@@ -1361,27 +1437,61 @@ function Get-Diagnosis {
     }
     $biosD = ConvertTo-Date (Get-Prop $sys 'BIOSDate')
     $cpuName = [string](Get-Prop $sys 'CPU')
-    # 불안정 이슈 대상: 데스크톱 13·14세대 i9·i7 과 i5-13600/14600 이상 (i5-13400 등 하위 모델·노트북 H/U/P 제외)
-    if ($cpuName -match '(i9-1[34]\d{3}|i7-1[34]\d{3}|i5-1[34][6-9]\d{2})(?![\dHUP])' ) {
-        & $find 'info' 'CPU_OC' 'Intel 13·14세대 CPU' 'BIOS 를 최신(마이크로코드 0x12B 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.' 0
-        if ($crashes.Count -or $whea.Count) { & $add 'CPU_OC' 10 'Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)' }
-    }
-    if ($biosD -and ($now - $biosD).TotalDays -gt 365 * 3 -and ($crashes.Count + $whea.Count) -gt 0) {
-        & $find 'info' 'CPU_OC' "메인보드 BIOS 가 오래됨 ($($biosD.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" '안정성 개선이 포함된 최신 BIOS 를 확인하세요.' 0
-    }
-    if ((Get-Prop $sys 'FastStartup') -eq 1 -and ($plCount + $crashes.Count) -gt 0) {
-        & $find 'info' 'DRIVER' '빠른 시작(Fast Startup) 켜짐' '종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.' 0
-    }
-    # ---- 블랙박스(실시간 기록) — 노하드 등 이벤트 기록이 남지 않는 PC
-    # 수리 후 더 새로운 '전 단계 통과' 기록이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정: 지금 쓰는 마이크로코드로 판단 (값을 모르면 BIOS 업데이트 안내만)
+    # 수리 후 더 새로운 '전 단계 통과' 블랙박스 기록이 있으면 그 이전 실패 기록은 해결된 것으로 봄 (아래 Intel CPU 오류 근거·블랙박스 안내가 같은 기준)
     $bbAll = @(Get-Arr (Get-Prop $Data 'Blackbox'))
-    $bbLaptop = Test-Laptop $Data
     $passT = $null
     foreach ($bb in $bbAll) {
         if ([string](Get-Prop $bb 'Level') -eq 'ok' -and [string](Get-Prop $bb 'Title') -match '전 단계 통과') {
             $e = ConvertTo-Date (Get-Prop $bb 'End'); if ($e -and ($null -eq $passT -or $e -gt $passT)) { $passT = $e }
         }
     }
+    $vmin = Get-RaptorVminStatus $Data
+    if ($vmin.Applies) {
+        $vk = Get-VminRule; $vx = { param($v) '0x{0:X}' -f $v }
+        # CPU 자체 오류 근거: WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령(0xC000001D), 블랙박스 CPU 연산 검증 오류
+        #  (0x7E·0x8E 는 _M 형식 0x1000007E·0x1000008E 로도 기록됨)
+        $ill = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' -and (ConvertTo-NtStatus @(Get-Arr (Get-Prop $_ 'Params'))[0]) -eq [uint32]3221225501 }).Count
+        # 0x124 는 첫 매개변수가 0(Machine Check)·1(CMC)이거나 모를 때만 CPU 근거 — 3(NMI)·4(PCIe)는 메인보드·확장 카드·장치 쪽 (보고서 블루스크린 표의 해석과 같게)
+        #  매개변수는 같은 사건(30분 안)의 블루스크린 기록·덤프에서 (갑작스런 종료 기록에는 매개변수가 없음)
+        $w124 = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -eq '0x124' })
+        $c124 = 0
+        foreach ($x in @($crashes | Where-Object { $_.Code -eq '0x124' })) {
+            $p0 = $null
+            foreach ($w in $w124) {
+                $wt = ConvertTo-Date (Get-Prop $w 'T'); $wp = @(Get-Arr (Get-Prop $w 'Params'))
+                if ($x.T -and $wt -and $wp.Count -and [math]::Abs(($x.T - $wt).TotalMinutes) -lt 30) { $p0 = ConvertFrom-HexParam ([string]$wp[0]); if ($null -ne $p0) { break } }
+            }
+            if ($null -eq $p0 -or $p0 -le 1) { $c124++ }
+        }
+        $cpuEv = @($whea | Where-Object { (Get-Num (Get-Prop $_ 'Id')) -in 18, 19 }).Count + @($crashes | Where-Object { $_.Code -eq '0x101' }).Count + $c124 + $ill +
+            @($bbAll | Where-Object { (Get-Num (Get-Prop $_ 'CpuErrors')) -gt 0 -and -not ($passT -and ($be = ConvertTo-Date (Get-Prop $_ 'End')) -and $be -lt $passT) }).Count
+        $bl = $(if ([string](Get-Prop (Get-Prop $Data 'Encryption') 'Protection') -eq 'on') { ' BitLocker 가 켜져 있으니 BIOS 업데이트 전에 48자리 복구 키를 먼저 확인하세요.' } else { '' })
+        $upd = "메인보드 제조사 사이트에서 마이크로코드 $(& $vx $vk.Recommended) 이상이 들어간 최신 BIOS 로 업데이트하고, BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰세요."
+        $rma = 'CPU 보증(RMA) 문의: 정품 박스 CPU 는 Intel 고객지원, 벌크(트레이) CPU 는 구입처, 완제품 PC 는 제조사. Intel 은 이 CPU 들의 보증을 2년 연장했습니다(구입일로부터 최대 5년).'
+        if ($vmin.State -eq 'old') {
+            & $find 'warn' 'CPU_OC' "Intel 13·14세대 전압 문제: BIOS 업데이트 필요 (마이크로코드 $(& $vx $vmin.Rev) → $(& $vx $vk.Recommended) 이상)" ("이 CPU 는 Intel 이 인정한 전압(Vmin) 불안정 문제 대상인데, 지금 마이크로코드에는 근본 수정(0x12B)이 없습니다. $upd 마이크로코드는 더 나빠지는 것을 막을 뿐 이미 열화된 CPU 를 고치지는 못합니다." + $(if ($cpuEv) { " 이미 CPU 오류가 기록되어 있으니, 업데이트 뒤에도 계속되면 $rma" } else { '' }) + $bl) 3
+        } elseif ($vmin.State -in 'partial', 'ok' -and $cpuEv) {
+            & $find 'warn' 'CPU_OC' "마이크로코드 $(& $vx $vmin.Rev) 인데도 CPU 오류 — Intel 13·14세대 CPU 가 이미 열화됐을 수 있음" ("전압 문제 보호는 적용되어 있지만 CPU 오류(WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령, 연산 검증 오류)가 기록되었습니다. 이미 열화된 CPU 는 마이크로코드로 고쳐지지 않습니다." + $(if ($vmin.State -eq 'partial') { " 먼저 마이크로코드 $(& $vx $vk.Recommended) 이상이 들어간 BIOS 로 업데이트하세요." } else { '' }) + " BIOS 를 기본값으로 초기화(XMP 끄기)하고 다시 시험해도 계속되면 $rma" + $bl) 3
+        } elseif ($vmin.State -eq 'partial') {
+            & $find 'info' 'CPU_OC' "Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 $(& $vx $vmin.Rev) (근본 수정 적용, $(& $vx $vk.Recommended) 이상 권장)" ("근본 수정(0x12B)은 적용되어 있습니다. Intel 은 지금 며칠씩 켜 두고 가벼운 작업만 할 때를 보완한 마이크로코드 $(& $vx $vk.Recommended) 이상을 권장합니다. $upd" + $bl) 0
+        } elseif ($vmin.State -eq 'ok') {
+            & $find 'info' 'CPU_OC' "Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 $(& $vx $vmin.Rev) (보호 적용됨)" "Intel 이 권장하는 마이크로코드($(& $vx $vk.Recommended) 이상)가 적용되어 있습니다. BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰면 더 안전합니다." 0
+        } else {
+            & $find 'info' 'CPU_OC' 'Intel 13·14세대 CPU' 'BIOS 를 최신(마이크로코드 0x12F 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.' 0
+        }
+        if ($crashes.Count -or $whea.Count) { & $add 'CPU_OC' 10 'Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)' }
+    }
+    # BIOS 가 오래됨 — 위 Intel 안내가 이미 BIOS 업데이트를 말하면 겹치지 않게
+    if (-not $vmin.Applies -and $biosD -and ($now - $biosD).TotalDays -gt 365 * 3 -and ($crashes.Count + $whea.Count) -gt 0) {
+        & $find 'info' 'CPU_OC' "메인보드 BIOS 가 오래됨 ($($biosD.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" '안정성 개선이 포함된 최신 BIOS 를 확인하세요.' 0
+    }
+    if ((Get-Prop $sys 'FastStartup') -eq 1 -and ($plCount + $crashes.Count) -gt 0) {
+        & $find 'info' 'DRIVER' '빠른 시작(Fast Startup) 켜짐' '종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.' 0
+    }
+    # ---- 블랙박스(실시간 기록) — 노하드 등 이벤트 기록이 남지 않는 PC
+    # 수리 후 더 새로운 '전 단계 통과' 기록($passT, 위에서 계산)이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
+    $bbLaptop = Test-Laptop $Data
     foreach ($bb in $bbAll) {
         $lvl = [string](Get-Prop $bb 'Level'); $cz = [string](Get-Prop $bb 'Cause'); $tt = [string](Get-Prop $bb 'Title')
         if ($cz -and -not $script:Causes.Contains($cz)) { $cz = '' }   # 알 수 없는 원인 이름(다른 버전·손으로 고친 기록)은 원인 없이 표시
@@ -1879,6 +1989,7 @@ $findHtml
 <tr><td>Windows</td><td>$(HtmlEnc (Get-Prop $s 'OS')) (빌드 $(HtmlEnc (Get-Prop $s 'Build')))</td></tr>
 <tr><td>모델</td><td>$(HtmlEnc (Get-Prop $s 'Model'))</td></tr>
 <tr><td>CPU</td><td>$(HtmlEnc (Get-Prop $s 'CPU')) ($(HtmlEnc (Get-Prop $s 'Cores'))코어 / $(HtmlEnc (Get-Prop $s 'Threads'))스레드)</td></tr>
+$(if ($mct = Get-MicrocodeText $s) { "<tr><td>CPU 서명 / 마이크로코드</td><td>$(HtmlEnc $mct)</td></tr>" })
 <tr><td>메인보드</td><td>$(HtmlEnc (Get-Prop $s 'Board')) · BIOS $(HtmlEnc (Get-Prop $s 'BIOS')) ($(HtmlEnc ([string](Get-Prop $s 'BIOSDate')).Split('T')[0]))</td></tr>
 $(if ($stb = Get-Prop $Data 'Stability') { "<tr><td>Windows 안정성 지수</td><td>최근 $(HtmlEnc (Get-Prop $stb 'Latest')) / 10 · 최저 $(HtmlEnc (Get-Prop $stb 'Min')) · 평균 $(HtmlEnc (Get-Prop $stb 'Avg'))</td></tr>" })
 <tr><td>마지막 부팅</td><td>$(HtmlEnc ([string](Get-Prop $s 'LastBoot')).Replace('T',' '))</td></tr>
@@ -4497,7 +4608,27 @@ $script:EnPairs = @(
     @('그래픽 드라이버가 1년 이상 오래됨', 'Graphics driver is over a year old'),
     @('Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)', 'Intel 13th/14th gen CPU + crashes (known instability issue)'),
     @('Intel 13·14세대 CPU', 'Intel 13th/14th gen CPU'),
-    @('BIOS 를 최신(마이크로코드 0x12B 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.', 'Update the BIOS to the latest version (microcode 0x12B or newer). Older BIOS versions have known CPU instability/degradation issues.'),
+    @('BIOS 를 최신(마이크로코드 0x12F 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.', 'Update the BIOS to the latest version (microcode 0x12F or newer). Older BIOS versions have known CPU instability/degradation issues.'),
+    @('RE:Intel 13·14세대 전압 문제: BIOS 업데이트 필요 \(마이크로코드 (0x[0-9A-F]+) → (0x[0-9A-F]+) 이상\)', 'Intel 13th/14th gen voltage issue: BIOS update needed (microcode $1 → $2 or later)'),
+    @('RE:Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 (0x[0-9A-F]+) \(근본 수정 적용, (0x[0-9A-F]+) 이상 권장\)', 'Intel 13th/14th gen CPU affected by the voltage issue — microcode $1 (root-cause fix applied, $2 or later recommended)'),
+    @('RE:Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 (0x[0-9A-F]+) \(보호 적용됨\)', 'Intel 13th/14th gen CPU affected by the voltage issue — microcode $1 (protection applied)'),
+    @('RE:마이크로코드 (0x[0-9A-F]+) 인데도 CPU 오류 — Intel 13·14세대 CPU 가 이미 열화됐을 수 있음', 'CPU errors despite microcode $1 — the Intel 13th/14th gen CPU may already be degraded'),
+    @('RE:메인보드 제조사 사이트에서 마이크로코드 (0x[0-9A-F]+) 이상이 들어간 최신 BIOS 로 업데이트하고, BIOS 에서 ''Intel 기본 설정\(Intel Default Settings\)''을 쓰세요\.', 'Update to the latest BIOS with microcode $1 or later from the motherboard maker''s website, and use ''Intel Default Settings'' in the BIOS.'),
+    @('RE:Intel 은 지금 며칠씩 켜 두고 가벼운 작업만 할 때를 보완한 마이크로코드 (0x[0-9A-F]+) 이상을 권장합니다\.', 'Intel now recommends microcode $1 or later, which adds a fix for systems left on for days under light work.'),
+    @('RE:Intel 이 권장하는 마이크로코드\((0x[0-9A-F]+) 이상\)가 적용되어 있습니다\.', 'The microcode Intel recommends ($1 or later) is applied.'),
+    @('RE: \(BIOS 가 넣은 것은 (0x[0-9A-F]+) — Windows 가 더 새 마이크로코드를 넣음\)', ' (BIOS provided $1 — Windows loaded newer microcode)'),
+    @('이 CPU 는 Intel 이 인정한 전압(Vmin) 불안정 문제 대상인데, 지금 마이크로코드에는 근본 수정(0x12B)이 없습니다.', 'This CPU is covered by the voltage (Vmin) instability issue Intel acknowledged, and its current microcode lacks the root-cause fix (0x12B).'),
+    @('마이크로코드는 더 나빠지는 것을 막을 뿐 이미 열화된 CPU 를 고치지는 못합니다.', 'Microcode only stops further damage; it cannot repair a CPU that has already degraded.'),
+    @(' 이미 CPU 오류가 기록되어 있으니, 업데이트 뒤에도 계속되면 ', ' CPU errors are already recorded; if they continue after the update, '),
+    @('CPU 보증(RMA) 문의: 정품 박스 CPU 는 Intel 고객지원, 벌크(트레이) CPU 는 구입처, 완제품 PC 는 제조사. Intel 은 이 CPU 들의 보증을 2년 연장했습니다(구입일로부터 최대 5년).', 'contact CPU warranty (RMA) support: Intel Customer Support for boxed CPUs, the seller for tray CPUs, the PC maker for prebuilt PCs. Intel extended the warranty on these CPUs by 2 years (up to 5 years from purchase).'),
+    @('전압 문제 보호는 적용되어 있지만 CPU 오류(WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령, 연산 검증 오류)가 기록되었습니다. 이미 열화된 CPU 는 마이크로코드로 고쳐지지 않습니다.', 'The voltage-issue protection is applied, but CPU errors were recorded (WHEA 18/19, blue screen 0x124/0x101, illegal CPU instruction, compute check errors). Microcode cannot repair a CPU that has already degraded.'),
+    @('RE:먼저 마이크로코드 (0x[0-9A-F]+) 이상이 들어간 BIOS 로 업데이트하세요\.', 'First update to a BIOS with microcode $1 or later.'),
+    @(' BIOS 를 기본값으로 초기화(XMP 끄기)하고 다시 시험해도 계속되면 ', ' If errors continue after resetting the BIOS to defaults (XMP off) and retesting, '),
+    @('근본 수정(0x12B)은 적용되어 있습니다.', 'The root-cause fix (0x12B) is applied.'),
+    @("BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰면 더 안전합니다.", "Using 'Intel Default Settings' in the BIOS is safer."),
+    @(' BitLocker 가 켜져 있으니 BIOS 업데이트 전에 48자리 복구 키를 먼저 확인하세요.', ' BitLocker is on, so check the 48-digit recovery key before updating the BIOS.'),
+    @('잘못된 CPU 명령(Illegal instruction) — CPU 불안정(전압·오버클럭) 또는 드라이버', 'Illegal CPU instruction — CPU instability (voltage/overclock) or a driver'),
+    @('CPU 서명 / 마이크로코드', 'CPU signature / microcode'), @(' · 마이크로코드 ', ' · microcode '),
     @('안정성 개선이 포함된 최신 BIOS 를 확인하세요.', 'Check for a newer BIOS with stability fixes.'),
     @('빠른 시작(Fast Startup) 켜짐', 'Fast Startup is on'),
     @('종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.', 'If you have shutdown/boot problems, turn off "Fast startup" in Control Panel > Power Options.'),

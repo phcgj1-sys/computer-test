@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.11.1'
+$script:AppVersion = '2.12.0'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -283,6 +283,16 @@ function ConvertFrom-HexParam([string]$Hex) {
     if ($Hex -and [uint64]::TryParse(($Hex -replace '^0x', ''), [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $v }
     return $null
 }
+function ConvertTo-NtStatus($v) {
+    # 매개변수의 아래 32비트(NTSTATUS) — 64비트 Windows 는 0xffffffffc0000005 처럼 부호 확장해 기록하므로 끝 8자리만 봄
+    if ($null -eq $v) { return $null }
+    $h = $(if ($v -is [string]) { $v.Trim() -replace '^0[xX]', '' } else { try { '{0:x}' -f $v } catch { '' } })
+    if ($h -notmatch '^[0-9a-fA-F]+$') { return $null }
+    if ($h.Length -gt 8) { $h = $h.Substring($h.Length - 8) }
+    $r = [uint32]0
+    if ($h -and [uint32]::TryParse($h, [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$r)) { return $r }
+    return $null
+}
 function Get-BugParamHint([string]$Code, $Params) {
     # 블루스크린 매개변수로 원인을 한 단계 더 좁힘 (흔한 코드만, 모르면 빈 값)
     $p = @($Params | ForEach-Object { ConvertFrom-HexParam $_ })
@@ -295,8 +305,8 @@ function Get-BugParamHint([string]$Code, $Params) {
         '0x9f' { if ($p[0] -eq 3) { return '장치가 절전·깨우기 전환을 끝내지 못함 — 장치 드라이버(USB·네트워크·그래픽) 업데이트' } elseif ($p[0] -eq 4) { return '전원 전환 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x133' { if ($p[0] -eq 0) { return '한 드라이버 작업이 너무 오래 걸림 — 저장장치(SSD 펌웨어)·네트워크 드라이버' } elseif ($p[0] -eq 1) { return '드라이버 작업이 누적되어 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x1a' { if ($p[0] -eq 0x41790) { return '메모리 페이지 표 손상 — RAM 불량에서 흔함 (XMP 끄고 RAM 검사)' } elseif ($p[0] -eq 0x61941) { return '잘못된 메모리 주소 참조 — 드라이버 또는 RAM' } }
-        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e' } { if ($p[0] -eq [uint64]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수)
- return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($p[0] -eq [uint64]2147483651) { return '디버그 중단점 — 드라이버 오류' } }
+        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
+ return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($st -eq [uint32]2147483651) { return '디버그 중단점 — 드라이버 오류' } }
     }
     return ''
 }
@@ -530,7 +540,7 @@ function Invoke-Collect {
             $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = (Get-EventDiskNumber $tx); Msg = (Get-FirstLine $tx) } })
             $D.Disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
                 $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
-                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·기록상 최고 온도·사용 시간
+                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님)
             })
             $D.DiskRead = Measure-SystemDiskRead
         } }
@@ -709,7 +719,8 @@ function Get-DiskStatus($Disk) {
     $h = [string](Get-Prop $Disk 'Health'); $we = Get-Num (Get-Prop $Disk 'WearPct')
     $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-Num (Get-Prop $Disk 'TempC')
     $hdd = (Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$'
-    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or ($null -ne $we -and $we -ge 98)) { return '나쁨' }
+    # 마모(쓰기 수명 사용률)는 수명 추정일 뿐 고장 상태가 아님 — '나쁨'은 드라이브가 알린 상태 이상으로만 (마모 80% 이상은 '주의')
+    if ($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') { return '나쁨' }
     if ($h -match '^(Warning|1)$' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge $(if ($hdd) { 55 } else { 70 }))) { return '주의' }
     if ($h -match '^(Healthy|0)$' -or $null -ne $we) { return '좋음' }
     return ''
@@ -1100,7 +1111,7 @@ function Get-Diagnosis {
             & $find 'bad' 'DISK' "디스크 상태 이상: $(Get-Prop $dk 'Name')" "상태: $h — 즉시 백업하세요." 30
         }
         $we = Get-Num (Get-Prop $dk 'WearPct')
-        if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '교체를 준비하세요.' 10 }
+        if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.' 10 }
         $re = Get-Num (Get-Prop $dk 'ReadErr')
         if ($null -ne $re -and [int64]$re -gt 0) { & $add 'DISK' 15 "복구 불가 읽기 오류 $re"; & $find 'warn' 'DISK' "디스크 읽기 오류 ($(Get-Prop $dk 'Name'))" "복구되지 않은 읽기 오류 $re 회." 8 }
         $wr = Get-Num (Get-Prop $dk 'WriteErr')
@@ -1109,8 +1120,7 @@ function Get-Diagnosis {
         $poh = Get-Num (Get-Prop $dk 'PowerOnHours')
         # 하드디스크는 보통 3~5년(약 2.6만~4.4만 시간) 지나면 고장률이 오름 — 상태가 정상이어도 백업·교체 계획 안내
         if ($isHdd -and $null -ne $poh -and $poh -ge 35000) { & $find 'info' 'DISK' "오래 사용한 하드디스크 ($(Get-Prop $dk 'Name'), 약 $([math]::Round($poh / 8760, 1)) 년)" '고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.' 2 }
-        $tmax = Get-Num (Get-Prop $dk 'TempMaxC')
-        if ($null -ne $tmax -and $tmax -ge $(if ($isHdd) { 60 } else { 80 })) { & $find 'info' 'DISK' "디스크 기록상 최고 온도 높음 ($(Get-Prop $dk 'Name') $tmax °C)" '과거에 매우 뜨거웠던 적이 있습니다. 공기 흐름·방열판을 확인하세요.' 0 }
+        # TempMaxC(TemperatureMax)는 드라이브가 알려 준 허용(경고) 온도라 '과거에 뜨거웠다'는 근거가 아님 — 판정에 쓰지 않고 표에만 표시
         $tc = Get-Num (Get-Prop $dk 'TempC')
         # HDD 는 55°C 이상이면 수명이 크게 줄어듦 (SSD 는 70°C) — HDD 에 'NVMe 방열판' 안내를 하지 않도록 구분
         if ((Format-DiskMedia (Get-Prop $dk 'Media')) -match '(?i)^HDD$') { if ($null -ne $tc -and [int]$tc -ge 55) { & $add 'THERMAL' 6 'HDD 고온'; & $find 'warn' 'DISK' "HDD 온도 높음 ($tc °C)" '하드디스크 앞쪽 케이스 팬·공기 흐름을 확인하세요.' 3 } }
@@ -1668,7 +1678,8 @@ $(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Whea')) | Select-Object -First
 $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','용량','종류','속도 MHz (현재/정격)','제조사','모델'))
 <p class="sub">Windows 메모리 진단: $(HtmlEnc $memDiagText)</p></div></details>
 <details class="sec"><summary>저장장치<span class="cnt">$($diskRows.Count)</span></summary><div>
-$(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고온도','마모','읽기오류','쓰기오류','사용시간(h)'))
+$(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)'))
+$(if (@($diskRows | Where-Object { $_.Tx }).Count) { '<p class="sub">' + (HtmlEnc '최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).') + '</p>' })
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
 $(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
 $(if (@(Get-Arr (Get-Prop $Data 'NvLogs')).Count) { '<details class="sec"><summary>GPU 상시 기록 (nvidia-smi)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'NvLogs')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = (Get-NvLogEndText $_); G = $(if ($null -ne (Get-Prop $_ 'MaxTempC')) { "$(Get-Prop $_ 'MaxTempC') °C" } else { '-' }); P = $(if ($null -ne (Get-Prop $_ 'MaxPowerW')) { "$(Get-Prop $_ 'MaxPowerW') W" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','P','V') @('파일','시작','길이','끝','GPU 최고','최고 전력','판정')) + "<p class='sub'>$(HtmlEnc '기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.')</p></div></details>" })
@@ -1882,7 +1893,11 @@ function Get-RecommendationCheck($A) {
     $out = @()
     if ($sec.ContainsKey('cpu')) { $out += [ordered]@{ Test = 'CPU 부하 (연산 검증)'; Ref = 'Prime95'; Need = '짧은 점검 10~15분 (완전한 안정성 확인은 6~24시간)'; Got = (& $m $sec['cpu']); Ok = ($sec['cpu'] -ge 590) } }
     if ($sec.ContainsKey('ram')) { $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = "$p 회 반복"; Ok = ($p -ge 4) } }
-    if ($sec.ContainsKey('gpu')) { $vp = [bool](Get-Prop $A 'VramPassed'); $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })"; Ok = ($vp -or $sec['gpu'] -ge 360) } }
+    if ($sec.ContainsKey('gpu')) {
+        # GPU 부하 도구가 시작되지 못했으면(GPUFAIL) 단계 시간이 채워져도 VRAM 은 시험되지 않음 (JSON 으로 다시 읽어도 되게 Get-Prop)
+        $vp = [bool](Get-Prop $A 'VramPassed'); $gf = $null -ne (Get-Prop (Get-Prop $A 'Events') 'GPUFAIL')
+        $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })$(if ($gf) { ' · 시작 실패' })"; Ok = ($vp -or ($sec['gpu'] -ge 360 -and -not $gf)) }
+    }
     if ($sec.ContainsKey('full')) { $fl = $sec['full'] + [double]$sec['pulse']; $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = (& $m $fl); Ok = ($fl -ge 3540) } }
     if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
     return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
@@ -2107,7 +2122,7 @@ function Get-MonitorText($S, [hashtable]$Max) {
         if ($S.GpuThrottle) { $l += "$(& $w '그래픽카드 감속' 'GPU throttling'): $($S.GpuThrottle)" }
     } else { $l += (& $w '그래픽카드 온도: 읽을 수 없음 (가상 머신·구형 드라이버)' 'GPU temp: not available (virtual machine or old driver)') }
     if ($null -ne $S.MemPct) { $l += "$(& $w 'RAM 사용' 'RAM used') $(& $n $S.MemPct)%" }
-    if ($null -ne $S.BatteryPct) { $l += "$(& $w '배터리' 'battery') $(& $n $S.BatteryPct)% · $(if ($S.OnAC) { & $w '어댑터 연결' 'on AC adapter' } else { & $w '배터리로 사용 중' 'running on battery' })" }
+    if ($null -ne $S.BatteryPct) { $l += "$(& $w '배터리' 'battery') $(& $n $S.BatteryPct)%$(if ($S.OnAC -eq $true) { ' · ' + (& $w '어댑터 연결' 'on AC adapter') } elseif ($S.OnAC -eq $false) { ' · ' + (& $w '배터리로 사용 중' 'running on battery') })" }   # 모르면 잔량만
     return ($l -join "`n")
 }
 function Start-LiveSampleJob($Runspace) {
@@ -2257,6 +2272,11 @@ function Start-NvLogResumeJob {
         return @{ PS = $ps; Rs = $rs; Handle = $ps.BeginInvoke() }
     } catch { Write-PCLog "nvlog resume job: $($_.Exception.Message)"; return $null }
 }
+function Get-GpuPsuSignal([int]$nPB, [int]$nPure) {
+    # 그래픽카드 전원 이상 신호 (순수 함수, GPU 상시 기록·블랙박스 공통): 전원 브레이크(PBRAKE) 2번 이상
+    # 또는 과열·브레이크 없이 낮은 온도에서 켜진 하드웨어 감속(HWSLOW) 3번 이상 — 한두 번 순간 신호는 무시
+    return ($nPB -ge 2 -or $nPure -ge 3)
+}
 function Read-NvLogAnalysis([string]$Path) {
     # nvidia-smi 상시 기록 분석 (순수 함수): 최고 온도·전력, 감속 원인, GPU 끊김, 기록 공백, 마지막 상태
     #  - nvidia-smi 가 아직 쓰고 있는 파일도 열리게 쓰기 공유로 열고, 줄을 모아 두지 않고 읽으면서 집계 (며칠치 기록도 빠르게)
@@ -2358,7 +2378,7 @@ function Read-NvLogAnalysis([string]$Path) {
     }
     $n = { param($x, $u) if ($null -eq $x) { '-' } else { "$x$u" } }
     $sum = "최고 $(& $n $mxT ' °C') · 최고 전력 $(& $n $mxP ' W') (평균 $(& $n $res.AvgPowerW ' W')) · 최고 사용률 $(& $n $mxU '%')"
-    $psuSig = ($nPB -ge 2 -or $nPure -ge 3)                                        # 한두 번 순간 신호는 무시 (측정 단위)
+    $psuSig = Get-GpuPsuSignal $nPB $nPure                                          # 한두 번 순간 신호는 무시 (측정 단위)
     $hotSig = ($null -ne $mxT -and ($mxT -ge 90 -or $nTH -ge 3))
     if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
@@ -2526,6 +2546,15 @@ function Get-CpuMHz($BaseMHz, $PerfPct) {
     if ($null -eq $b -or $null -eq $p -or $b -le 0 -or $p -le 0) { return $null }
     return [int][math]::Round($b * $p / 100.0)
 }
+function ConvertTo-OnAc($BatteryStatus, $PowerOnline) {
+    # 전원 어댑터 연결 여부 (순수 함수): root/wmi BatteryStatus.PowerOnline 이 있으면 그것, 없으면 Win32_Battery.BatteryStatus
+    #  1 방전 중·4 낮음·5 매우 낮음 = 배터리로 사용 / 2 AC 사용·3 완충·6~9 충전 중 = 어댑터 / 그 밖(10 미정의·11 부분 충전 등)은 알 수 없음($null)
+    if ($PowerOnline -is [bool]) { return $PowerOnline }
+    $s = Get-Num $BatteryStatus; if ($null -eq $s) { return $null }
+    if ($s -in 2, 3, 6, 7, 8, 9) { return $true }
+    if ($s -in 1, 4, 5) { return $false }
+    return $null
+}
 function Get-LiveSample {
     $s = [ordered]@{ Time = (Format-T (Get-Date)); CpuPct = $null; CpuPerfPct = $null; MemPct = $null; BoardTempC = $null; GpuTempC = $null; GpuUtilPct = $null; GpuPowerW = $null; GpuClockMHz = $null; GpuMemMB = $null; GpuThrottle = ''; GpuFanRPM = $null; CpuMHz = $null; BatteryPct = $null; OnAC = $null }
     try { $s.CpuPct = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop).PercentProcessorTime } catch {}
@@ -2533,8 +2562,15 @@ function Get-LiveSample {
     # HWiNFO 의 Core Clock 처럼 실제 클럭(MHz) ≈ 기준 클럭 × 성능 % (기준 클럭은 한 번만 읽음)
     if ($null -eq $script:CpuBaseMHz) { $script:CpuBaseMHz = 0; try { $script:CpuBaseMHz = [int](@(Get-CimInstance Win32_Processor -ErrorAction Stop)[0].MaxClockSpeed) } catch {} }
     $s.CpuMHz = Get-CpuMHz $script:CpuBaseMHz $s.CpuPerfPct
-    # 노트북 전원 상태 (BatteryInfoView 처럼): 잔량 %, 어댑터 연결 여부 (BatteryStatus 1 = 배터리로 사용 중)
-    try { $b = @(Get-CimInstance Win32_Battery -ErrorAction Stop) | Select-Object -First 1; if ($b) { $s.BatteryPct = Get-Num $b.EstimatedChargeRemaining; $s.OnAC = ([int]$b.BatteryStatus -ne 1) } } catch {}
+    # 노트북 전원 상태 (BatteryInfoView 처럼): 잔량 %, 어댑터 연결 여부 (배터리가 있을 때만 root/wmi 의 PowerOnline 도 읽음)
+    try {
+        $b = @(Get-CimInstance Win32_Battery -ErrorAction Stop) | Select-Object -First 1
+        if ($b) {
+            $s.BatteryPct = Get-Num $b.EstimatedChargeRemaining; $po = $null
+            try { $po = (@(Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction Stop) | Select-Object -First 1).PowerOnline } catch {}
+            $s.OnAC = ConvertTo-OnAc $b.BatteryStatus $po
+        }
+    } catch {}
     try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; $s.MemPct = [int](100 - 100 * $os.FreePhysicalMemory / $os.TotalVisibleMemorySize) } catch {}
     $bt = Get-BoardTemp; $s.BoardTempC = $bt.TempC
     $nv = $null
@@ -2949,6 +2985,16 @@ function Read-BlackboxAnalysis([string]$Path) {
     }
     $thr = @{}; foreach ($r in $rows) { foreach ($x in ([string]$r['GpuThrottle'] -split '\+')) { if ($x -and $x -ne 'PWRCAP') { $thr[$x] = 1 + [int]$thr[$x] } } }
     $res.Throttle = @($thr.Keys | Sort-Object)
+    # 감속 신호는 줄(1초) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호·과열과 함께 켜진 HWSLOW 는 전원 신호 아님)
+    $nPB = 0; $nPure = 0; $nTH = 0
+    foreach ($r in $rows) {
+        $tc = [string]$r['GpuThrottle']; if (-not $tc) { continue }
+        $codes = $tc -split '\+'
+        if ($codes -contains 'PBRAKE') { $nPB++ }
+        if ($codes -contains 'HWTHERM' -or $codes -contains 'SWTHERM') { $nTH++ }
+        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { $gt = & $num $r['GpuTempC']; if ($null -eq $gt -or $gt -lt 85) { $nPure++ } }
+    }
+    $psuSig = Get-GpuPsuSignal $nPB $nPure; $thermSig = ($nTH -ge 3)
 
     # 직전 상태 (마지막 5줄)
     $tail = @($rows | Select-Object -Last 5)
@@ -2983,7 +3029,11 @@ function Read-BlackboxAnalysis([string]$Path) {
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
     $cpuSet = @($(if ($byStage.ContainsKey('cpu')) { $byStage['cpu'].ToArray() }) | Where-Object { $null -ne $_ -and (& $num $_['CpuPct']) -ge 80 })
     $perf = @($cpuSet | ForEach-Object { & $num $_['CpuPerfPct'] } | Where-Object { $null -ne $_ -and $_ -gt 0 })
-    if ($perf.Count -ge 5 -and ($perf | Measure-Object -Minimum).Minimum -lt 60) { $res.Notes += "CPU 부하 중 클럭이 $([int]($perf | Measure-Object -Minimum).Minimum)% 까지 떨어짐 (과열·전력 제한)" }
+    # 한 번 순간 하락은 무시 — 부하 측정 5개 이상 중 max(5초, 20%) 이상 60% 아래일 때만 (기록은 1초에 한 줄)
+    $lowPerf = @($perf | Where-Object { $_ -lt 60 }); $clockNote = $false
+    if ($perf.Count -ge 5 -and $lowPerf.Count -ge [math]::Max(5, [math]::Ceiling($perf.Count * 0.2))) {   # int-ok: 정수 개수 비교
+        $clockNote = $true; $res.Notes += "CPU 부하 중 클럭이 $($lowPerf.Count)초 동안 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
+    }
     $noteText = $(if ($res.Notes.Count) { ' ' + (($res.Notes | ForEach-Object { "[$_]" }) -join ' ') } else { '' })
 
     # GPU 도구가 돌지 않았다면 GPU 가 들어간 단계는 실제 부하 기준으로 다시 해석 (GPU 단독 → 대기, 전체·출렁임 → CPU 단독)
@@ -3042,7 +3092,7 @@ function Read-BlackboxAnalysis([string]$Path) {
     } elseif ($res.RamErrors -gt 0) {
         $res.Level = 'bad'; $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사에서 오류 $($res.RamErrors) 건"
         $res.Detail = "Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다. RAM 불량 가능성이 매우 높습니다. XMP/EXPO 를 끄고 한 개씩 꽂아 불량 모듈을 찾으세요.$noteText"
-    } elseif ($hwEvKeys.Count -or $thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) {
+    } elseif ($hwEvKeys.Count -or $psuSig) {
         $res.Level = 'warn'; $res.Title = "블랙박스: 테스트 중 오류 기록 ($([math]::Round($res.Minutes)) 분)"
         $res.Detail = "꺼지지는 않았지만 테스트 중 이상 신호가 기록되었습니다$(if ($hwEvText) { ": $hwEvText" })."
         if ($hwEvText -match 'Xid|TDR|NVIDIA|AMD|INTEL') { $res.Cause = 'GPU_HW' } elseif ($hwEvText -match 'WHEA|CPUERR') { $res.Cause = 'CPU_OC' } elseif ($hwEvText) { $res.Cause = 'DISK' } else { $res.Cause = 'PSU' }
@@ -3053,7 +3103,10 @@ function Read-BlackboxAnalysis([string]$Path) {
         if ($gpuFail -or $ramFail) { $done = 0 }   # 시험되지 않은 단계가 있으면 '전 단계 통과' 아님
         $res.Title = $(if ($done -ge 6) { "블랙박스: 단계별 정밀 테스트 전 단계 통과 ($([math]::Round($res.Minutes)) 분)" } else { "블랙박스: 테스트 $([math]::Round($res.Minutes)) 분 동안 이상 없음" })
         $res.Detail = "최고 GPU $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' }) · CPU 최고 $(if ($null -ne $res.MaxCpuPct) { "$($res.MaxCpuPct)%" } else { '-' }).$noteText"
-        if ($res.Notes.Count) { $res.Level = 'warn'; $res.Cause = $(if ($gpuFail -or $ramFail) { '' } elseif ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM') -or ($res.Notes -match '클럭')) { 'THERMAL' } else { 'PSU' }) }
+        # 지속된 온도 제한·클럭 하락은 과열 경고, 도구·기록 문제(GPU 도구 시작 실패·RAM 확보 실패·기록 오류)는 원인 없는 경고,
+        # 그 밖의 참고 메모(한 번 순간 감속 신호 등)만 있으면 '이상 없음' 그대로 (GPU 상시 기록 분석과 같게, 파워로 넘겨짚지 않음)
+        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL' }
+        elseif ($gpuFail -or $ramFail -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = '' }
     }
     return $res
 }
@@ -3906,8 +3959,11 @@ $script:EnPairs = @(
     @('RE:디스크 읽기 오류 \((.+?)\)', 'Disk read errors ($1)'),
     @('RE:복구 불가 쓰기 오류 (\d+)', 'Uncorrectable write errors: $1'), @('RE:디스크 쓰기 오류 \((.+?)\)', 'Disk write errors ($1)'), @('RE:복구되지 않은 쓰기 오류 (\d+) 회\.', 'Uncorrected write errors: $1.'),
     @('RE:오래 사용한 하드디스크 \((.+?), 약 ([\d\.]+) 년\)', 'Long-used hard disk ($1, about $2 years)'), @('고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.', 'Failure rates rise at this age. Back up important data and plan a replacement.'),
-    @('RE:디스크 기록상 최고 온도 높음 \((.+?) ([\d\.]+) °C\)', 'Disk lifetime max temperature high ($1 $2 °C)'), @('과거에 매우 뜨거웠던 적이 있습니다. 공기 흐름·방열판을 확인하세요.', 'It has run very hot in the past. Check airflow and the heatsink.'),
-    @('최고온도', 'Max temp'), @('쓰기오류', 'Write errors'),
+    @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
+    @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
+    @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
+    @('RE:CPU 부하 중 클럭이 (\d+)초 동안 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock stayed below 60% for $1 s under load (lowest $2%) (overheating or power limit)'),
+    @(' · 시작 실패', ' · failed to start'),
     @('RE:복구되지 않은 읽기 오류 (\d+) 회\.', 'Uncorrected read errors: $1.'),
     @('RE:SSD 온도 높음 \(([\d\.]+) °C\)', 'SSD temperature high ($1 °C)'),
     @('RE:HDD 온도 높음 \(([\d\.]+) °C\)', 'HDD temperature high ($1 °C)'),

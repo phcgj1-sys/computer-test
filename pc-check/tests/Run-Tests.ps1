@@ -611,17 +611,20 @@ It '견고성: 숫자 칸에 [N/A]·문자·빈 값이 있어도(손으로 고�
     $d = New-Scenario @{}; $d.Disks[0].WearPct = '95'
     Assert (@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match 'SSD 수명 소진' }) '문자 숫자 95 는 그대로 판정'
 }
-It '디스크 SMART 확장 (CrystalDiskInfo 방식): 쓰기 오류·오래 쓴 HDD·기록상 최고 온도 판정과 보고서 표시 (영어)' {
+It '디스크 SMART 확장 (CrystalDiskInfo 방식): 쓰기 오류·오래 쓴 HDD 판정, 최고 허용 온도(드라이브 보고)는 표시만 (영어)' {
     $d = New-Scenario @{}
     $d.Disks = @([ordered]@{ Name = 'WDC WD10EZEX'; Media = 'HDD'; Bus = 'SATA'; SizeGB = 1000; Health = 'Healthy'; TempC = 40; TempMaxC = 63; PowerOnHours = 43800; WriteErr = 2; ReadErr = 0 })
     $dx = Get-Diagnosis -Data $d
     $t = (@($dx.Findings) | ForEach-Object { $_.Title }) -join ' / '
     Assert ($t -match '디스크 쓰기 오류 \(WDC WD10EZEX\)') "쓰기 오류: $t"
     Assert ($t -match '오래 사용한 하드디스크 \(WDC WD10EZEX, 약 5 년\)') "오래 쓴 HDD: $t"
-    Assert ($t -match '디스크 기록상 최고 온도 높음 \(WDC WD10EZEX 63 °C\)') "최고 온도: $t"
+    Assert ($t -notmatch '최고 온도|최고 허용|뜨거웠') "최고 허용 온도는 판정하지 않음 (드라이브가 알려 준 경고 온도일 뿐): $t"
     Assert (@($dx.Causes) | Where-Object { $_.Key -eq 'DISK' }) '쓰기 오류는 디스크 원인'
     $h = New-HtmlReport -Data $d -Dx $dx
-    Assert ($h -match '쓰기오류' -and $h -match '최고온도' -and $h -match '<td>63 &#176;C</td>' -and $h -match '<td>2</td>') '보고서 표 (최고 온도·쓰기 오류)'
+    Assert ($h -match '쓰기오류' -and $h -match '최고 허용\(드라이브 보고\)' -and $h -match '<td>63 &#176;C</td>' -and $h -match '<td>2</td>') '보고서 표 (최고 허용 온도·쓰기 오류)'
+    Assert ($h -match '실제로 그 온도까지 올라갔다는 뜻이 아님') '최고 허용 설명'
+    $nt = New-Scenario @{}; $nt.Disks[0].TempMaxC = $null
+    Assert ((New-HtmlReport -Data $nt -Dx (Get-Diagnosis -Data $nt)) -notmatch '실제로 그 온도까지') '값이 없으면 설명도 없음'
     $ssd = New-Scenario @{}; $ssd.Disks[0].PowerOnHours = 50000; $ssd.Disks[0].TempMaxC = 70
     Assert (-not (@((Get-Diagnosis -Data $ssd).Findings) | Where-Object { $_.Title -match '오래 사용한|최고 온도' })) 'SSD 5만 시간·70°C 는 안내 없음'
     $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
@@ -655,7 +658,7 @@ It '디스크 종합 상태 (CrystalDiskInfo 방식): 좋음·주의·나쁨 한
     Assert-Eq (Get-DiskStatus (& $g @{ WriteErr = 1 })) '주의' '쓰기 오류'
     Assert-Eq (Get-DiskStatus (& $g @{ Media = 'HDD'; TempC = 57 })) '주의' 'HDD 57°C'
     Assert-Eq (Get-DiskStatus (& $g @{ Health = 'Unhealthy' })) '나쁨' '상태 이상'
-    Assert-Eq (Get-DiskStatus (& $g @{ WearPct = 99 })) '나쁨' '수명 소진'
+    Assert-Eq (Get-DiskStatus (& $g @{ WearPct = 99 })) '주의' '마모 99% 는 수명(보증 쓰기량) 추정일 뿐 고장 상태 아님 → 주의'
     Assert-Eq (Get-DiskStatus ([ordered]@{ Name = 'iSCSI'; Health = 'Unknown' })) '' '정보 없음'
     $d = New-Scenario @{}; $d.Disks[0].WearPct = 85
     $h = New-HtmlReport -Data $d -Dx (Get-Diagnosis -Data $d)
@@ -2476,6 +2479,88 @@ It 'GPU 상시 기록: 기록 중 시계가 뒤로 가도 그 기록을 시작�
     $sd = @([ordered]@{ T = '2026-12-09T10:13:00'; Code = ''; PowerButton = $false; Sleep = $false })
     Assert (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:09:30' })) '이 기록을 시작한 부팅은 중간 부팅이 아님'
     Assert (-not (Get-NvLogShutdownMatch $a $sd @($a) @() @([ordered]@{ T = '2026-12-09T10:10:30' }))) '시작 뒤의 다른 부팅은 여전히 제외'
+}
+It '근거 없는 판정 바로잡기: 디스크 마모 98% 는 나쁨 아님 (보증 쓰기량 추정), 상태 이상만 나쁨' {
+    Assert-Eq (Get-DiskStatus ([ordered]@{ Media = 'SSD'; Health = 'Healthy'; WearPct = 98 })) '주의' '마모 98 + 정상 → 주의'
+    Assert-Eq (Get-DiskStatus ([ordered]@{ Media = 'SSD'; Health = 'Healthy'; WearPct = 100 })) '주의' '마모 100 + 정상 → 주의'
+    Assert-Eq (Get-DiskStatus ([ordered]@{ Media = 'SSD'; Health = 'Unhealthy'; WearPct = 98 })) '나쁨' '상태 이상 → 나쁨'
+    Assert-Eq (Get-DiskStatus ([ordered]@{ Media = 'SSD'; Health = 'Healthy'; WearPct = 79 })) '좋음' '마모 79 → 좋음'
+    $d = New-Scenario @{}; $d.Disks[0].WearPct = 95
+    $f = @(@((Get-Diagnosis -Data $d).Findings) | Where-Object { $_.Title -match 'SSD 수명 소진' })
+    Assert ($f.Count -eq 1 -and $f[0].Detail -match '고장이라는 뜻은 아니지만') "안내 문구: $($f[0].Detail)"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $e = Tr "$($f[0].Title) $($f[0].Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } finally { $script:UiLang = $old }
+}
+It '블루스크린 매개변수: 부호 확장된 NTSTATUS (0xffffffffc0000005) 도 해석 (WinDbg·이벤트 표기)' {
+    Assert-Eq (ConvertTo-NtStatus '0xffffffffc0000005') ([uint32]3221225477) '부호 확장'
+    Assert-Eq (ConvertTo-NtStatus '0xc0000005') ([uint32]3221225477) '32비트'
+    Assert-Eq (ConvertTo-NtStatus '0x00000000c0000005') ([uint32]3221225477) '0 으로 채운 64비트'
+    Assert-Eq (ConvertTo-NtStatus ([uint64]18446744072635809797)) ([uint32]3221225477) '부호 없는 64비트 숫자'
+    Assert-Eq (ConvertTo-NtStatus ([int]-1073741819)) ([uint32]3221225477) '음수 Int32'
+    Assert ($null -eq (ConvertTo-NtStatus '-1073741819')) '16진수가 아닌 문자열'
+    Assert-Eq (ConvertTo-NtStatus '0x5') ([uint32]5) '작은 값'
+    Assert ($null -eq (ConvertTo-NtStatus 'zz')) '숫자 아님'; Assert ($null -eq (ConvertTo-NtStatus $null)) '빈 값'; Assert ($null -eq (ConvertTo-NtStatus '')) '빈 문자열'
+    Assert ((Get-BugParamHint '0x1e' @('0xffffffffc0000005', '0xfffff8023c5a1b2b', '0x0000000000000000', '0xffffffffffffffff')) -match 'Access violation') '0x1E 부호 확장'
+    Assert ((Get-BugParamHint '0x3b' @('0x00000000c0000005', '0xfffff80245a3c1d0', '0xffffb30f6d2a6920', '0x0000000000000000')) -match 'Access violation') '0x3B 0 확장'
+    Assert ((Get-BugParamHint '0x7e' @('0xffffffff80000003', '0x0', '0x0', '0x0')) -match '디버그 중단점') '0x80000003 부호 확장'
+    Assert-Eq (Get-BugParamHint '0x1e' @('0xffffffffc0000094', '0x0', '0x0', '0x0')) '' '모르는 상태 값은 빈 값'
+}
+It '노트북 배터리: 어댑터 연결 여부 (낮음·매우 낮음은 배터리 사용, 모르면 잔량만, PowerOnline 우선)' {
+    foreach ($s in 1, 4, 5) { Assert-Eq (ConvertTo-OnAc $s $null) $false "상태 $s → 배터리로 사용" }
+    foreach ($s in 2, 3, 6, 7, 8, 9) { Assert-Eq (ConvertTo-OnAc $s $null) $true "상태 $s → 어댑터" }
+    foreach ($s in @(10, 11, $null, '[N/A]', '')) { Assert ($null -eq (ConvertTo-OnAc $s $null)) "상태 '$s' → 모름" }
+    Assert-Eq (ConvertTo-OnAc 1 $true) $true 'PowerOnline 우선 (연결)'; Assert-Eq (ConvertTo-OnAc 2 $false) $false 'PowerOnline 우선 (분리)'
+    Assert-Eq (ConvertTo-OnAc '4' $null) $false '문자 숫자'
+    $t = Get-MonitorText ([ordered]@{ CpuPct = 5; BatteryPct = 64; OnAC = $null }) @{}
+    Assert ($t -match '배터리 64%' -and $t -notmatch '어댑터|배터리로 사용') "모르면 잔량만: $t"
+    Assert ((Get-MonitorText ([ordered]@{ CpuPct = 5; BatteryPct = 12; OnAC = (ConvertTo-OnAc 4 $null) }) @{}) -match '배터리 12% · 배터리로 사용 중') '낮음(4) 은 배터리로 사용 중'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $e = Get-MonitorText ([ordered]@{ CpuPct = 5; BatteryPct = 64; OnAC = $null }) @{}; Assert ($e -notmatch '[가-힣]') "영어: $e" } finally { $script:UiLang = $old }
+}
+It '블랙박스: 한 번 순간 신호·기록 오류로 과열·파워를 넘겨짚지 않음 (GPU 상시 기록 분석과 같은 규칙)' {
+    Assert (Get-GpuPsuSignal 2 0) 'PBRAKE 2번 → 전원 신호'; Assert (Get-GpuPsuSignal 0 3) '순수 HWSLOW 3번 → 전원 신호'
+    Assert (-not (Get-GpuPsuSignal 1 2)) '1+2 번은 아님'; Assert (-not (Get-GpuPsuSignal 0 0)) '없음'
+    $a = Read-BlackboxAnalysis (New-Bb2File 'p13a.csv' ((Rep 20 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + @(, @('cpu', 100, 45, 50, 1, 30, '', 0, ''))) -Stop)
+    Assert-Eq $a.Level 'ok' '한 번 클럭 하락은 이상 없음'; Assert (-not (@($a.Notes) -match '클럭').Count) '클럭 메모 없음'
+    $a1 = Read-BlackboxAnalysis (New-Bb2File 'p13b.csv' (Rep 6 @('cpu', 100, 45, 60, 1, 30, '', 0, '')) -Stop)
+    Assert-Eq $a1.Cause 'THERMAL' '지속 하락은 과열'; Assert-Eq $a1.Level 'warn' '경고'
+    Assert ($a1.Detail -match 'CPU 부하 중 클럭이 6초 동안 60% 아래 \(최저 45%\)') "문구: $($a1.Detail)"
+    $a1b = Read-BlackboxAnalysis (New-Bb2File 'p13b2.csv' ((Rep 40 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
+    Assert-Eq $a1b.Level 'ok' '46초 중 6초(20% 미만)는 참고 안 함'
+    $a1c = Read-BlackboxAnalysis (New-Bb2File 'p13b3.csv' ((Rep 20 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + (Rep 6 @('cpu', 100, 50, 50, 1, 30, '', 0, ''))) -Stop)
+    Assert-Eq $a1c.Cause 'THERMAL' '26초 중 6초(20% 이상, 5초 이상)는 과열'
+    $a2 = Read-BlackboxAnalysis (New-Bb2File 'p13c.csv' ((Rep 20 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
+    Assert-Eq $a2.Level 'ok' '한 번 감속은 이상 없음'; Assert ($a2.Detail -match '하드웨어 감속') '참고 메모는 남김'; Assert-Eq $a2.Cause '' '원인 없음'
+    $a3 = Read-BlackboxAnalysis (New-Bb2File 'p13d.csv' (Rep 5 @('gpu', 5, 100, 88, 99, 250, 'HWSLOW+HWTHERM', 0, '')) -Stop)
+    Assert-Eq $a3.Cause 'THERMAL' '과열과 함께 켜진 감속은 과열 (파워 아님)'; Assert-Eq $a3.Level 'warn' '경고'
+    $a4 = Read-BlackboxAnalysis (New-Bb2File 'p13e.csv' ((Rep 10 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 70, 99, 250, 'HWSLOW', 0, ''))) -Stop)
+    Assert-Eq $a4.Cause 'PSU' '낮은 온도의 순수 감속 3번은 파워'; Assert-Eq $a4.Level 'warn' '경고'
+    $a4b = Read-BlackboxAnalysis (New-Bb2File 'p13e2.csv' ((Rep 10 @('gpu', 5, 100, 86, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 86, 99, 250, 'HWSLOW', 0, ''))) -Stop)
+    Assert ($a4b.Cause -ne 'PSU') '85°C 이상에서 켜진 감속은 파워로 보지 않음'
+    $a5 = Read-BlackboxAnalysis (New-Bb2File 'p13f.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + @(, @('gpu', 5, 100, 83, 99, 250, 'SWTHERM', 0, ''))) -Stop)
+    Assert-Eq $a5.Level 'ok' '한 번 온도 제한은 참고'
+    $a5b = Read-BlackboxAnalysis (New-Bb2File 'p13f2.csv' ((Rep 10 @('gpu', 5, 100, 80, 99, 250, '', 0, '')) + (Rep 3 @('gpu', 5, 100, 84, 99, 250, 'SWTHERM', 0, ''))) -Stop)
+    Assert-Eq $a5b.Cause 'THERMAL' '3초 이상 온도 제한은 과열 경고'
+    $a6 = Read-BlackboxAnalysis (New-Bb2File 'p13g.csv' ((Rep 5 @('cpu', 100, 98, 50, 1, 30, '', 0, '')) + @(, @('cpu', 100, 98, 50, 1, 30, '', 0, 'LOGERR'))) -Stop)
+    Assert-Eq $a6.Level 'warn' '기록 오류는 경고'; Assert-Eq $a6.Cause '' '원인 없음 (파워 아님)'
+    $d = New-Scenario @{}; $d.Blackbox = @($a6); $dx = Get-Diagnosis -Data $d
+    Assert (-not (@($dx.Causes) | Where-Object { $_.Key -eq 'PSU' })) '기록 오류로 파워 점수 없음'
+    Assert (@($dx.Findings) | Where-Object { $_.Category -eq 'META' -and $_.Title -match '블랙박스' }) '원인 없는 안내로 표시'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { foreach ($x in $a1, $a2, $a4, $a6) { $e = Tr "$($x.Title) $($x.Detail)"; Assert ($e -notmatch '[가-힣]') "영어: $e" } } finally { $script:UiLang = $old }
+}
+It '권장 방법 대비: GPU 부하 도구가 시작되지 못했으면 VRAM 시간 충족 아님 (JSON 으로 다시 읽어도)' {
+    $an = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $false; Events = @{ GPUFAIL = 1 } }
+    $row = @(Get-RecommendationCheck $an) | Where-Object { $_.Test -eq 'VRAM 검사' }
+    Assert (-not $row.Ok) 'GPU 도구 시작 실패면 미달'; Assert ($row.Got -match '7 분 · 시작 실패') "표시: $($row.Got)"; Assert-Eq $row.Result '권장 미달' '판정'
+    $j = ConvertTo-Json -InputObject $an -Depth 5 | ConvertFrom-Json
+    Assert (-not (@(Get-RecommendationCheck $j) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) 'JSON 으로 다시 읽어도 미달'
+    $an2 = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 420 }); VramPassed = $false; Events = @{} }
+    Assert ((@(Get-RecommendationCheck $an2) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) '정상 7분은 충족'
+    $an3 = [ordered]@{ Stages = @([ordered]@{ Key = 'gpu'; Rows = 300 }); VramPassed = $true; Events = @{ VRAMPASS = 1 } }
+    Assert ((@(Get-RecommendationCheck $an3) | Where-Object { $_.Test -eq 'VRAM 검사' }).Ok) 'PASSed 는 충족'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $e = Tr $row.Got; Assert ($e -notmatch '[가-힣]') "영어: $e" } finally { $script:UiLang = $old }
 }
 Write-Host "`n결과: 통과 $script:pass · 실패 $script:fail" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue

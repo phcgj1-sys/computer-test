@@ -3800,7 +3800,7 @@ function Test-VramDeviceMatch([string]$DevId, [string]$Name, $PnpIds) {
     # VRAM 검사 도구가 그래픽카드를 검사하는지 (순수 함수). Vulkan 이 그래픽카드를 못 보면(드라이버 문제) 내장 그래픽·소프트웨어 장치를 대신 검사함
     # 그래픽카드(내장이 아닌 PCI 그래픽)가 있는데 소프트웨어 장치나 내장 그래픽을 검사하면 $false. 확인할 수 없으면 $true (넘겨짚지 않음)
     $ids = @(@(Get-Arr $PnpIds) | ForEach-Object { Get-PnpIdInfo ([string]$_) } | Where-Object { $_.Bus -eq 'PCI' -and $_.Ids -match '^VEN_' })
-    $disc = @($ids | Where-Object { -not (Test-IntegratedGpuId $_.Ids) -and $_.Ids -notmatch '^VEN_(1414|15AD|1234|80EE|1AF4|1B36)&' })
+    $disc = @($ids | Where-Object { -not (Test-IntegratedGpuId $_.Ids) -and (Get-GpuVendorById $_.Ids) })   # NVIDIA·AMD·Intel 만 (가상 머신 화면·서버 관리 칩 ASPEED·Matrox 는 Vulkan 이 없어 그래픽카드 아님)
     if (-not $disc.Count) { return $true }   # 그래픽카드가 없으면(내장 그래픽만) 내장 그래픽을 검사하는 것이 맞음
     if ($Name -match 'Microsoft Direct3D12|Microsoft Basic Render|llvmpipe|SwiftShader|Dozen') { return $false }
     if ($DevId -notmatch '^[0-9A-Fa-f]{4}$') { return $true }
@@ -3816,9 +3816,12 @@ function Test-GpuLoadExited($Proc) { try { return [bool]$Proc.HasExited } catch 
 function Stop-GpuLoad($Proc) {
     # memtest_vulkan 은 창(부모)이 실제로 GPU 를 돌리는 검사 프로세스(자식)를 따로 띄움 — 부모만 끝내면 자식이 남아 GPU 를 계속 돌리므로 자식도 끝냄
     # (부모를 먼저 끝내야 부모가 '검사 중 끝남' 줄을 기록에 남기지 않음 — 일부러 멈춘 것을 중간 종료로 오판하지 않게)
+    # 끝내기 전 목록 + 끝낸 뒤 목록 (끝내는 사이 부모가 새로 띄운 검사 프로세스도 — 부모가 끝나도 자식의 ParentProcessId 는 남음)
     if (-not $Proc) { return }
     $kids = @(Get-GpuLoadChildren $Proc)
     try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+    try { [void]$Proc.WaitForExit(2000) } catch {}
+    $kids = @(@($kids) + @(Get-GpuLoadChildren $Proc) | Select-Object -Unique)
     foreach ($k in $kids) { try { Stop-Process -Id $k -Force -ErrorAction Stop } catch {} }
 }
 
@@ -3921,12 +3924,13 @@ function Read-BlackboxAnalysis([string]$Path) {
 
     # 부가 신호
     if ($res.RamErrors -gt 0) { $res.Notes += "RAM 검사 오류 $($res.RamErrors) 건 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정)" }
-    if ($res.GpuTestErrors -gt 0) { $res.Notes += "VRAM 검사 오류 $($res.GpuTestErrors) 건 (그래픽카드 메모리 불량 의심)" }
+    $vramDev = $events.ContainsKey('VRAMDEV'); $gpuLost = $events.ContainsKey('GPULOST'); $vramBad = ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('VRAMERR'))
+    if ($res.GpuTestErrors -gt 0) { $res.Notes += $(if ($vramDev) { "VRAM 검사 오류 $($res.GpuTestErrors) 건 (내장 그래픽이 쓰는 시스템 RAM 불안정 의심)" } else { "VRAM 검사 오류 $($res.GpuTestErrors) 건 (그래픽카드 메모리 불량 의심)" }) }
     $res.CpuErrors = [int]$events['CPUERR']
     if ($res.CpuErrors -gt 0) { $res.Notes += "CPU 연산 오류 $($res.CpuErrors) 건 (같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심)" }
     if ($events.ContainsKey('LOGERR')) { $res.Notes += '기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)' }
-    if ($events.ContainsKey('GPULOST')) { $res.Notes += '그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' }
-    $gpuFail = $events.ContainsKey('GPUFAIL'); $gpuStop = $events.ContainsKey('GPUSTOP'); $vramDev = $events.ContainsKey('VRAMDEV')
+    if ($gpuLost) { $res.Notes += $(if ($vramDev) { '검사하던 장치 연결 끊김 (ERROR_DEVICE_LOST — 그래픽카드가 아닌 장치)' } else { '그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' }) }
+    $gpuFail = $events.ContainsKey('GPUFAIL'); $gpuStop = $events.ContainsKey('GPUSTOP')
     if ($gpuFail) { $res.Notes += 'GPU 부하 도구가 시작되지 못해 GPU 단계는 시험되지 않음 (Vulkan 드라이버 확인)' }
     if ($gpuStop) { $res.Notes += 'VRAM 검사 도구가 테스트 중에 끝나 그 뒤 GPU 부하·VRAM 은 시험되지 않음 (그래픽 드라이버 확인)' }
     if ($vramDev) { $res.Notes += 'VRAM 검사 도구가 그래픽카드가 아닌 내장 그래픽(또는 소프트웨어 장치)을 검사함 — 그래픽카드 Vulkan 드라이버 확인' }
@@ -3944,8 +3948,9 @@ function Read-BlackboxAnalysis([string]$Path) {
 
     # GPU 도구가 돌지 않았다면 GPU 가 들어간 단계는 실제 부하 기준으로 다시 해석 (GPU 단독 → 대기, 전체·출렁임 → CPU 단독)
     # 그래픽카드가 아닌 장치를 검사했거나 도구가 일찍(끝나기 30줄 이상 전에) 끝났어도 같음 — 꺼지기 직전에 끝난 것은 꺼짐과 함께 생긴 일일 수 있어 그대로
+    # (그래픽카드 연결 끊김(GPULOST)으로 끝났으면 그래픽카드 쪽 근거이므로 대기로 바꾸지 않음)
     $effStage = $res.LastStage
-    $gpuIdle = ($gpuFail -or $vramDev -or ($gpuStop -and $null -ne $stopRow -and ($rows.Count - $stopRow) -ge 30))
+    $gpuIdle = ($gpuFail -or $vramDev -or ($gpuStop -and -not $gpuLost -and $null -ne $stopRow -and ($rows.Count - $stopRow) -ge 30))
     if ($gpuIdle) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
     if ($events.ContainsKey('RAMFAIL') -and $effStage -eq 'ram') { $effStage = 'idle' }   # RAM 검사가 돌지 않았으면 RAM 단계는 사실상 대기
     # 직접 설정에서 RAM 검사만 돌던 중 꺼짐 → RAM 단계처럼 (RAM 검사 v2 는 모든 코어를 써서 CPU 사용률만 보면 '고부하' 로 보임)
@@ -3990,13 +3995,23 @@ function Read-BlackboxAnalysis([string]$Path) {
             $res.Cause = 'CPU_OC'; $res.Title = "블랙박스: CPU 연산 오류 $($res.CpuErrors) 건 뒤 꺼짐 (CPU 불안정 의심)"
         } elseif ($res.RamErrors -gt 0) {
             $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사 오류 $($res.RamErrors) 건 뒤 꺼짐 (RAM 불량 의심)"
+        } elseif ($res.GpuTestErrors -gt 0 -and $vramDev) {
+            # 내장 그래픽(시스템 RAM 을 씀)·소프트웨어 장치를 검사하다 나온 오류 — 그래픽카드가 아니라 시스템 RAM 쪽 근거
+            $res.Cause = 'RAM'; $res.Title = "블랙박스: 내장 그래픽 메모리 검사 오류 $($res.GpuTestErrors) 건 뒤 꺼짐 (시스템 RAM 의심)"
         } elseif ($res.GpuTestErrors -gt 0) {
             $res.Cause = 'GPU_HW'; $res.Title = "블랙박스: VRAM 검사 오류 $($res.GpuTestErrors) 건 뒤 꺼짐 (그래픽카드 불량 의심)"
+        } elseif ($gpuLost -and -not $vramDev) {
+            $res.Cause = 'GPU_HW'; $res.Title = '블랙박스: 그래픽카드 연결 끊김 뒤 꺼짐 (그래픽카드·보조전원 의심)'
         }
     } elseif ($events.ContainsKey('OVERHEAT_STOP')) {
         $res.Level = 'bad'; $res.Cause = 'THERMAL'; $res.Title = '블랙박스: 과열 보호로 테스트 중지 (과열 의심)'
         $res.Detail = "테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 (최고 $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' })). 팬·먼지·써멀을 점검한 뒤 다시 시험하세요.$noteText"
-    } elseif ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('GPULOST') -or $events.ContainsKey('VRAMERR')) {
+    } elseif ($vramDev -and $vramBad) {
+        # 그래픽카드 대신 내장 그래픽·소프트웨어 장치를 검사하다 나온 오류 — 이 장치는 시스템 RAM 을 그래픽 메모리로 씀 (그래픽카드 A/S 대상 아님)
+        $res.Level = 'bad'; $res.Cause = 'RAM'
+        $res.Title = $(if ($res.GpuTestErrors -gt 0) { "블랙박스: 내장 그래픽 메모리 검사에서 오류 $($res.GpuTestErrors) 건 (시스템 RAM 의심)" } else { '블랙박스: 내장 그래픽 메모리 검사에서 오류 발견 (시스템 RAM 의심)' })
+        $res.Detail = "VRAM 검사 도구가 그래픽카드 대신 내장 그래픽(또는 소프트웨어 장치)을 검사했고, 이 장치는 시스템 RAM 을 그래픽 메모리로 씁니다. RAM·XMP/EXPO 불안정이 의심됩니다 — XMP/EXPO 를 끄고 RAM 검사로 다시 확인하세요. 그래픽카드 자체는 검사되지 않았습니다.$noteText"
+    } elseif (-not $vramDev -and ($vramBad -or $gpuLost)) {
         $res.Level = 'bad'; $res.Cause = 'GPU_HW'
         $res.Title = $(if ($res.GpuTestErrors -gt 0) { "블랙박스: VRAM 검사에서 오류 $($res.GpuTestErrors) 건" } elseif ($events.ContainsKey('VRAMERR')) { '블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)' } else { '블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' })
         $res.Detail = "그래픽카드 메모리 검사(memtest_vulkan)에서 오류가 나왔습니다. 오버클럭을 끄고 다시 시험해도 나오면 그래픽카드 A/S 대상입니다.$noteText"
@@ -5220,6 +5235,13 @@ $script:EnPairs = @(
     @('RE:블랙박스: CPU 연산 오류 (\d+) 건 뒤 꺼짐 \(CPU 불안정 의심\)', 'Black box: shut off after $1 CPU calculation errors (unstable CPU suspected)'),
     @('RE:CPU 연산 오류 (\d+) 건 \(같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심\)', 'CPU calculation errors: $1 (the same calculation gave different results — suspect overclock, undervolt, CPU voltage or a faulty CPU)'),
     @('RE: · CPU 연산 오류 (\d+) 건', ' · CPU calculation errors $1'),
+    @('RE:블랙박스: 내장 그래픽 메모리 검사에서 오류 (\d+) 건 \(시스템 RAM 의심\)', 'Black box: the integrated graphics memory test found $1 errors (system RAM suspected)'),
+    @('블랙박스: 내장 그래픽 메모리 검사에서 오류 발견 (시스템 RAM 의심)', 'Black box: the integrated graphics memory test found errors (system RAM suspected)'),
+    @('RE:블랙박스: 내장 그래픽 메모리 검사 오류 (\d+) 건 뒤 꺼짐 \(시스템 RAM 의심\)', 'Black box: shut off after $1 integrated graphics memory test errors (system RAM suspected)'),
+    @('블랙박스: 그래픽카드 연결 끊김 뒤 꺼짐 (그래픽카드·보조전원 의심)', 'Black box: shut off after the graphics card dropped off (graphics card or its power cables suspected)'),
+    @('RE:VRAM 검사 오류 (\d+) 건 \(내장 그래픽이 쓰는 시스템 RAM 불안정 의심\)', 'VRAM test errors: $1 (unstable system RAM used by the integrated graphics suspected)'),
+    @('검사하던 장치 연결 끊김 (ERROR_DEVICE_LOST — 그래픽카드가 아닌 장치)', 'The tested device dropped off (ERROR_DEVICE_LOST — not the graphics card)'),
+    @('VRAM 검사 도구가 그래픽카드 대신 내장 그래픽(또는 소프트웨어 장치)을 검사했고, 이 장치는 시스템 RAM 을 그래픽 메모리로 씁니다. RAM·XMP/EXPO 불안정이 의심됩니다 — XMP/EXPO 를 끄고 RAM 검사로 다시 확인하세요. 그래픽카드 자체는 검사되지 않았습니다.', 'The VRAM test checked the integrated graphics (or a software device) instead of the graphics card, and that device uses system RAM as graphics memory. Unstable RAM or XMP/EXPO is suspected — disable XMP/EXPO and check again with the RAM test. The graphics card itself was not tested.'),
     @('RE:블랙박스: VRAM 검사에서 오류 (\d+) 건', 'Black box: VRAM test found $1 errors'),
     @(' (이후 테스트 통과)', ' (later test passed)'),
     @('GPU 부하 도구 준비 중...', 'Preparing the GPU load tool...'),

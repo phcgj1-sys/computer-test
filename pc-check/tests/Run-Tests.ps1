@@ -1841,6 +1841,100 @@ It 'VRAM 검사 무결성: memtest_vulkan 판정 줄은 대소문자 구분(진�
     Stop-GpuLoad $null
     Assert ((Test-GpuLoadExited $fake) -and -not (Test-GpuLoadExited $null)) '끝남 확인'
 }
+It 'VRAM 검사 무결성 (리뷰 반영): 장치 끊김 뒤 꺼짐은 그래픽카드 근거 유지, 그래픽카드가 아닌 장치의 검사 오류는 시스템 RAM 쪽, 서버 관리 칩은 그래픽카드 아님, 끝내는 사이 새로 뜬 검사 프로세스도 끝냄, 실제 기록기·감시 연결 (영어)' {
+    # 1) 'GPULOST ; GPUSTOP' 뒤 40줄 넘게 지나 꺼짐 — 대기로 바꾸지 않고 그래픽카드 탓 (GPU 단독·전체 부하 단계 모두)
+    $g = (Rep 3 @('cpu', 100, 98, 60, 0, 30, '', 0, '')) + (Rep 50 @('gpu', 5, 100, 70, 99, 250, '', 0, ''))
+    $l1 = @($g); $l1[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $l1[10] = @('gpu', 5, 100, 70, 0, 20, '', 0, 'GPULOST ; GPUSTOP')
+    $a1 = Read-BlackboxAnalysis (New-Bb2File 'v18r1.csv' $l1)
+    Assert ($a1.Abrupt -and $a1.Cause -eq 'GPU_HW' -and $a1.Title -eq '블랙박스: 그래픽카드 연결 끊김 뒤 꺼짐 (그래픽카드·보조전원 의심)') "GPU 단계: $($a1.Cause) $($a1.Title)"
+    $f = (Rep 3 @('gpu', 5, 100, 70, 99, 250, '', 0, '')) + (Rep 50 @('full', 100, 98, 70, 99, 300, '', 0, ''))
+    $l2 = @($f); $l2[0] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $l2[5] = @('full', 100, 98, 70, 0, 100, '', 0, 'GPULOST ; GPUSTOP')
+    $a2 = Read-BlackboxAnalysis (New-Bb2File 'v18r2.csv' $l2)
+    Assert ($a2.Cause -eq 'GPU_HW' -and $a2.Title -match '그래픽카드 연결 끊김 뒤 꺼짐') "전체 부하 단계: $($a2.Cause) $($a2.Title)"
+    $l3 = @($g); $l3[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $l3[10] = @('gpu', 5, 100, 40, 0, 20, '', 0, 'GPUSTOP')
+    Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18r3.csv' $l3)).Title -match '대기') '끊김 없이 일찍 끝난 것은 그대로 대기와 같음'
+    # 2) 그래픽카드가 아닌 장치(VRAMDEV)를 검사하다 나온 오류 — 그래픽카드 A/S 가 아니라 시스템 RAM 쪽 (정상 종료·꺼짐 모두), 장치 끊김만이면 원인 없는 경고
+    $v = Rep 40 @('gpu', 5, 100, 60, 99, 250, '', 0, '')
+    $v1 = @($v); $v1[0] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'GPUSTART ; VRAMDEV'); for ($i = 30; $i -lt 40; $i++) { $v1[$i] = @('gpu', 5, 100, 60, 99, 250, '', 0, '', 2) }; $v1[30] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'VRAMERR', 2)
+    $b1 = Read-BlackboxAnalysis (New-Bb2File 'v18r4.csv' $v1 -Stop)
+    Assert ($b1.Level -eq 'bad' -and $b1.Cause -eq 'RAM' -and $b1.Title -eq '블랙박스: 내장 그래픽 메모리 검사에서 오류 2 건 (시스템 RAM 의심)' -and $b1.Detail -notmatch 'A/S' -and $b1.Detail -match '내장 그래픽이 쓰는 시스템 RAM') "VRAMDEV 오류: $($b1.Cause) $($b1.Title) / $($b1.Detail)"
+    $b2 = Read-BlackboxAnalysis (New-Bb2File 'v18r5.csv' $v1)
+    Assert ($b2.Abrupt -and $b2.Cause -eq 'RAM' -and $b2.Title -eq '블랙박스: 내장 그래픽 메모리 검사 오류 2 건 뒤 꺼짐 (시스템 RAM 의심)') "VRAMDEV 오류 뒤 꺼짐: $($b2.Cause) $($b2.Title)"
+    $v3 = @($v); $v3[0] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'GPUSTART ; VRAMDEV'); $v3[30] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'VRAMERR')
+    $b3 = Read-BlackboxAnalysis (New-Bb2File 'v18r6.csv' $v3 -Stop); Assert ($b3.Cause -eq 'RAM' -and $b3.Title -eq '블랙박스: 내장 그래픽 메모리 검사에서 오류 발견 (시스템 RAM 의심)') "판정 줄만: $($b3.Title)"
+    $v4 = @($v); $v4[0] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'GPUSTART ; VRAMDEV'); $v4[20] = @('gpu', 5, 100, 60, 0, 20, '', 0, 'GPULOST ; GPUSTOP')
+    $b4 = Read-BlackboxAnalysis (New-Bb2File 'v18r7.csv' $v4 -Stop)
+    Assert ($b4.Level -eq 'warn' -and $b4.Cause -ne 'GPU_HW' -and (@($b4.Notes) -join ' ') -match '검사하던 장치 연결 끊김') "VRAMDEV 장치 끊김: $($b4.Level) $($b4.Cause) $($b4.Title)"
+    $c1 = @($v); $c1[0] = @('gpu', 5, 100, 60, 99, 250, '', 0, 'GPUSTART'); for ($i = 30; $i -lt 40; $i++) { $c1[$i] = @('gpu', 5, 100, 60, 99, 250, '', 0, '', 2) }
+    Assert-Eq (Read-BlackboxAnalysis (New-Bb2File 'v18r8.csv' $c1 -Stop)).Cause 'GPU_HW' '그래픽카드를 검사한 오류는 그대로 그래픽카드'
+    # 3) 서버 관리 칩(ASPEED·Matrox)은 Vulkan 이 없어 그래픽카드 아님 — 내장 그래픽 검사가 맞음
+    Assert (Test-VramDeviceMatch '4680' 'Intel(R) UHD Graphics 770' @('PCI\VEN_1A03&DEV_2000&SUBSYS_1\1', 'PCI\VEN_8086&DEV_4680&SUBSYS_2\2')) 'ASPEED + 내장 그래픽'
+    Assert (Test-VramDeviceMatch '164E' 'AMD Radeon(TM) Graphics' @('PCI\VEN_102B&DEV_0536&SUBSYS_1\1', 'PCI\VEN_1002&DEV_164E&SUBSYS_2\2')) 'Matrox + AMD 내장 그래픽'
+    Assert (-not (Test-VramDeviceMatch '4680' 'Intel(R) UHD Graphics 770' @('PCI\VEN_1A03&DEV_2000&SUBSYS_1\1', 'PCI\VEN_10DE&DEV_2504&SUBSYS_3\3', 'PCI\VEN_8086&DEV_4680&SUBSYS_2\2'))) '그래픽카드도 있으면 여전히 다른 장치 검사'
+    # 4) 끝내기: 첫 목록 뒤에 부모가 새로 띄운 검사 프로세스도 끝냄 (부모 → 기다림 → 자식)
+    $script:Killed = New-Object System.Collections.ArrayList; $script:CimCalls = 0
+    $fake = [pscustomobject]@{ Id = 4343; HasExited = $false }
+    $fake | Add-Member -MemberType ScriptMethod -Name Kill -Value { [void]$script:Killed.Add("parent $($this.Id)"); $this.HasExited = $true }
+    $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) [void]$script:Killed.Add('wait'); $true }
+    function Get-CimInstance { param([string]$ClassName, [string]$Filter, $ErrorAction) $script:CimCalls++; if ($script:CimCalls -gt 1 -and $Filter -match 'ParentProcessId=4343') { @([pscustomobject]@{ Name = 'memtest_vulkan-v0.5.0.exe'; ProcessId = 7171 }) } }
+    function Stop-Process { param([int]$Id, [switch]$Force, $ErrorAction) [void]$script:Killed.Add("child $Id") }
+    Stop-GpuLoad $fake
+    Assert-Eq ($script:Killed -join ',') 'parent 4343,wait,child 7171' '끝내는 사이 새로 뜬 검사 프로세스도'
+    # 5) 실제 기록기: 그래픽 장치 목록·도구 출력 파일을 넘기면 다른 장치 검사(VRAMDEV)·판정(VRAMERR)·오류 수를 기록
+    $log = Join-Path $OutDir ('memtest_' + [guid]::NewGuid().ToString('N') + '.log')
+    [IO.File]::WriteAllText($log, "Standard 5-minute test of 1: Bus=0x00:02 DevId=0x4680   16GB Intel(R) UHD Graphics 770`r`n      1 iteration. Passed  0.0391 seconds  written:    0.5GB 202.6GB/sec        checked:    1.0GB 186.0GB/sec`r`nError found. Mode NEXT_RE_READ, total errors 0x1 out of 0x10000000 (0.00000037%)`r`nStandard 5-minute test fail - ERRORS FOUND`r`n")
+    $job = Start-Blackbox -Dir (Join-Path $OutDir ('bbw_' + [guid]::NewGuid().ToString('N'))) -IntervalSec 0.1 -NoEvents
+    try {
+        $job.Sync.VideoIds = @('PCI\VEN_10DE&DEV_2504&SUBSYS_1\1', 'PCI\VEN_8086&DEV_4680&SUBSYS_2\2'); $job.Sync.GpuLog = $log
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ($job.Sync.GpuSeen -notmatch 'VRAMERR' -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        $sw.Restart(); $r0 = $job.Sync.Rows; while ($job.Sync.Rows -le $r0 + 1 -and $sw.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 100 }
+    } finally { Stop-Blackbox $job }
+    $w = Read-BlackboxAnalysis $job.Path
+    Assert ($w.Events.ContainsKey('VRAMDEV') -and $w.Events.ContainsKey('VRAMERR') -and $w.GpuTestErrors -eq 1) "기록기 연결: $(@($w.Events.Keys) -join ',') / 오류 $($w.GpuTestErrors)"
+    Assert ($w.Cause -eq 'RAM' -and $w.Title -match '내장 그래픽 메모리 검사') "기록기 판정: $($w.Cause) $($w.Title)"
+    # 6) 화면 연결: 도구를 띄우기 전에 그래픽 장치 목록, 실패한 뒤 다시 띄우지 않음, 감시는 시작 뒤 끝남 = GPUSTOP·시작 전 = GPUFAIL
+    $src = [IO.File]::ReadAllText((Join-Path $root 'PCCheck.ps1'))
+    $sl = [regex]::Match($src, '\$setLoad = \{[\s\S]*?Start-GpuLoad -LogPath \$gl').Value
+    Assert ($sl.Contains('Sync.VideoIds = @(Get-VideoControllerIds)') -and $sl.Contains('-not $st.GpuFailed')) "도구 시작 연결: $sl"
+    $wd = [regex]::Match($src, 'if \(\$st\.Gpu -and \(Test-GpuLoadExited \$st\.Gpu\)\) \{[\s\S]*?\n\s*\}').Value
+    Assert ($wd.Contains('$gk = $(if ($gs.Testing) { ''GPUSTOP'' } else { ''GPUFAIL'' })') -and $wd.Contains('Add-BlackboxEvent $sy $gk') -and $wd.Contains('$st.GpuFailed = $true') -and $wd.Contains('Stop-GpuLoad $st.Gpu')) "감시 연결: $wd"
+    # 5-2) 실제 기록기, 그래픽카드를 검사한 경우: 다른 장치 아님(VRAMDEV 없음), 판정 PASSed 뒤 장치 끊김·중간 종료 — 사건은 한 번씩만
+    $log2 = Join-Path $OutDir ('memtest_' + [guid]::NewGuid().ToString('N') + '.log')
+    [IO.File]::WriteAllText($log2, "Standard 5-minute test of 1: Bus=0x01:00 DevId=0x2504   12GB NVIDIA GeForce RTX 3060`r`n      1 iteration. Passed  0.0391 seconds  written:    0.5GB 202.6GB/sec        checked:    1.0GB 186.0GB/sec`r`nStandard 5-minute test PASSed! Just press Ctrl+C unless you plan long test run.`r`nRuntime error: ERROR_DEVICE_LOST`r`nmemtest_vulkan: First test passed, but THEN runtime error occured`r`n")
+    $job2 = Start-Blackbox -Dir (Join-Path $OutDir ('bbw_' + [guid]::NewGuid().ToString('N'))) -IntervalSec 0.1 -NoEvents
+    try {
+        $job2.Sync.VideoIds = @('PCI\VEN_10DE&DEV_2504&SUBSYS_1\1', 'PCI\VEN_8086&DEV_4680&SUBSYS_2\2'); $job2.Sync.GpuLog = $log2
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ($job2.Sync.GpuSeen -notmatch 'GPUSTOP' -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+        $sw.Restart(); $r0 = $job2.Sync.Rows; while ($job2.Sync.Rows -le $r0 + 6 -and $sw.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 100 }
+    } finally { Stop-Blackbox $job2 }
+    $csv2 = [IO.File]::ReadAllText($job2.Path)
+    foreach ($k in 'VRAMPASS', 'GPULOST', 'GPUSTOP') { Assert-Eq ([regex]::Matches($csv2, "\b$k\b").Count) 1 "기록기 $k 한 번" }
+    foreach ($k in 'VRAMDEV', 'VRAMERR', 'GPUFAIL') { Assert-Eq ([regex]::Matches($csv2, "\b$k\b").Count) 0 "기록기 $k 없음" }
+    # 6-2) 도구 시작 순서: 장치 목록 → 출력 파일 → 도구 시작 → 시작에 성공했을 때만 GPUSTART
+    $sg = [regex]::Match($src, '\$setLoad = \{[\s\S]*?\n\s*catch \{').Value
+    $iv = $sg.IndexOf('Sync.VideoIds = @(Get-VideoControllerIds)'); $il = $sg.IndexOf('Sync.GpuLog = $gl'); $is = $sg.IndexOf('$st.Gpu = Start-GpuLoad -LogPath $gl')
+    $ig = $sg.IndexOf('if ($st.Box -and $st.Gpu -and $st.Box.Sync.GpuSeen -notmatch ''GPUSTART'') { Add-BlackboxEvent $st.Box.Sync ''GPUSTART''')
+    Assert ($iv -ge 0 -and $iv -lt $il -and $il -lt $is -and $is -lt $ig) "도구 시작 순서: $iv $il $is $ig"
+    # 7) 권장 방법 대비 (1시간 채운 긴 계획): 다른 장치 검사·도구 중간 종료면 전체 부하 미달, 판정을 본 뒤 끝난 VRAM 검사는 충족으로 두고 '도구 중간 종료' 표시
+    $vr = { param($a) @(Get-RecommendationCheck $a) | Where-Object { $_.Test -eq 'VRAM 검사' } }
+    $fr = { param($a) @(Get-RecommendationCheck $a) | Where-Object { $_.Test -match '전체 부하' } }
+    $long = @([ordered]@{ Key = 'gpu'; Rows = 900 }, [ordered]@{ Key = 'full'; Rows = 3600 }, [ordered]@{ Key = 'pulse'; Rows = 600 })
+    $p0 = [ordered]@{ Stages = $long; Events = @{ GPUSTART = 1; VRAMPASS = 1 } }
+    Assert ((& $fr $p0).Ok -and (& $vr $p0).Ok) "정상 긴 계획은 충족: $((& $fr $p0).Got) / $((& $vr $p0).Got)"
+    $p1 = [ordered]@{ Stages = $long; Events = @{ GPUSTART = 1; VRAMPASS = 1; VRAMDEV = 1 } }
+    Assert (-not (& $fr $p1).Ok -and (& $fr $p1).Got -match 'GPU 미시험' -and -not (& $vr $p1).Ok) "다른 장치 검사: $((& $fr $p1).Got)"
+    $p2 = [ordered]@{ Stages = $long; Events = @{ GPUSTART = 1; VRAMPASS = 1; GPUSTOP = 1 } }
+    Assert (-not (& $fr $p2).Ok -and (& $fr $p2).Got -match 'GPU 도구 중간 종료') "전체 부하 도구 중간 종료: $((& $fr $p2).Got)"
+    Assert ((& $vr $p2).Ok -and (& $vr $p2).Got -match 'PASSed · 도구 중간 종료') "판정 뒤 끝난 VRAM 은 충족: $((& $vr $p2).Got)"
+    $p3 = [ordered]@{ Stages = $long; Events = @{ GPUSTART = 1; GPUSTOP = 1 } }
+    Assert (-not (& $vr $p3).Ok -and (& $vr $p3).Got -match '도구 중간 종료') "판정 전에 끝나면 VRAM 미달: $((& $vr $p3).Got)"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in $a1, $a2, $b1, $b2, $b3, $b4, $w) { $t = Tr "$($x.Title) $($x.Detail)"; Assert ($t -notmatch '[가-힣]') "영어: $t" }
+        Assert-Eq (Tr $a1.Title) 'Black box: shut off after the graphics card dropped off (graphics card or its power cables suspected)' '영어 제목'
+        foreach ($x in $p1, $p2, $p3) { foreach ($r in @(Get-RecommendationCheck $x)) { foreach ($v in $r.Test, $r.Need, $r.Got, $r.Result) { $u = Tr $v; Assert ($u -notmatch '[가-힣]') "영어 표: $u" } } }
+    } finally { $script:UiLang = $old }
+}
 It 'VRAM 검사 무결성: 새 형식 기록은 표준 5분 테스트 판정을 봐야 권장 충족, 중간 종료·다른 장치 검사는 미달·전 단계 통과 아님, 예전 기록은 시간 기준 (JSON·영어)' {
     $all = { param($ev) $r = @(); foreach ($k in 'idle', 'cpu', 'ram', 'gpu', 'full', 'pulse') { $r += (Rep 40 @($k, 100, 98, 60, 99, 250, '', 0, '')) }; foreach ($k in $ev.Keys) { $r[$k] = @($r[$k][0], 100, 98, 60, 99, 250, '', 0, $ev[$k]) }; , $r }
     $vr = { param($a) @(Get-RecommendationCheck $a) | Where-Object { $_.Test -eq 'VRAM 검사' } }
@@ -1885,7 +1979,7 @@ It 'VRAM 검사 무결성: 새 형식 기록은 표준 5분 테스트 판정을 
     $g1 = @($g); $g1[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $g1[5] = @('gpu', 5, 100, 40, 0, 20, '', 0, 'GPUSTOP')
     Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g1.csv' $g1)).Title -match '대기') '일찍 끝났으면 대기와 같음'
     $g2 = @($g); $g2[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART'); $g2[40] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTOP ; GPULOST')
-    Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g2.csv' $g2)).Title -match 'GPU 단독') '꺼지기 직전에 끝났으면 GPU 단독 그대로'
+    $x2 = Read-BlackboxAnalysis (New-Bb2File 'v18g2.csv' $g2); Assert ($x2.Cause -eq 'GPU_HW' -and $x2.Title -notmatch '대기') "꺼지기 직전에 끝났으면 GPU 탓 그대로 (장치 끊김이면 끊김 뒤 꺼짐): $($x2.Title)"
     $g3 = @($g); $g3[3] = @('gpu', 5, 100, 70, 99, 250, '', 0, 'GPUSTART ; VRAMDEV')
     Assert ((Read-BlackboxAnalysis (New-Bb2File 'v18g3.csv' $g3)).Title -match '대기') '그래픽카드가 아닌 장치를 검사했으면 GPU 탓 아님'
     # 영어

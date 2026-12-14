@@ -3692,7 +3692,7 @@ It 'NVMe 건강 로그: 읽기 전용 질의 요청·응답 확인 (Microsoft �
     Assert ($script:NvmeSource.Contains('disk.ToString(), 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)')) '접근 권한 0·읽기/쓰기 공유·이미 있는 장치만'
     Assert ($script:NvmeSource -notmatch 'WriteFile|GENERIC_|0x40000000|0xC0000000|ProtocolCommand|PROTOCOL_COMMAND|SCSI_PASS|ATA_PASS') '쓰기·명령 전달 없음'
     Assert ($script:SharedVars -contains 'NvmeSource') '수집 실행 공간에 전달'
-    # 응답 확인 (yagura 시험): 받아들임 1가지·거부 4가지
+    # 응답 확인 (yagura 시험): 받아들임 1가지·거부 6가지
     $ok = New-Object byte[] 560; [Array]::Copy($rq, $ok, 48); $ok[0] = 48; $ok[4] = 48; $ok[48] = 7; $ok[559] = 9
     $lg = Get-NvmeReplyData $ok 512
     Assert ($lg -and $lg.Count -eq 512 -and $lg[0] -eq 7 -and $lg[511] -eq 9) '응답 받아들임'
@@ -3700,8 +3700,10 @@ It 'NVMe 건강 로그: 읽기 전용 질의 요청·응답 확인 (Microsoft �
     $x = [byte[]]$ok.Clone(); $x[24] = 8; Assert ($null -eq (Get-NvmeReplyData $x 512)) '자료 위치가 머리 안 거부'
     $x = [byte[]]$ok.Clone(); $x[28] = 100; $x[29] = 0; Assert ($null -eq (Get-NvmeReplyData $x 512)) '짧은 길이 거부'
     $x = New-Object byte[] 100; [Array]::Copy($ok, $x, 100); Assert ($null -eq (Get-NvmeReplyData $x 512)) '잘린 응답 거부'
+    $x = [byte[]]$ok.Clone(); $x[4] = 40; Assert ($null -eq (Get-NvmeReplyData $x 512)) '응답 머리 크기(Size 48)가 다르면 거부'
+    $x = [byte[]]$ok.Clone(); $x[24] = 100; Assert ($null -eq (Get-NvmeReplyData $x 512)) '자료가 응답 밖으로 나가면 거부 (예외 없이)'
     Assert ($null -eq (Get-NvmeReplyData $null 512)) '응답 없음'
-    # 실제 호출: 없는 디스크는 오류 번호만 (Windows 가 아니면 호출 자체가 안 돼도 예외 없이)
+    # 실제 호출: 없는 디스크는 오류 번호만 (Windows 가 아니면 호출 자체가 안 돼도 예외 없이 -3)
     $r = Get-NvmeHealthRaw 999
     Assert ($r.Log -eq '' -and $r.Err -ne 0 -and $null -eq $r.WcK) "없는 디스크: $($r | ConvertTo-Json -Compress)"
     if ($script:IsWin) { Assert-Eq $r.Err 2 '없는 디스크 = 파일 없음' }
@@ -3838,6 +3840,86 @@ It 'NVMe 건강 로그: 지난 검사 대비 미디어 오류·고온 시간 증
         Assert-Eq (Tr "$($g[0].Title) $($g[0].Detail)") "NVMe media errors are increasing (Samsung SSD 990 PRO 2TB) Increased since the last scan ($pt): media errors [1->3]. The SSD keeps getting worse — back up now and replace it." '영어 증가 안내'
         Assert-Eq (Tr $w[0].Title) 'NVMe ran hot since the last scan (Samsung SSD 990 PRO 2TB): 10 min above warning · 0 min above critical temperature' '영어 고온 증가'
         $he = New-HtmlReport -Data $d -Dx $dx; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+    } finally { $script:UiLang = $old }
+}
+It 'NVMe 건강 로그 (리뷰 반영): 한 드라이브의 열은 과열 점수에 한 번만, Windows 실패 예측과 위험 경고는 한 번만·SMART 칸은 로그 판정, 못 읽은 이유를 드라이버 탓으로 단정하지 않음, 디스크 표 온도·경고 온도, 미디어 오류 증가도 새 문제 (영어)' {
+    # 온도 경고 비트 + 지금 78°C (드라이브 경고 온도 75°C) + 고온 시간 증가 → 과열 점수는 'SSD 고온' 한 번 (6), 벌점 있는 고온 안내도 하나
+    $hk = { param($n, $k) $x = New-NvDisk (New-NvHex @{ 0 = 0x02; 1 = 0x5F; 2 = 0x01; 192 = 30 }) $n 348; $x.SmartKey = $k; $x.SmartPrev = [ordered]@{ T = (T 3); ME = 0; WT = 12; CT = 0 }; $x }
+    $h1 = & $hk 'Samsung SSD 990 PRO 2TB' 'n1'
+    Assert ((Get-DiskTempC $h1) -eq 78 -and (Get-DiskTempLimit $h1) -eq 75 -and (Get-NvmeInfo $h1).WtGrew -eq 18 -and @((Get-NvmeInfo $h1).Bits) -contains '온도 이상') '시험 자료: 78°C · 경고 75°C · 고온 18분 증가 · 온도 경고 비트'
+    $dx = Get-Diagnosis -Data (New-Scenario @{ Disks = @($h1) })
+    $th = @($dx.Findings | Where-Object { $_.Title -match '온도|고온' })
+    Assert (@($th | Where-Object { $_.Penalty -gt 0 }).Count -eq 1 -and @($th | Where-Object { $_.Title -eq 'SSD 온도 높음 (78 °C)' -and $_.Penalty -eq 3 }).Count -eq 1) "벌점 있는 고온 안내는 하나: $(@($th | ForEach-Object { "$($_.Title)=$($_.Penalty)" }) -join ' | ')"
+    Assert (-not @($th | Where-Object { $_.Title -match 'NVMe 온도 경고 상태' }).Count) '온도 경고 비트는 지금 고온 안내에 합침'
+    Assert (@($th | Where-Object { $_.Title -match '지난 검사 뒤 고온' -and $_.Level -eq 'info' -and $_.Penalty -eq 0 }).Count -eq 1) '고온 시간 증가는 참고로 남김'
+    $h2 = & $hk 'WD_BLACK SN850X 1TB' 'n2'; $h2.DeviceId = '1'
+    $d2 = New-Scenario @{ Disks = @($h1, $h2) }; $dx2 = Get-Diagnosis -Data $d2
+    $c = @($dx2.Causes | Where-Object { $_.Key -eq 'THERMAL' })
+    Assert ($c.Count -eq 1 -and $c[0].Score -eq 12 -and (@($c[0].Reasons) -join ';') -match 'SSD 고온' -and (@($c[0].Reasons) -join ';') -notmatch 'NVMe') "뜨거운 드라이브 둘 = 6 + 6: $($c.Score) / $(@($c.Reasons) -join ';')"
+    # 리뷰 사례: 블루스크린 없이 꺼진 기록 1건 + 뜨거운 NVMe 하나 → 전원이 1순위 그대로 (열을 세 번 세면 과열이 1순위로 뒤집혔음)
+    $ds = New-Scenario @{ Disks = @((& $hk 'Samsung SSD 990 PRO 2TB' 'n1')); Shutdowns = @([ordered]@{ T = (T 2); Code = ''; PowerButton = $false }) }
+    Assert-Eq (Top (Get-Diagnosis -Data $ds)) 'PSU' '한 드라이브의 열이 여러 번 세여 원인 순위를 뒤집지 않음'
+    # 지금 온도가 기준 아래면 온도 경고 비트가 과열 점수 (드라이브 둘 = 12, 원인 목록에 나옴) · 고온 시간 증가도 마찬가지
+    $b1 = New-NvDisk (New-NvHex @{ 0 = 0x02 }); $b2 = New-NvDisk (New-NvHex @{ 0 = 0x02 }) 'WD_BLACK SN850X 1TB'; $b2.SmartKey = 'n2'; $b2.DeviceId = '1'
+    $dxb = Get-Diagnosis -Data (New-Scenario @{ Disks = @($b1, $b2) }); $cb = @($dxb.Causes | Where-Object { $_.Key -eq 'THERMAL' })
+    Assert ($cb.Count -eq 1 -and $cb[0].Score -eq 12 -and (@($cb[0].Reasons) -join ';') -match 'NVMe 온도 경고' -and -not @($dxb.Causes | Where-Object { $_.Key -eq 'DISK' }).Count) "온도 경고 비트 = 과열 6 (디스크 원인 아님): $(@($cb.Reasons) -join ';')"
+    $g1 = New-NvDisk (New-NvHex @{ 192 = 30 }); $g1.SmartPrev = [ordered]@{ T = (T 3); ME = 0; WT = 12; CT = 0 }
+    $g2 = New-NvDisk (New-NvHex @{ 192 = 30 }) 'WD_BLACK SN850X 1TB'; $g2.SmartKey = 'n2'; $g2.DeviceId = '1'; $g2.SmartPrev = [ordered]@{ T = (T 3); ME = 0; WT = 12; CT = 0 }
+    $cg = @((Get-Diagnosis -Data (New-Scenario @{ Disks = @($g1, $g2) })).Causes | Where-Object { $_.Key -eq 'THERMAL' })
+    Assert ($cg.Count -eq 1 -and $cg[0].Score -eq 12 -and (@($cg[0].Reasons) -join ';') -match 'NVMe 고온 동작') "고온 시간 증가 = 과열 6: $(@($cg.Reasons) -join ';')"
+    # NVMe 위험 경고 + Windows 실패 예측(같은 경고에서 옴) → 위험 안내 하나, 디스크 점수 50, SMART 칸은 로그의 이유 (관리자가 아니어도)
+    $pr = New-NvDisk (New-NvHex @{ 0 = 0x04 }); $pr.Smart = [ordered]@{ Data = ''; Thr = ''; Predict = $true }
+    $dp = New-Scenario @{ Disks = @($pr) }; $dxp = Get-Diagnosis -Data $dp
+    $bd = @($dxp.Findings | Where-Object { $_.Level -eq 'bad' -and $_.Category -eq 'DISK' })
+    Assert ($bd.Count -eq 1 -and $bd[0].Title -eq 'NVMe 가 스스로 위험 경고 (Samsung SSD 990 PRO 2TB): 신뢰성 저하') "위험 경고와 실패 예측은 한 번: $(@($bd | ForEach-Object { $_.Title }) -join ' | ')"
+    Assert-Eq (@($dxp.Causes | Where-Object { $_.Key -eq 'DISK' })[0].Score) 50 '디스크 점수도 한 번'
+    Assert ((Format-DiskSmartCell $pr) -eq '나쁨 (신뢰성 저하)' -and (Format-DiskSmartCell $pr $false) -eq '나쁨 (신뢰성 저하)') "SMART 칸: $(Format-DiskSmartCell $pr)"
+    $ps = New-NvDisk (New-NvHex @{ 3 = 9; 4 = 10 }); $ps.Smart = [ordered]@{ Data = ''; Thr = ''; Predict = $true }; Assert-Eq (Format-DiskSmartCell $ps) '나쁨 (예비 공간 9% · 교체 기준 10%)' '예비 공간 이유도 보임'
+    # 온도 경고 비트만 + 실패 예측 → '즉시 백업' 안내 없이 과열 안내만 · 로그에 경고가 없는데 Windows 가 예측하면 그 안내는 남김 · 로그를 못 읽었으면 예측 안내 그대로
+    $pt = New-NvDisk (New-NvHex @{ 0 = 0x02 }); $pt.Smart = [ordered]@{ Data = ''; Thr = ''; Predict = $true }; $fx = @((Get-Diagnosis -Data (New-Scenario @{ Disks = @($pt) })).Findings)
+    Assert (-not @($fx | Where-Object { $_.Title -match '스스로 고장을 예측함' }).Count -and @($fx | Where-Object { $_.Title -match 'NVMe 온도 경고 상태' }).Count -eq 1) '온도 경고만이면 과열 안내만'
+    $p0 = New-NvDisk; $p0.Smart = [ordered]@{ Data = ''; Thr = ''; Predict = $true }
+    Assert (@((Get-Diagnosis -Data (New-Scenario @{ Disks = @($p0) })).Findings | Where-Object { $_.Title -match '스스로 고장을 예측함' }).Count -eq 1) '로그 경고 없음 + 예측 = 예측 안내'
+    $pn = New-NvDisk '' -Err 5; $pn.Smart = [ordered]@{ Data = ''; Thr = ''; Predict = $true }
+    Assert (@((Get-Diagnosis -Data (New-Scenario @{ Disks = @($pn) })).Findings | Where-Object { $_.Title -match '스스로 고장을 예측함' }).Count -eq 1) '로그 못 읽음 + 예측 = 예측 안내'
+    # 못 읽은 이유: 권한(5) · 드라이버가 지원 안 함(1·50·87·빈 응답 -1·형식 다름 -2) · 그 밖(장치 없음 2·질의를 실행하지 못함 -3)은 드라이버 탓으로 단정하지 않음
+    foreach ($e in -3, 2, 1117) { Assert-Eq (Format-DiskSmartCell (New-NvDisk '' -Err $e)) '알 수 없음 (NVMe 건강 정보를 읽지 못함)' "오류 $e" }
+    foreach ($e in 1, 50, 87, -1, -2) { Assert-Eq (Format-DiskSmartCell (New-NvDisk '' -Err $e)) '알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)' "오류 $e" }
+    $rr = Get-NvmeHealthRaw 999
+    Assert-Eq (Format-NvmeCell ([ordered]@{ Name = 'x'; Bus = 'NVMe'; Nvme = $rr })) '알 수 없음 (NVMe 건강 정보를 읽지 못함)' "없는 디스크·질의 실패 ($($rr.Err))"
+    if (-not $script:IsWin) { Assert-Eq $rr.Err -3 '질의를 실행하지 못하면 -3 (빈 응답 -1 과 구분)' }
+    # 디스크 표 (NVMe 건강 표가 아니라): 로그 온도 37°C · 드라이브 경고 온도 84°C
+    $dt = New-Scenario @{ Disks = @((New-NvDisk)) }; $ht = New-HtmlReport -Data $dt -Dx (Get-Diagnosis -Data $dt)
+    $ix = $ht.IndexOf('NVMe 건강 정보'); Assert ($ix -gt 0) 'NVMe 건강 표 있음'
+    $row = @([regex]::Matches($ht.Substring(0, $ix), '<tr><td>Samsung SSD 990 PRO 2TB</td>(?:(?!</tr>).)*</tr>') | ForEach-Object { $_.Value })
+    Assert ($row.Count -eq 1 -and $row[0] -match '<td>37 &#176;C</td>' -and $row[0] -match '<td>84 &#176;C</td>' -and $row[0] -match '<td>좋음 \(수명 97%\)</td>') "디스크 표 행: $row"
+    # 종합 상태도 드라이브 경고 온도 기준 (80°C < 84°C = 좋음 · 경고 온도를 모르면 70°C 기준이라 75°C 는 주의) · 최고 허용 칸은 경고 온도, 모르면 Windows 값
+    $s80 = New-NvDisk; $s80.TempC = 80; Assert-Eq (Get-DiskStatus $s80) '좋음' '80°C < 84°C 종합'
+    $s75 = New-NvDisk $script:NvFx 'Samsung SSD 990 PRO 2TB' 0; $s75.TempC = 75; $s75.TempMaxC = 70; Assert-Eq (Get-DiskStatus $s75) '주의' '경고 온도를 모르면 70°C 기준'
+    $d75 = New-Scenario @{ Disks = @($s75) }; $h75 = New-HtmlReport -Data $d75 -Dx (Get-Diagnosis -Data $d75)
+    Assert ($h75 -match '<tr><td>Samsung SSD 990 PRO 2TB</td>(?:(?!</tr>).)*<td>75 &#176;C</td><td>70 &#176;C</td>') '경고 온도를 모르면 최고 허용 칸은 Windows 값'
+    # 위험 온도 이상 시간만 늘어도 고온 경고·과열 점수 (드라이브 둘 = 12)
+    $ct1 = New-NvDisk (New-NvHex @{ 192 = 0; 196 = 5 }); $ct1.SmartPrev = [ordered]@{ T = (T 3); ME = 0; WT = 0; CT = 0 }
+    $ct2 = New-NvDisk (New-NvHex @{ 192 = 0; 196 = 5 }) 'WD_BLACK SN850X 1TB'; $ct2.SmartKey = 'n2'; $ct2.DeviceId = '1'; $ct2.SmartPrev = [ordered]@{ T = (T 3); ME = 0; WT = 0; CT = 0 }
+    $dct = Get-Diagnosis -Data (New-Scenario @{ Disks = @($ct1, $ct2) })
+    Assert ((Get-NvmeInfo $ct1).CtGrew -eq 5 -and (Get-NvmeInfo $ct1).WtGrew -eq 0) '위험 온도 시간 5분 증가'
+    Assert (@($dct.Findings | Where-Object { $_.Level -eq 'warn' -and $_.Title -eq 'NVMe 가 지난 검사 뒤 고온으로 동작함 (Samsung SSD 990 PRO 2TB): 경고 온도 이상 0 분 · 위험 온도 이상 5 분' }).Count -eq 1 -and -not @($dct.Findings | Where-Object { $_.Title -match '고온 동작 기록' }).Count) "위험 온도 시간 증가 = 경고: $(@($dct.Findings | ForEach-Object { $_.Title }) -join ' | ')"
+    Assert (@($dct.Causes | Where-Object { $_.Key -eq 'THERMAL' -and $_.Score -eq 12 }).Count -eq 1) '위험 온도 시간 증가 = 과열 점수'
+    # 지난 검사 뒤 NVMe 미디어 오류가 늘면 비교 상자도 새 문제 · 고온 시간만 늘면 SMART 오류로 세지 않음
+    $mk = { param($disks) $x = New-Scenario @{ Disks = @($disks) }; $x.Meta.Computer = 'SHOP-PC1'; $x }
+    $dm = & $mk (New-NvDisk (New-NvHex @{ 160 = 3 })); $hm = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 95; Disks = @([pscustomobject]@{ K = 'n1'; ME = 1; WT = 0; CT = 0 }) })
+    Add-DiskBaseline $dm $hm; $dxm = Get-Diagnosis -Data $dm; Add-Comparison $dm $dxm $hm
+    Assert ($dxm.Previous.NewTotal -eq 1 -and $dxm.Previous.New.Smart -eq 1 -and (New-HtmlReport -Data $dm -Dx $dxm) -match '디스크 SMART 오류 증가 1') "미디어 오류 증가 = 새 문제: $($dxm.Previous.New | ConvertTo-Json -Compress)"
+    $dw = & $mk (New-NvDisk (New-NvHex @{ 192 = 30 })); $hw = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 95; Disks = @([pscustomobject]@{ K = 'n1'; ME = 0; WT = 12; CT = 0 }) })
+    Add-DiskBaseline $dw $hw; Assert ((Get-NvmeInfo $dw.Disks[0]).WtGrew -eq 18 -and (Get-NewSince $dw (ConvertTo-Date (T 3))).Smart -eq 0) '고온 시간 증가는 SMART 오류 아님'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        Assert-Eq (Tr (Format-DiskSmartCell (New-NvDisk '' -Err -3))) 'Unknown (could not read the NVMe health data)' '영어 못 읽음'
+        $de = New-Scenario @{ Disks = @((New-NvDisk '' -Err -3), (New-NvDisk '' -Err 2)) }
+        foreach ($rp in @(@($d2, $dx2), @($dp, $dxp), @($dm, $dxm), @($de, (Get-Diagnosis -Data $de)))) {
+            $he = New-HtmlReport -Data $rp[0] -Dx $rp[1]; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+            $se = Tr (Get-SummaryText $rp[0] $rp[1]); Assert ($se -notmatch '[가-힣]') "영어 요약: $se"
+        }
     } finally { $script:UiLang = $old }
 }
 It '블랙박스 실시간 오류: 기록용 USB 자체의 디스크·Ntfs 오류는 빼고, 내부 디스크·번호 모르는 오류는 그대로 셈' {

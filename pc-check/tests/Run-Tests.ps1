@@ -3205,7 +3205,7 @@ It 'SATA SMART: CrystalDiskInfo 와 같은 섹터 해석·판정 (주의·이유
     $u = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' $one $oneT 'Samsung SSD 870 EVO 500GB'); Assert ($u.Type -eq 'SSD' -and $u.Status -eq '좋음') "이름에 SSD: $($u.Type) $($u.Status)"
     $u = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' $one $oneT 'KINGSTON SA400S37240G'); Assert ($u.Type -eq '' -and $u.Status -eq '좋음') "모르면 원시값 주의 없음: $($u.Type) $($u.Status)"
     $u = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' (New-AtaHex @(, @(0xAB, 0x32, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(, @(0xAB, 0x0A))) 'KINGSTON SA400S37240G')
-    Assert-Eq $u.Status '좋음' '모르면 SSD 전용 항목(AB)으로 나쁨 판정 안 함'
+    Assert ($u.Status -eq '알 수 없음' -and -not @($u.Bad).Count) "모르면 SSD 기준으로만 나쁨인 항목(AB)은 나쁨도 좋음도 아님: $($u.Status)"
     # 이유 목록 (CrystalDiskInfo 와 같게): 하드디스크는 BE 를 더하고 16 을 뺌, SSD 는 온도(C2)까지 모든 항목
     $s2 = Get-AtaSmartInfo (New-AtaDisk 'HDD' (New-AtaHex @(@(5, 0x33, 0, 0x23, 0x23, 0, 0, 0, 0, 0, 0, 0), @(0xBE, 0x22, 0, 0x10, 0x10, 0x46, 0, 0, 0, 0, 0, 0), @(0xC5, 0x12, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(@(5, 0x24), @(0xBE, 0x2D), @(0xC5, 0))))
     Assert ($s2.Status -eq '나쁨' -and (@($s2.Bad) -join ',') -eq '05' -and (@($s2.Reasons) -join ' / ') -eq '나쁨 (05) 재할당된 섹터 수 / 나쁨 (BE) 공기 흐름 온도') "하드디스크 이유 BE: $(@($s2.Reasons) -join ' / ')"
@@ -3242,7 +3242,7 @@ It 'SATA SMART: root/wmi 자료를 디스크 번호로 묶기 (InstanceName 의 
     Assert ($j['1'].Data -and $null -eq $j['1'].Predict) '이름 끝 번호가 없어도 (상태 자료 없음)'
     Assert ($j['2'].Data -eq '' -and $j['2'].Predict -eq $true) '임계 자료 없는 디스크(NVMe 등)는 속성 없이 자체 판정만'
     Assert (-not $j.ContainsKey('3')) '다른 장치 번호(000001 ≠ 000003)는 묶지 않음'
-    Assert-Eq @(Join-AtaSmartData @() $data $thr $st).Count 1 '디스크 목록이 없으면 빈 결과 (빈 사전 하나)'
+    Assert-Eq (Join-AtaSmartData @() $data $thr $st).Count 0 '디스크 목록이 없으면 빈 결과'
     Assert-Eq (Join-AtaSmartData $drives $null $null $null).Count 0 'root/wmi 를 못 읽으면 빈 결과'
     # 같은 디스크 알아보기: 일련번호 해시 (원래 값은 저장하지 않음)
     $k = Get-DiskKey 'ST2000DM008-2FR102' ' ZFL0ABCD '
@@ -3357,6 +3357,102 @@ It 'SATA SMART: 지난 검사 대비 불량 섹터 증가 추적 (이력에 해�
         foreach ($rp in @(@($d, $dx), @((New-Scenario @{ Disks = @($c7) }), $dx7))) {
             $he = New-HtmlReport -Data $rp[0] -Dx $rp[1]; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
         }
+    } finally { $script:UiLang = $old }
+}
+It 'SATA SMART (리뷰 반영): 믿을 수 없는 자료(같은 번호 두 번·두 섹터가 같음·하드디스크 임계값 없음)는 임계값 아래·원시값 주의를 보지 않고 알 수 없음 (자체 고장 예측만 나쁨), 종류 모름은 두 기준이 다르면 알 수 없음 (영어)' {
+    $r8 = @(5, 0x33, 0, 0x64, 0x64, 8, 0, 0, 0, 0, 0, 0); $c5 = @(0xC5, 0x12, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0); $t56 = New-AtaHex @(@(5, 0x24), @(0xC5, 0))
+    $one8 = New-AtaHex @(, $r8)
+    $cases = @(
+        @((New-AtaDisk 'HDD' (New-AtaHex @($r8, $c5, $c5)) $t56), '같은 번호 두 번 (재할당 8)'),
+        @((New-AtaDisk 'HDD' $one8 $one8), '두 섹터가 같음 (재할당 8)'),
+        @((New-AtaDisk 'HDD' $one8 ''), '하드디스크인데 임계값 없음 (재할당 8)'),
+        @((New-AtaDisk 'HDD' (New-AtaHex @(@(5, 0x33, 0, 0x23, 0x23, 0, 0, 0, 0, 0, 0, 0), $c5, $c5)) $t56), '같은 번호 두 번 + 05 현재 35 < 임계 36'),
+        @((New-AtaDisk 'Unspecified' $one8 '' 'KINGSTON SA400S37240G'), '종류 모름인데 임계값 없음'))
+    foreach ($c in $cases) {
+        $s = Get-AtaSmartInfo $c[0]
+        Assert ($s.Status -eq '알 수 없음' -and -not $s.Caution -and -not @($s.Bad).Count -and -not @($s.Reasons).Count) "판정 ($($c[1])): $($s.Status) 주의=$($s.Caution) 나쁨=$(@($s.Bad) -join ',') 이유=$(@($s.Reasons) -join ' / ')"
+        Assert-Eq (Format-AtaSmartCell $c[0]) '알 수 없음' "SMART 칸 ($($c[1]))"
+        Assert ((Get-DiskStatus $c[0]) -ne '나쁨' -and (Get-DiskStatus $c[0]) -ne '주의') "종합 상태 ($($c[1])): $(Get-DiskStatus $c[0])"
+        $dx = Get-Diagnosis -Data (New-Scenario @{ Disks = @($c[0]) })
+        Assert (-not (@($dx.Findings) | Where-Object { $_.Title -match '불량 섹터|임계값 아래|SMART' })) "CrystalDiskInfo 주의·나쁨 안내 없음 ($($c[1])): $(@($dx.Findings | ForEach-Object { $_.Title }) -join ' | ')"
+        Assert (-not (@($dx.Causes) | Where-Object { $_.Key -eq 'DISK' })) "디스크 원인 점수 없음 ($($c[1]))"
+    }
+    # 같은 번호가 두 번이면 원시값도 믿지 않음 — 이력·증가 추적에 쓰지 않음 (두 섹터가 같거나 임계값만 없으면 원시값은 그대로)
+    $dd = New-AtaDisk 'HDD' (New-AtaHex @($r8, $c5, $c5)) $t56
+    $s = Get-AtaSmartInfo $dd; Assert ($null -eq $s.R05 -and $null -eq $s.RC5) '같은 번호 두 번: 개수 없음'
+    Assert-Eq @(Get-DiskHistoryRows ([ordered]@{ Disks = @($dd) })).Count 0 '이력에 남기지 않음'
+    $dd.SmartPrev = [ordered]@{ T = '2026-11-11T12:00:00'; R05 = 2; RC5 = 0; RC6 = 0; RC7 = 0 }
+    Assert (-not @((Get-AtaSmartInfo $dd).Grew).Count) '깨졌을 수 있는 자료로 증가 판정 안 함'
+    Assert-Eq (Get-AtaSmartInfo (New-AtaDisk 'HDD' $one8 '')).R05 8 '임계값만 없으면 개수는 씀'
+    Assert ($null -eq (Get-AtaSmartInfo (New-AtaDisk 'HDD' $one8 $one8)).R05) '두 섹터가 같으면 개수도 쓰지 않음'
+    $di = New-AtaDisk 'HDD' $one8 $one8; $di.SmartPrev = [ordered]@{ T = '2026-11-11T12:00:00'; R05 = 2; RC5 = 0; RC6 = 0; RC7 = 0 }
+    Assert (-not @((Get-AtaSmartInfo $di).Grew).Count -and -not @(Get-DiskHistoryRows ([ordered]@{ Disks = @($di) })).Count) '두 섹터가 같으면 증가 판정·이력 없음'
+    # 종류 모름: 이름이 SSD 면(CrystalDiskInfo 이름 규칙) 회전 항목(03)이 있어도 SSD — 예전 SSD(인텔·키오시아 등)는 03·0A 도 보고
+    $leg = New-AtaHex @(@(3, 0x03, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0), @(4, 0x32, 0, 0x64, 0x64, 9, 0, 0, 0, 0, 0, 0), @(5, 0x33, 0, 0x64, 0x64, 4, 0, 0, 0, 0, 0, 0), @(9, 0x32, 0, 0x64, 0x64, 0x10, 0, 0, 0, 0, 0, 0), @(0xE8, 0x33, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0))
+    $legT = New-AtaHex @(@(3, 0), @(4, 0), @(5, 0x24), @(9, 0), @(0xE8, 0x0A))
+    foreach ($nmx in 'INTEL SSDSA2CW120G3', 'KIOXIA-EXCERIA SATA SSD', 'OCZ-VERTEX4', 'SOLIDIGM SSDSC2KB480G8') {
+        $sx = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' $leg $legT $nmx)
+        Assert ($sx.Type -eq 'SSD' -and $sx.Status -eq '좋음' -and -not $sx.Caution) "이름 규칙 ($nmx): $($sx.Type) $($sx.Status)"
+    }
+    $hx = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' $leg $legT 'ST2000DM008-2FR102'); Assert ($hx.Type -eq 'HDD' -and $hx.Status -eq '주의') "이름이 SSD 가 아니면 회전 항목으로 하드디스크: $($hx.Type) $($hx.Status)"
+    Assert-Eq (Get-AtaSmartInfo (New-AtaDisk 'HDD' $leg $legT 'INTEL SSDSA2CW120G3')).Type 'HDD' 'Windows 가 알려 준 종류가 먼저'
+    # 자체 고장 예측은 자료를 못 믿어도 나쁨 (이유는 자체 판정만)
+    $pp = Get-AtaSmartInfo (New-AtaDisk 'HDD' (New-AtaHex @(@(5, 0x33, 0, 0x23, 0x23, 8, 0, 0, 0, 0, 0, 0), $c5, $c5)) $t56 'ST2000DM008-2FR102' $true)
+    Assert ($pp.Status -eq '나쁨' -and -not @($pp.Bad).Count -and (@($pp.Reasons) -join ' / ') -eq '나쁨 드라이브 자체 판정: 고장 예측 (SMART)') "예측: $($pp.Status) / $(@($pp.Reasons) -join ' / ')"
+    # 종류 모름: 하드디스크 항목(05) 임계값 아래는 두 기준 모두 나쁨, SSD 기준으로만 나쁨(AA)이면 알 수 없음, 둘 다면 나쁨
+    $k = 'KINGSTON SA400S37240G'
+    $u1 = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' (New-AtaHex @(, @(5, 0x33, 0, 0x23, 0x23, 0, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(, @(5, 0x24))) $k)
+    Assert ($u1.Type -eq '' -and $u1.Status -eq '나쁨' -and (@($u1.Bad) -join ',') -eq '05') "05: $($u1.Status)"
+    $aa = @(0xAA, 0x32, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0); $e7 = @(0xE7, 0x32, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0)
+    $u2d = New-AtaDisk 'Unspecified' (New-AtaHex @(@(1, 0x0F, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0), @(9, 0x32, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0), $aa, $e7)) (New-AtaHex @(@(1, 6), @(9, 0), @(0xAA, 10), @(0xE7, 0))) $k
+    $u2 = Get-AtaSmartInfo $u2d; Assert ($u2.Status -eq '알 수 없음' -and -not @($u2.Bad).Count) "AA 만: $($u2.Status)"
+    Assert-Eq (Format-AtaSmartCell $u2d) '알 수 없음' 'SMART 칸 (종합 상태는 Windows 상태를 따름)'
+    $u2s = Get-AtaSmartInfo (New-AtaDisk 'SSD' (New-AtaHex @(@(1, 0x0F, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0), $aa)) (New-AtaHex @(@(1, 6), @(0xAA, 10))) $k); Assert-Eq $u2s.Status '나쁨' 'SSD 로 알면 그대로 나쁨'
+    $u3 = Get-AtaSmartInfo (New-AtaDisk 'Unspecified' (New-AtaHex @(@(5, 0x33, 0, 0x23, 0x23, 0, 0, 0, 0, 0, 0, 0), $aa)) (New-AtaHex @(@(5, 0x24), @(0xAA, 10))) $k)
+    Assert ($u3.Status -eq '나쁨' -and (@($u3.Bad) -join ',') -eq '05') "05 + AA: $($u3.Status) $(@($u3.Bad) -join ',')"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { Assert-Eq (Tr (Format-AtaSmartCell $cases[0][0])) 'Unknown' '영어 칸' } finally { $script:UiLang = $old }
+}
+It 'SATA SMART (리뷰 반영): 지난 검사 뒤 불량 섹터·케이블 오류가 늘면 비교 상자도 새 문제로 (새 문제 없음 ✓ 아님), 같은 해시 디스크가 둘이면 비교하지 않음 (영어)' {
+    $mk = { param($disks) $x = New-Scenario @{ Disks = @($disks) }; $x.Meta.Computer = 'SHOP-PC1'; $x }
+    $d = & $mk (New-AtaDisk)
+    $h = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 89; Disks = @([pscustomobject]@{ K = 'k1'; R05 = 4; RC5 = 2; RC6 = 0; RC7 = 0 }) })
+    Add-DiskBaseline $d $h; $dx = Get-Diagnosis -Data $d; Add-Comparison $d $dx $h
+    Assert (@($dx.Findings | Where-Object { $_.Title -match '늘어나는 중' }).Count -eq 1) '증가 안내'
+    Assert ($dx.Previous.NewTotal -eq 1 -and $dx.Previous.New.Smart -eq 1) "새 문제 수: $($dx.Previous.NewTotal) / $($dx.Previous.New | ConvertTo-Json -Compress)"
+    $html = New-HtmlReport -Data $d -Dx $dx
+    Assert ($html -match "class='cmp bad'" -and $html -notmatch '새로 생긴 문제 없음' -and $html -match '디스크 SMART 오류 증가 1') '보고서 비교 상자'
+    $sum = Get-SummaryText $d $dx; Assert ($sum -match '이후 새 문제 1 건' -and $sum -notmatch '새 문제 없음') "요약: $sum"
+    # 케이블 오류(C7)만 늘어도 (SSD 도)
+    $c7 = New-AtaDisk 'SSD' (New-AtaHex @(@(5, 0x33, 0, 0x64, 0x64, 0, 0, 0, 0, 0, 0, 0), @(0xC7, 0x3E, 0, 0xC8, 0xC8, 12, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(@(5, 0x0A), @(0xC7, 0)))
+    $d7 = & $mk $c7; $h7 = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 95; Disks = @([pscustomobject]@{ K = 'k1'; R05 = 0; RC7 = 2 }) })
+    Add-DiskBaseline $d7 $h7; $dx7 = Get-Diagnosis -Data $d7; Add-Comparison $d7 $dx7 $h7
+    Assert-Eq $dx7.Previous.New.Smart 1 '케이블 오류 증가도 새 문제'
+    # 대조: 늘지 않았으면 0 · 비교 기준이 지난 검사보다 오래된 기록이면 '지난 검사 이후'로 세지 않음 · USB 디스크는 세지 않음
+    $d0 = & $mk (New-AtaDisk); $h0 = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 89; Disks = @([pscustomobject]@{ K = 'k1'; R05 = 8; RC5 = 2; RC6 = 0; RC7 = 0 }) })
+    Add-DiskBaseline $d0 $h0; $dx0 = Get-Diagnosis -Data $d0; Add-Comparison $d0 $dx0 $h0
+    Assert ($dx0.Previous.NewTotal -eq 0 -and (New-HtmlReport -Data $d0 -Dx $dx0) -match '새로 생긴 문제 없음') '그대로면 새 문제 없음'
+    $do = & $mk (New-AtaDisk); $ho = @([pscustomobject]@{ Created = (T 10); Computer = 'SHOP-PC1'; Health = 89; Disks = @([pscustomobject]@{ K = 'k1'; R05 = 4; RC5 = 2; RC6 = 0; RC7 = 0 }) }, [pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 90 })
+    Add-DiskBaseline $do $ho; Assert-Eq (Get-NewSince $do (ConvertTo-Date (T 3))).Smart 0 '더 오래된 기준과의 증가는 지난 검사 이후로 세지 않음'
+    Assert (@((Get-AtaSmartInfo $do.Disks[0]).Grew).Count) '증가 안내 자체는 그대로'
+    $du = New-AtaDisk; $du.Bus = 'USB'; $du.SmartPrev = [ordered]@{ T = (T 3); R05 = 4; RC5 = 2; RC6 = 0; RC7 = 0 }
+    Assert-Eq (Get-NewSince (& $mk $du) (ConvertTo-Date (T 3))).Smart 0 'USB 디스크는 세지 않음'
+    # 같은 해시(복제된 일련번호)를 쓰는 디스크가 둘: 다른 디스크의 값과 비교하지 않음 (기록 안에서 겹쳐도)
+    $a = New-AtaDisk 'SSD' (New-AtaHex @(, @(0xC7, 0x3E, 0, 0xC8, 0xC8, 3, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(, @(0xC7, 0))) 'SSD 128GB'; $a.SmartKey = 'a4dc1ef525ae'
+    $b2 = New-AtaDisk 'SSD' (New-AtaHex @(, @(0xC7, 0x3E, 0, 0xC8, 0xC8, 0, 0, 0, 0, 0, 0, 0))) (New-AtaHex @(, @(0xC7, 0))) 'SSD 128GB'; $b2.SmartKey = 'a4dc1ef525ae'; $b2.DeviceId = '2'
+    $dd = & $mk @($b2, $a); $hd = @([pscustomobject]@{ Created = (T 3); Computer = 'SHOP-PC1'; Health = 95; Disks = @([pscustomobject]@{ K = 'a4dc1ef525ae'; RC7 = 0 }, [pscustomobject]@{ K = 'a4dc1ef525ae'; RC7 = 3 }) })
+    Add-DiskBaseline $dd $hd
+    Assert (-not (@($dd.Disks) | Where-Object { $null -ne (Get-Prop $_ 'SmartPrev') })) '같은 해시 디스크 둘은 기준값 없음'
+    Assert (-not @((Get-Diagnosis -Data $dd).Findings | Where-Object { $_.Title -match 'SATA 케이블' }).Count) '잘못된 케이블 오류 증가 없음'
+    $d1 = & $mk $a; Add-DiskBaseline $d1 $hd
+    Assert ($null -eq (Get-Prop $d1.Disks[0] 'SmartPrev')) '지금은 하나여도 그 기록 안에서 겹치면 비교하지 않음'
+    $h1 = @($hd) + @([pscustomobject]@{ Created = (T 1); Computer = 'SHOP-PC1'; Health = 95; Disks = @([pscustomobject]@{ K = 'a4dc1ef525ae'; RC7 = 1 }) })
+    $d1b = & $mk $a; Add-DiskBaseline $d1b $h1; Assert-Eq (Get-Prop (Get-Prop $d1b.Disks[0] 'SmartPrev') 'RC7') 1 '하나만 있는 최근 기록과는 비교'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        $he = New-HtmlReport -Data $d -Dx $dx
+        Assert ($he -match 'Disk SMART errors increased 1') '영어 비교 상자'
+        $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서에 한글 없음: $($ko -join ' | ')"
     } finally { $script:UiLang = $old }
 }
 It '블랙박스 실시간 오류: 기록용 USB 자체의 디스크·Ntfs 오류는 빼고, 내부 디스크·번호 모르는 오류는 그대로 셈' {

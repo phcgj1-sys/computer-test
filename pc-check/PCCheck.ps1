@@ -1363,9 +1363,11 @@ function ConvertFrom-AtaSmart($Data, $Thr) {
 function Get-AtaSmartInfo($Disk) {
     # SATA(ATA) 디스크 SMART 을 CrystalDiskInfo 기준으로 판정 (순수 함수, CrystalDiskInfo 9.x 의 상태 규칙)
     # 나쁨 = 현재값이 임계값보다 낮은 항목 (하드디스크는 CrystalDiskInfo 가 보는 항목만, 온도 C2 는 제외) 또는 드라이브 자체 고장 예측
-    # 알 수 없음 = 같은 번호가 두 번·임계값을 못 읽음·하드디스크인데 재할당(05)·대기(C5)·복구 불가(C6) 항목이 없음
+    # 알 수 없음 = 같은 번호가 두 번·두 섹터가 같음·하드디스크인데 임계값을 못 읽음 (항목을 보기 전에 — 임계값 아래 항목이 있어도 나쁨 아님)
+    #   또는 하드디스크인데 재할당(05)·대기(C5)·복구 불가(C6) 항목이 없음·SSD 인데 임계값이 모두 0 (이 둘은 나쁨이 우선)
     # 주의 = 하드디스크의 05·C5·C6 원시값(아래 16비트)이 1 이상 (CrystalDiskInfo 기본 기준) · 그 밖은 좋음
-    # 순서: 나쁨 > 알 수 없음 > 주의 > 좋음. 지난 검사 값(SmartPrev)이 있으면 늘어난 항목(Grew)·줄어든 항목(Fell)·케이블 오류 증가(CrcGrew)
+    # 순서: 나쁨 > 알 수 없음 > 주의 > 좋음 (CrystalDiskInfo 의 CheckDiskStatus 와 같게). 자체 고장 예측(Predict)은 자료를 못 믿어도 나쁨
+    # 지난 검사 값(SmartPrev)이 있으면 늘어난 항목(Grew)·줄어든 항목(Fell)·케이블 오류 증가(CrcGrew)
     $r = [ordered]@{ Status = ''; Type = ''; Attrs = @(); ThrOk = $false; Bad = @(); Reasons = @(); Caution = $false; R05 = $null; RC5 = $null; RC6 = $null; RC7 = $null; Predict = $false; Grew = @(); Fell = @(); CrcGrew = 0; PrevT = '' }
     $sm = Get-Prop $Disk 'Smart'; if (-not $sm) { return $r }
     $r.Predict = ([string](Get-Prop $sm 'Predict') -match '^(True|1)$')
@@ -1376,41 +1378,52 @@ function Get-AtaSmartInfo($Disk) {
     }
     $r.Attrs = @($p.Attrs); $r.ThrOk = $p.ThrOk
     $ids = @($r.Attrs | ForEach-Object { $_.Id })
-    # 하드디스크·SSD 구분: Windows 가 알려 준 종류, 모르면(Unspecified) 회전 관련 항목(03 스핀 업·0A 스핀 재시도)이 있으면 하드디스크, 이름에 SSD 가 있으면 SSD
+    # 하드디스크·SSD 구분: Windows 가 알려 준 종류, 모르면(Unspecified) 이름이 SSD 면 SSD (CrystalDiskInfo 의 예전 SSD 이름 규칙 — SSD·SOLID 가 들어가거나
+    # INTEL·OCZ 등으로 시작. 예전 SSD 는 회전 관련 항목도 보고하므로 이름을 먼저), 아니면 회전 관련 항목(03 스핀 업·0A 스핀 재시도)이 있으면 하드디스크
     $media = Format-DiskMedia (Get-Prop $Disk 'Media')
-    $r.Type = $(if ($media -eq 'HDD') { 'HDD' } elseif ($media -eq 'SSD') { 'SSD' } elseif ($ids -contains '03' -or $ids -contains '0A') { 'HDD' } elseif ([string](Get-Prop $Disk 'Name') -match '(?i)SSD|SOLID') { 'SSD' } else { '' })
+    $nm = ([string](Get-Prop $Disk 'Name')).ToUpperInvariant()
+    $ssdName = ($nm -match 'SOLID|SSD|SILICONHARDDISK' -or $nm -match '^(OCZ|SPCC|PATRIOT|PHOTOFAST|STT_FTM|SUPER TALENT|SANDFORCE|HANYE|INTEL|TOSHIBA THNS|CSSD)')
+    $r.Type = $(if ($media -eq 'HDD') { 'HDD' } elseif ($media -eq 'SSD') { 'SSD' } elseif ($ssdName) { 'SSD' } elseif ($ids -contains '03' -or $ids -contains '0A') { 'HDD' } else { '' })
     $hddIds = @(1..13) + @(0x16) + @(0xBB..0xBD) + @(0xBF..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
-    $bad = @()
-    if ($r.ThrOk) {
+    # 믿을 수 없는 자료 — CrystalDiskInfo 는 항목을 보기 전에 '알 수 없음': 같은 번호 두 번(섹터가 깨졌을 수 있음)·두 섹터가 같음·
+    # 하드디스크(종류 모름 포함)인데 임계값을 못 읽음. 이때는 임계값 아래 항목도 원시값 주의도 판정하지 않음
+    $early = ($p.Dup -or $p.Invalid -or (-not $r.ThrOk -and $r.Type -ne 'SSD'))
+    $bad = @(); $ssdOnly = $false
+    if ($r.ThrOk -and -not $early) {
         foreach ($a in $r.Attrs) {
             $n = [Convert]::ToInt32($a.Id, 16)
             if ($n -eq 0xC2 -or $a.Thr -eq 0 -or $a.Cur -ge $a.Thr) { continue }   # 온도는 판정에서 뺌, 임계 0 은 판정하지 않음, 같으면 통과 (CrystalDiskInfo 는 '<')
             if ($n -eq 1 -and $a.Cur -eq 0 -and $a.Raw16 -eq 0) { continue }   # SandForce 컨트롤러의 01 값 버그
             if ($r.Type -eq 'SSD' -or $hddIds -contains $n) { $bad += $a }   # SSD 는 모든 항목, 하드디스크(·종류 모름)는 정해진 항목만
+            elseif (-not $r.Type) { $ssdOnly = $true }   # 종류를 모르는데 SSD 기준으로만 나쁨인 항목 — 두 기준이 다르므로 좋음이 아니라 알 수 없음
         }
     }
     $r.Bad = @($bad | ForEach-Object { $_.Id })
-    foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'), @('C7', 'RC7'))) {
-        $a = @($r.Attrs | Where-Object { $_.Id -eq $x[0] }) | Select-Object -First 1
-        if ($a -and -not ($a.FF -and $x[0] -ne 'C7')) { $r[$x[1]] = $a.Raw16 }   # 원시값이 FF FF FF FF 면 쓰지 않는 값
+    if (-not ($p.Dup -or $p.Invalid)) {
+        # 같은 번호가 두 번이거나 두 섹터가 같으면 원시값도 믿지 않음 (주의·증가 추적·이력에 쓰지 않음 — 임계값만 못 읽은 것은 그대로 씀)
+        foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'), @('C7', 'RC7'))) {
+            $a = @($r.Attrs | Where-Object { $_.Id -eq $x[0] }) | Select-Object -First 1
+            if ($a -and -not ($a.FF -and $x[0] -ne 'C7')) { $r[$x[1]] = $a.Raw16 }   # 원시값이 FF FF FF FF 면 쓰지 않는 값
+        }
     }
     $has56 = (@($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' }).Count -gt 0)
     $anyThr = (@($r.Attrs | Where-Object { $_.Thr -ne 0 }).Count -gt 0)
-    $unknown = ($p.Dup -or $p.Invalid)
+    $unknown = ($early -or $ssdOnly)
     if ($r.Type -eq 'SSD') { if (-not $anyThr) { $unknown = $true } }
-    elseif ($r.Type -eq 'HDD') { if (-not $has56 -or -not $r.ThrOk) { $unknown = $true } }
+    elseif ($r.Type -eq 'HDD') { if (-not $has56) { $unknown = $true } }
     elseif (-not $has56 -and -not $anyThr) { $unknown = $true }
-    $r.Caution = ($r.Type -eq 'HDD' -and @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and -not $_.FF -and $_.Raw16 -ge 1 }).Count -gt 0)
+    # 주의는 판정이 알 수 없음이 아닐 때만 (CrystalDiskInfo 는 알 수 없음이면 주의 이유를 보이지 않음)
+    $r.Caution = (-not $unknown -and $r.Type -eq 'HDD' -and @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and -not $_.FF -and $_.Raw16 -ge 1 }).Count -gt 0)
     $r.Status = $(if ($bad.Count -or $r.Predict) { '나쁨' } elseif ($unknown) { '알 수 없음' } elseif ($r.Caution) { '주의' } else { '좋음' })
     # 이유 (CrystalDiskInfo 형식): 나쁨 (번호) 이름 / 주의 [번호] 이름 : 원시값(32비트)
     # 나쁨 줄은 상태가 나쁨일 때 임계값 아래인 항목 — 하드디스크는 CrystalDiskInfo 의 이유 목록(상태 목록에서 16 을 빼고 BE 를 더함), SSD 는 모든 항목(온도 포함)
     $lines = @()
-    if ($r.Status -eq '나쁨' -and $r.ThrOk) {
+    if ($r.Status -eq '나쁨' -and $r.ThrOk -and -not $early) {
         $rIds = @(1..13) + @(0xBB..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
         foreach ($a in $r.Attrs) { if ($a.Thr -ne 0 -and $a.Cur -lt $a.Thr -and ($r.Type -eq 'SSD' -or $rIds -contains [Convert]::ToInt32($a.Id, 16))) { $lines += "나쁨 ($($a.Id)) $(Get-AtaAttrName $a.Id)" } }
     }
     if ($r.Predict) { $lines += '나쁨 드라이브 자체 판정: 고장 예측 (SMART)' }
-    if ($r.Type -eq 'HDD' -and $r.Status -in '주의', '나쁨') {
+    if ($r.Type -eq 'HDD' -and $r.Status -in '주의', '나쁨' -and -not $early) {
         foreach ($a in @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and $_.Raw32 -ne 0 -and $_.Raw32 -ne [uint32]::MaxValue })) { $lines += "주의 [$($a.Id)] $(Get-AtaAttrName $a.Id) : $($a.Raw32)" }
     }
     $r.Reasons = @($lines)
@@ -1507,10 +1520,16 @@ function Add-DiskBaseline($Data, $History) {
     # 같은 디스크(모델·일련번호 해시)면 다른 PC 에서 검사한 기록도 비교 (매장에서 디스크만 옮겨 검사하는 경우)
     $nowT = ConvertTo-Date (Get-Prop (Get-Prop $Data 'Meta') 'Created'); if (-not $nowT) { $nowT = Get-Date }
     $hist = @(@(Get-Arr $History) | Where-Object { $t = ConvertTo-Date (Get-Prop $_ 'Created'); $t -and $t -lt $nowT } | Sort-Object { ConvertTo-Date (Get-Prop $_ 'Created') })
-    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
-        $k = [string](Get-Prop $dk 'SmartKey'); if (-not $k) { continue }
+    # 같은 모델·일련번호 해시를 쓰는 디스크가 둘 이상이면(일련번호를 복제한 싸구려 SSD·USB 브리지·RAID 상자) 어느 기록이 어느 디스크 것인지
+    # 알 수 없어 비교하지 않음 — 다른 디스크의 값과 비교하면 검사할 때마다 '늘어남'으로 잘못 나옴 (그 기록 안에서 겹쳐도 같음)
+    $disks = @(Get-Arr (Get-Prop $Data 'Disks'))
+    $kc = @{}; foreach ($dk in $disks) { $k = [string](Get-Prop $dk 'SmartKey'); if ($k) { $kc[$k] = 1 + [int]$kc[$k] } }
+    foreach ($dk in $disks) {
+        $k = [string](Get-Prop $dk 'SmartKey'); if (-not $k -or $kc[$k] -gt 1) { continue }
         for ($i = $hist.Count - 1; $i -ge 0; $i--) {
-            $e = @(@(Get-Arr (Get-Prop $hist[$i] 'Disks')) | Where-Object { [string](Get-Prop $_ 'K') -eq $k }) | Select-Object -First 1
+            $es = @(@(Get-Arr (Get-Prop $hist[$i] 'Disks')) | Where-Object { [string](Get-Prop $_ 'K') -eq $k })
+            if ($es.Count -gt 1) { break }
+            $e = $es | Select-Object -First 1
             if ($e) {
                 Set-DataProp $dk 'SmartPrev' ([ordered]@{ T = (Format-T (ConvertTo-Date (Get-Prop $hist[$i] 'Created'))); R05 = (Get-Num (Get-Prop $e 'R05')); RC5 = (Get-Num (Get-Prop $e 'RC5')); RC6 = (Get-Num (Get-Prop $e 'RC6')); RC7 = (Get-Num (Get-Prop $e 'RC7')) })
                 break
@@ -2529,7 +2548,7 @@ function openAll(v){document.querySelectorAll('details').forEach(function(d){d.o
     $pv = $Dx['Previous']
     if ($pv) {
         $pvT = ([string]$pv.Created).Replace('T', ' ').Substring(0, 16)
-        $lbl = [ordered]@{ PowerLoss = '갑자기 꺼짐'; Bsod = '블루스크린'; Gpu = '그래픽 오류'; Whea = 'WHEA'; Disk = '디스크 오류'; Blackbox = '블랙박스 이상' }
+        $lbl = [ordered]@{ PowerLoss = '갑자기 꺼짐'; Bsod = '블루스크린'; Gpu = '그래픽 오류'; Whea = 'WHEA'; Disk = '디스크 오류'; Smart = '디스크 SMART 오류 증가'; Blackbox = '블랙박스 이상' }
         if ($pv.NewTotal -eq 0 -and $pv['Gap']) {
             $gT = ([string]$pv['Gap']).Replace('T', ' ').Substring(0, 16)
             $cmpHtml = "<div class='cmp'><b>지난 검사($pvT · $($pv.Health)점) 이후 기록 일부가 남아 있지 않아 비교할 수 없음</b><p>Windows 기록이 $gT 부터만 남아 있어(지워졌거나 덮어써짐) 그 전에 생긴 문제는 알 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.</p></div>"
@@ -2648,7 +2667,7 @@ $(ConvertTo-HtmlTable (Get-Prop $Data 'DriverInstalls') @('T','Msg') @('시간',
 
 function Get-NewSince($Data, [datetime]$Since) {
     # 지정 시각 이후에 새로 생긴 문제 기록 수
-    $n = [ordered]@{ PowerLoss = 0; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0; Blackbox = 0 }
+    $n = [ordered]@{ PowerLoss = 0; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0; Smart = 0; Blackbox = 0 }
     $after = { param($o) $t = ConvertTo-Date (Get-Prop $o 'T'); return ($null -ne $t -and $t -gt $Since) }
     foreach ($s in @(Get-Arr (Get-Prop $Data 'Shutdowns'))) { if (& $after $s) { if (Format-BugCode (Get-Prop $s 'Code')) { $n.Bsod++ } else { $n.PowerLoss++ } } }
     $bsodEv = @(@(Get-Arr (Get-Prop $Data 'BugChecks')) | Where-Object { & $after $_ }).Count
@@ -2656,6 +2675,13 @@ function Get-NewSince($Data, [datetime]$Since) {
     $n.Gpu = @(@(Merge-GpuEvents (Get-Prop $Data 'GpuEvents')) | Where-Object { & $after $_ }).Count
     $n.Whea = @(@(Get-Arr (Get-Prop $Data 'Whea')) | Where-Object { & $after $_ }).Count
     $n.Disk = @(@((Split-DiskEvents $Data).Internal) | Where-Object { & $after $_ }).Count   # USB·카드 리더 오류 제외
+    # 내부 디스크의 SMART 가 나빠짐 (불량 섹터·SATA 케이블 오류 증가 — 진단의 '늘어나는 중'·'케이블 오류 증가' 안내와 같은 기준), 디스크 수로
+    # 비교 기준이 이 시각 이후의 검사일 때만 셈 (더 오래된 검사와 비교한 증가는 지난 검사 전에 늘었을 수도 있음)
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        if ((Format-DiskBus (Get-Prop $dk 'Bus')) -match '(?i)^(USB|SD|MMC)$') { continue }
+        $s = Get-AtaSmartInfo $dk; $bt = ConvertTo-Date $s.PrevT
+        if ($bt -and $bt -ge $Since.AddMinutes(-1) -and (@($s.Grew).Count -or $s.CrcGrew -gt 0)) { $n.Smart++ }
+    }
     # 노하드는 Windows 기록이 없으므로 지난 검사 이후 끝난 블랙박스 기록 중 이상(bad·warn) 판정도 셈
     $n.Blackbox = @(@(Get-Arr (Get-Prop $Data 'Blackbox')) | Where-Object { $e = ConvertTo-Date (Get-Prop $_ 'End'); $null -ne $e -and $e -gt $Since -and [string](Get-Prop $_ 'Level') -in 'bad', 'warn' }).Count
     return $n
@@ -5420,7 +5446,7 @@ $script:EnPairs = @(
     @('RE:블랙박스: VRAM 검사에서 오류 (\d+) 건', 'Black box: VRAM test found $1 errors'),
     @(' (이후 테스트 통과)', ' (later test passed)'),
     @('GPU 부하 도구 준비 중...', 'Preparing the GPU load tool...'),
-    @('가장 최근 기록 그래프', 'Latest record chart'), @('단계별 정밀 테스트를 모두 마쳤습니다.', 'All test stages are complete.'), @('결과: ', 'Result: '), @('(검사 시작을 누르면 보고서에도 반영됩니다)', '(Press Start scan to include it in the report)'), @('요약 복사 (메신저에 붙여 넣기)', 'Copy summary (paste into a chat)'), @('RE:약 (\d\d:\d\d) 종료', 'ends ~$1'), @('빠른 테스트 (약 10분)', 'Quick test (~10 min)'), @('RE:보고서를 만들지 못했습니다 \(원자료는 저장됨: (.+?)\): ', 'Could not build the report (raw data saved: $1): '), @('RE:검사 소요 ([\d.]+)초', 'Scan took $1 s'), @('RE:\(가장 오래 걸린 단계: (.+?) ([\d.]+)초\)', '(slowest step: $1 $2 s)'), @('RE:그래픽 오류 뒤 멈춰 전원 버튼으로 끔 (\d+) 회', 'Froze after a graphics error and was turned off with the power button: $1'), @('RE:그래픽 오류 뒤 멈춤 → 강제 종료 (\d+) 회', 'Freeze after graphics error → forced shutdown: $1'), @('그래픽 드라이버가 멈춘 뒤 화면이 돌아오지 않아 전원 버튼으로 끈 것으로 보입니다. 드라이버를 깨끗이 다시 설치(DDU)하고, 계속되면 VRAM 검사를 하세요.', 'The graphics driver appears to have frozen and the screen did not come back, so the PC was turned off with the power button. Do a clean driver reinstall (DDU), and run the VRAM test if it keeps happening.'), @('판단 보류 (노하드: 블랙박스 기록 필요)', 'On hold (diskless PC: blackbox recording needed)'), @('RE:최근 들어 문제가 잦아짐 \(최근 7일 (\d+) 건\)', 'Problems are getting more frequent ($1 in the last 7 days)'), @('RE:그 전 (\d+)일 동안은 (\d+) 건이었습니다\. 부품 상태가 나빠지는 중일 수 있으니 1순위 원인부터 빨리 점검하세요\.', 'There were $2 in the $1 days before. A part may be deteriorating, so check the top cause soon.'), @('RE:USB·카드 리더 디스크 오류 (\d+) 건', 'USB / card-reader disk errors: $1'), @('PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).', 'These errors came from a USB stick, external disk or card reader, not an internal disk. Unplug or replace that device (not treated as a PC fault).'), @('RE:과열 보호: (?:그래픽카드|Graphics card) ([\d.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'), @('예상하지 못한 오류가 발생했습니다.', 'An unexpected error occurred.'), @('점검: ', 'Checked by: '), @('블랙박스 이상', 'Blackbox failure'), @('다음 정밀 검사 추천: ', 'Recommended next test: '), @("프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.", "Run it from 'Detailed tests' in the program to confirm the cause."), @('RE:블랙박스: RAM 검사 오류 (\d+) 건 뒤 꺼짐 \(RAM 불량 의심\)', 'Blackbox: shut down after $1 RAM test error(s) (faulty RAM suspected)'), @('RE:블랙박스: VRAM 검사 오류 (\d+) 건 뒤 꺼짐 \(그래픽카드 불량 의심\)', 'Blackbox: shut down after $1 VRAM test error(s) (faulty graphics card suspected)'), @('점수 변화: ', 'Score history: '), @('RE: → 지금 (\d+)', ' → now $1'), @('Windows 메모리 진단 오류 (이후 검사 통과)', 'Windows Memory Diagnostic errors (passed a later test)'), @('RE:예전 검사에서 오류가 있었지만 ([\d\- :]+) 검사는 오류 없이 통과했습니다\.', 'An earlier test found errors, but the test on $1 passed with no errors.'), @('블랙박스(최근): ', 'Blackbox (latest): '), @('요약 복사', 'Copy summary'), @('요약을 복사했습니다 — 메신저 대화창에 붙여 넣으세요 (Ctrl+V)', 'Summary copied - paste it into your chat (Ctrl+V)'), @('복사하지 못했습니다: ', 'Could not copy: '), @('RE:Windows 안정성 지수 낮음 \(([\d.]+)/10\)', 'Low Windows stability index ($1/10)'), @('신뢰성 모니터가 최근 충돌·오류를 많이 기록했습니다. 시작 메뉴에서 "안정성 기록 보기"로 날짜별 오류를 확인할 수 있습니다.', 'Reliability Monitor recorded many recent crashes and errors. Open "View reliability history" from the Start menu to see errors by date.'), @('Windows 안정성 지수', 'Windows stability index'), @('RE:최근 ([\d.]+) / 10 · 최저 ([\d.]+) · 평균 ([\d.]+)', 'latest $1 / 10 · min $2 · avg $3'), @('RE:블랙박스 기록 중입니다 \((\d+) 줄\)\.', 'Blackbox recording in progress ($1 rows).'), @('기록을 멈추고 창을 닫을까요?', 'Stop recording and close the window?'), @('기록 쓰기 실패 — 다시 시도 중 (USB 연결·여유 공간 확인)', 'Write failed - retrying (check the USB connection and free space)'), @('기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)', 'Recording stopped midway due to a write error (check the USB connection and free space)'), @('점검자 서명', 'Technician signature'), @('고객 확인 서명', 'Customer signature'), @('점검일', 'Date'), @('추천: 이 검사로 원인을 확인하세요', 'Recommended: confirm the cause with this test'),
+    @('가장 최근 기록 그래프', 'Latest record chart'), @('단계별 정밀 테스트를 모두 마쳤습니다.', 'All test stages are complete.'), @('결과: ', 'Result: '), @('(검사 시작을 누르면 보고서에도 반영됩니다)', '(Press Start scan to include it in the report)'), @('요약 복사 (메신저에 붙여 넣기)', 'Copy summary (paste into a chat)'), @('RE:약 (\d\d:\d\d) 종료', 'ends ~$1'), @('빠른 테스트 (약 10분)', 'Quick test (~10 min)'), @('RE:보고서를 만들지 못했습니다 \(원자료는 저장됨: (.+?)\): ', 'Could not build the report (raw data saved: $1): '), @('RE:검사 소요 ([\d.]+)초', 'Scan took $1 s'), @('RE:\(가장 오래 걸린 단계: (.+?) ([\d.]+)초\)', '(slowest step: $1 $2 s)'), @('RE:그래픽 오류 뒤 멈춰 전원 버튼으로 끔 (\d+) 회', 'Froze after a graphics error and was turned off with the power button: $1'), @('RE:그래픽 오류 뒤 멈춤 → 강제 종료 (\d+) 회', 'Freeze after graphics error → forced shutdown: $1'), @('그래픽 드라이버가 멈춘 뒤 화면이 돌아오지 않아 전원 버튼으로 끈 것으로 보입니다. 드라이버를 깨끗이 다시 설치(DDU)하고, 계속되면 VRAM 검사를 하세요.', 'The graphics driver appears to have frozen and the screen did not come back, so the PC was turned off with the power button. Do a clean driver reinstall (DDU), and run the VRAM test if it keeps happening.'), @('판단 보류 (노하드: 블랙박스 기록 필요)', 'On hold (diskless PC: blackbox recording needed)'), @('RE:최근 들어 문제가 잦아짐 \(최근 7일 (\d+) 건\)', 'Problems are getting more frequent ($1 in the last 7 days)'), @('RE:그 전 (\d+)일 동안은 (\d+) 건이었습니다\. 부품 상태가 나빠지는 중일 수 있으니 1순위 원인부터 빨리 점검하세요\.', 'There were $2 in the $1 days before. A part may be deteriorating, so check the top cause soon.'), @('RE:USB·카드 리더 디스크 오류 (\d+) 건', 'USB / card-reader disk errors: $1'), @('PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).', 'These errors came from a USB stick, external disk or card reader, not an internal disk. Unplug or replace that device (not treated as a PC fault).'), @('RE:과열 보호: (?:그래픽카드|Graphics card) ([\d.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'), @('예상하지 못한 오류가 발생했습니다.', 'An unexpected error occurred.'), @('점검: ', 'Checked by: '), @('블랙박스 이상', 'Blackbox failure'), @('디스크 SMART 오류 증가', 'Disk SMART errors increased'), @('다음 정밀 검사 추천: ', 'Recommended next test: '), @("프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.", "Run it from 'Detailed tests' in the program to confirm the cause."), @('RE:블랙박스: RAM 검사 오류 (\d+) 건 뒤 꺼짐 \(RAM 불량 의심\)', 'Blackbox: shut down after $1 RAM test error(s) (faulty RAM suspected)'), @('RE:블랙박스: VRAM 검사 오류 (\d+) 건 뒤 꺼짐 \(그래픽카드 불량 의심\)', 'Blackbox: shut down after $1 VRAM test error(s) (faulty graphics card suspected)'), @('점수 변화: ', 'Score history: '), @('RE: → 지금 (\d+)', ' → now $1'), @('Windows 메모리 진단 오류 (이후 검사 통과)', 'Windows Memory Diagnostic errors (passed a later test)'), @('RE:예전 검사에서 오류가 있었지만 ([\d\- :]+) 검사는 오류 없이 통과했습니다\.', 'An earlier test found errors, but the test on $1 passed with no errors.'), @('블랙박스(최근): ', 'Blackbox (latest): '), @('요약 복사', 'Copy summary'), @('요약을 복사했습니다 — 메신저 대화창에 붙여 넣으세요 (Ctrl+V)', 'Summary copied - paste it into your chat (Ctrl+V)'), @('복사하지 못했습니다: ', 'Could not copy: '), @('RE:Windows 안정성 지수 낮음 \(([\d.]+)/10\)', 'Low Windows stability index ($1/10)'), @('신뢰성 모니터가 최근 충돌·오류를 많이 기록했습니다. 시작 메뉴에서 "안정성 기록 보기"로 날짜별 오류를 확인할 수 있습니다.', 'Reliability Monitor recorded many recent crashes and errors. Open "View reliability history" from the Start menu to see errors by date.'), @('Windows 안정성 지수', 'Windows stability index'), @('RE:최근 ([\d.]+) / 10 · 최저 ([\d.]+) · 평균 ([\d.]+)', 'latest $1 / 10 · min $2 · avg $3'), @('RE:블랙박스 기록 중입니다 \((\d+) 줄\)\.', 'Blackbox recording in progress ($1 rows).'), @('기록을 멈추고 창을 닫을까요?', 'Stop recording and close the window?'), @('기록 쓰기 실패 — 다시 시도 중 (USB 연결·여유 공간 확인)', 'Write failed - retrying (check the USB connection and free space)'), @('기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)', 'Recording stopped midway due to a write error (check the USB connection and free space)'), @('점검자 서명', 'Technician signature'), @('고객 확인 서명', 'Customer signature'), @('점검일', 'Date'), @('추천: 이 검사로 원인을 확인하세요', 'Recommended: confirm the cause with this test'),
     @('RE:과열 보호: 그래픽카드 ([\d\.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'),
     @('블랙박스: 과열 보호로 테스트 중지 (과열 의심)', 'Black box: test stopped by overheat protection (overheating suspected)'),
     @('RE:테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 \(최고 (.+?)\)\. 팬·먼지·써멀을 점검한 뒤 다시 시험하세요\.', 'The graphics card stayed at 95 °C or more during the test, so the load was stopped to protect the hardware (max $1). Check fans, dust and thermal paste, then test again.'),

@@ -3359,6 +3359,179 @@ It 'SATA SMART: 지난 검사 대비 불량 섹터 증가 추적 (이력에 해�
         }
     } finally { $script:UiLang = $old }
 }
+$script:NvFx = '003601640A03000000000000000000000000000000000000000000000000000067452301000000000000000000000000785634020000000000000000000000003FB49600000000000000000000000000F8BF85000000000000000000000000004101000000000000000000000000000020030000000000000000000000000000DC0500000000000000000000000000000C0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000036013B010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'   # CrystalDiskInfo 형식 시험 로그 (조사 자료, SHA-256 a157956d…)
+$script:NvRea = '004701640A010000000000000000000000000000000000000000000000000000002D3101000000000000000000000000C0F35E0100000000000000000000000087D61200000000000000000000000000B1CB7400000000000000000000000000E1100000000000000000000000000000DE050000000000000000000000000000E20900000000000000000000000000002500000000000000000000000000000000000000000000000000000000000000050000000000000000000000000000000C00000000000000450100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'   # 조사 자료의 구성 시험 로그 (54°C · 읽기 2천만 · 쓰기 2천3백만 단위 · 고온 12분)
+function New-NvHex([hashtable]$Set, [string]$Base = $script:NvFx) {
+    # 512바이트 NVMe 건강 로그(16진) — Base 에서 위치 → 바이트 값만 바꿈
+    $b = ConvertFrom-HexBytes $Base
+    foreach ($k in $Set.Keys) { $b[[int]$k] = [byte]$Set[$k] }
+    return (ConvertTo-HexString $b)
+}
+function New-NvDisk([string]$Log = $script:NvFx, [string]$Name = 'Samsung SSD 990 PRO 2TB', $WcK = 357, $CcK = 358, [int]$Err = 0) {
+    # Windows 는 NVMe 마모를 0, 온도·사용 시간을 비워 주는 경우가 많음 (조사 자료의 실제 사례)
+    return [ordered]@{ Name = $Name; DeviceId = '0'; Media = 'SSD'; Bus = 'NVMe'; SizeGB = 1863; Health = 'Healthy'; TempC = $null; WearPct = 0; ReadErr = 0; SmartKey = 'n1'; Nvme = [ordered]@{ Log = $Log; Err = $Err; WcK = $WcK; CcK = $CcK } }
+}
+It 'NVMe 건강 로그: 읽기 전용 질의 요청·응답 확인 (Microsoft 예제·yagura 시험 자료), C# 코드는 질의만, 로그 해석 (CrystalDiskInfo·구성 시험 자료, 128비트 카운터)' {
+    $toB = { param($w) $b = New-Object byte[] 48; for ($i = 0; $i -lt 12; $i++) { [Array]::Copy([BitConverter]::GetBytes([int]$w[$i]), 0, $b, $i * 4, 4) }; , $b }
+    $w = @(Get-NvmeRequest 50 2 2 512); Assert-Eq $w.Count 12 'DWORD 12개'
+    $rq = & $toB $w
+    Assert-Eq (ConvertTo-HexString $rq) '320000000000000003000000020000000200000000000000280000000002000000000000000000000000000000000000' '건강 로그 요청 = Microsoft 예제 (장치 단위 50·NVMe 3·로그 2·건강 정보 2·위치 40·길이 512)'
+    Assert-Eq (ConvertTo-HexString (& $toB @(Get-NvmeRequest 49 1 1 4096))) '310000000000000003000000010000000100000000000000280000000010000000000000000000000000000000000000' 'Identify 요청 = Microsoft 예제'
+    # C# 코드: IOCTL_STORAGE_QUERY_PROPERTY(묻기만) 하나뿐, 장치를 접근 권한 0 으로 열기 (쓰기·명령 보내기 없음)
+    if (-not ('PCCheckNvme' -as [type])) { Add-Type -TypeDefinition $script:NvmeSource }
+    Assert-Eq ([PCCheckNvme]::QueryProperty) ([uint32]0x002D1400) 'IOCTL_STORAGE_QUERY_PROPERTY'
+    Assert-Eq @([regex]::Matches($script:NvmeSource, '0x[0-9A-Fa-f]+')).Count 1 '다른 IOCTL 번호 없음'
+    Assert ($script:NvmeSource.Contains('disk.ToString(), 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)')) '접근 권한 0·읽기/쓰기 공유·이미 있는 장치만'
+    Assert ($script:NvmeSource -notmatch 'WriteFile|GENERIC_|0x40000000|0xC0000000|ProtocolCommand|PROTOCOL_COMMAND|SCSI_PASS|ATA_PASS') '쓰기·명령 전달 없음'
+    Assert ($script:SharedVars -contains 'NvmeSource') '수집 실행 공간에 전달'
+    # 응답 확인 (yagura 시험): 받아들임 1가지·거부 4가지
+    $ok = New-Object byte[] 560; [Array]::Copy($rq, $ok, 48); $ok[0] = 48; $ok[4] = 48; $ok[48] = 7; $ok[559] = 9
+    $lg = Get-NvmeReplyData $ok 512
+    Assert ($lg -and $lg.Count -eq 512 -and $lg[0] -eq 7 -and $lg[511] -eq 9) '응답 받아들임'
+    $x = [byte[]]$ok.Clone(); $x[0] = 40; Assert ($null -eq (Get-NvmeReplyData $x 512)) 'Version 40 거부'
+    $x = [byte[]]$ok.Clone(); $x[24] = 8; Assert ($null -eq (Get-NvmeReplyData $x 512)) '자료 위치가 머리 안 거부'
+    $x = [byte[]]$ok.Clone(); $x[28] = 100; $x[29] = 0; Assert ($null -eq (Get-NvmeReplyData $x 512)) '짧은 길이 거부'
+    $x = New-Object byte[] 100; [Array]::Copy($ok, $x, 100); Assert ($null -eq (Get-NvmeReplyData $x 512)) '잘린 응답 거부'
+    Assert ($null -eq (Get-NvmeReplyData $null 512)) '응답 없음'
+    # 실제 호출: 없는 디스크는 오류 번호만 (Windows 가 아니면 호출 자체가 안 돼도 예외 없이)
+    $r = Get-NvmeHealthRaw 999
+    Assert ($r.Log -eq '' -and $r.Err -ne 0 -and $null -eq $r.WcK) "없는 디스크: $($r | ConvertTo-Json -Compress)"
+    if ($script:IsWin) { Assert-Eq $r.Err 2 '없는 디스크 = 파일 없음' }
+    $r0 = Get-NvmeHealthRaw 0
+    Assert (($r0.Log.Length -eq 1024 -and $r0.Err -eq 0) -or ($r0.Log -eq '' -and $r0.Err -ne 0)) "디스크 0: 읽었거나 이유 ($($r0.Err))"
+    # 로그 해석: CrystalDiskInfo 형식 시험 로그 (조사 자료와 같은 바이트)
+    $fx = ConvertFrom-HexBytes $script:NvFx
+    $sha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$fx)) -replace '-', '').ToLower()
+    Assert-Eq $sha 'a157956db93f3009de88c2cbe18f2e9246f11b5bb40747f563955a68d076639a' '조사 자료와 같은 시험 로그'
+    $h = ConvertFrom-NvmeHealthLog $fx
+    Assert ($h.Crit -eq 0 -and $h.TempC -eq 37 -and $h.Spare -eq 100 -and $h.SpareThr -eq 10 -and $h.Used -eq 3 -and $h.ReadUnits -eq 0x01234567 -and $h.WriteUnits -eq 0x02345678 -and $h.PowerCycles -eq 800 -and $h.PowerOnHours -eq 1500 -and $h.Unsafe -eq 12 -and $h.MediaErr -eq 0 -and $h.ErrLog -eq 0 -and $h.WarnMin -eq 0 -and $h.CritMin -eq 0) "CrystalDiskInfo 시험 로그: $($h | ConvertTo-Json -Compress)"
+    $h2 = ConvertFrom-NvmeHealthLog (ConvertFrom-HexBytes $script:NvRea)
+    Assert ($h2.TempC -eq 54 -and $h2.Used -eq 1 -and $h2.ReadUnits -eq 20000000 -and $h2.WriteUnits -eq 23000000 -and $h2.PowerCycles -eq 1502 -and $h2.PowerOnHours -eq 2530 -and $h2.Unsafe -eq 37 -and $h2.ErrLog -eq 5 -and $h2.WarnMin -eq 12 -and $h2.CritMin -eq 0) "구성 시험 로그: $($h2 | ConvertTo-Json -Compress)"
+    Assert ((Format-NvmeTB $h2.ReadUnits) -eq '10.24' -and (Format-NvmeTB $h2.WriteUnits) -eq '11.78' -and (Format-NvmeTB $h.WriteUnits) -eq '18.94') '읽은·쓴 양 TB (1 단위 = 512000 바이트)'
+    # 128비트 카운터: 위 64비트도 (2^64 + 1) · 온도 0 = 알려 주지 않음 · 짧은 로그 = 없음
+    $z = New-NvHex @{ 160 = 1; 168 = 1 } ('00' * 512); $h3 = ConvertFrom-NvmeHealthLog (ConvertFrom-HexBytes $z)
+    Assert ($h3.MediaErr -gt 1.8e19 -and $null -eq $h3.TempC) "128비트: $($h3.MediaErr)"
+    Assert ($null -eq (ConvertFrom-NvmeHealthLog (New-Object byte[] 100))) '짧은 로그'
+    # 펌웨어가 모두 FF 를 주어도(128비트 최댓값) 진단·보고서·영어가 예외 없이
+    $ff = New-NvDisk ('FF' * 512); $dff = New-Scenario @{ Disks = @($ff) }; $xff = Get-Diagnosis -Data $dff
+    Assert ((Get-NvmeInfo $ff).Status -eq '나쁨' -and @($xff.Findings | Where-Object { $_.Title -match '^NVMe 미디어 오류 기록 \(.+\): \d+ 회$' }).Count -eq 1) "모두 FF: $(@($xff.Findings | ForEach-Object { $_.Title }) -join ' | ')"
+    $hff = New-HtmlReport -Data $dff -Dx $xff; $sec = [regex]::Match($hff, 'NVMe 건강 정보[\s\S]*?</table>').Value; Assert ($sec -and $sec -notmatch 'E\+\d' -and $sec -match '<td>미디어&#183;무결성 오류</td><td>\d{30,}</td>') "모두 FF 보고서 (지수 표기 없음): $sec"
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try { $he = New-HtmlReport -Data $dff -Dx $xff; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "모두 FF 영어 보고서: $($ko -join ' | ')" } finally { $script:UiLang = $old }
+}
+It 'NVMe 건강 판정: CrystalDiskInfo 와 같은 결과 (위험 경고 비트·예비 공간 기준·남은 수명·가상 디스크, 미디어 오류·온도는 상태에 안 넣음 — 시험 자료 20가지)' {
+    $cases = @(
+        @('healthy', @{}, '좋음'), @('cw_bit0', @{ 0 = 0x01 }, '나쁨'), @('cw_bit1', @{ 0 = 0x02 }, '나쁨'), @('cw_bit2', @{ 0 = 0x04 }, '나쁨'),
+        @('cw_bit3', @{ 0 = 0x08 }, '나쁨'), @('cw_bit4', @{ 0 = 0x10 }, '나쁨'), @('cw_bit5', @{ 0 = 0x20 }, '나쁨'), @('cw_0C', @{ 0 = 0x0C }, '나쁨'),
+        @('spare_below_thr', @{ 3 = 9; 4 = 10 }, '나쁨'), @('spare_eq_thr', @{ 3 = 10; 4 = 10 }, '주의'), @('spare_eq_thr_100', @{ 3 = 100; 4 = 100 }, '좋음'),
+        @('spare_thr_0', @{ 3 = 0; 4 = 0 }, '좋음'), @('spare_thr_over_100', @{ 4 = 101 }, '좋음'), @('pu_89', @{ 5 = 89 }, '좋음'), @('pu_90', @{ 5 = 90 }, '주의'),
+        @('pu_100', @{ 5 = 100 }, '주의'), @('pu_255', @{ 5 = 255 }, '주의'), @('media_errors_5', @{ 160 = 5 }, '좋음'), @('hot_87C', @{ 1 = 0x68; 2 = 1 }, '좋음'))
+    foreach ($c in $cases) { $st = (Get-NvmeInfo (New-NvDisk (New-NvHex $c[1]))).Status; Assert-Eq $st $c[2] "CrystalDiskInfo $($c[0])" }
+    foreach ($vm in 'QEMU NVMe Ctrl', 'VMware Virtual NVMe Disk', 'Parallels NVMe') { Assert-Eq (Get-NvmeInfo (New-NvDisk (New-NvHex @{ 0 = 4 }) $vm)).Status '알 수 없음' "가상 디스크 $vm" }
+    Assert-Eq (@((Get-NvmeInfo (New-NvDisk (New-NvHex @{ 0 = 4 }) 'QEMU NVMe Ctrl')).Bits) -join ',') '신뢰성 저하' '가상 디스크도 경고 비트는 보임'
+    Assert-Eq (@((Get-NvmeInfo (New-NvDisk (New-NvHex @{ 0 = 0x0C }))).Bits) -join ',') '신뢰성 저하,읽기 전용 전환' 'cw_0C 이유 두 줄'
+    $o = Get-NvmeInfo (New-NvDisk (New-NvHex @{ 0 = 0xC0 })); Assert ($o.Status -eq '나쁨' -and (@($o.Bits) -join ',') -eq '기타 경고 0xC0') "예약 비트: $(@($o.Bits) -join ',')"
+    Assert-Eq (Get-NvmeInfo (New-NvDisk (New-NvHex @{ 5 = 255 }))).Life 0 '100 − 255 는 0 으로'
+    $n = Get-NvmeInfo (New-NvDisk); Assert ($n.Life -eq 97 -and $n.WarnC -eq 84 -and $n.CritC -eq 85) "남은 수명·드라이브 온도 기준: $($n.Life) $($n.WarnC) $($n.CritC)"
+    $n0 = Get-NvmeInfo (New-NvDisk $script:NvFx 'x' 0 0); Assert ($null -eq $n0.WarnC -and $null -eq $n0.CritC) '온도 기준 0 = 알려 주지 않음'
+    Assert-Eq (Get-NvmeInfo ([ordered]@{ Name = 'x'; Bus = 'NVMe' })).Status '' '로그 없음'
+    Assert-Eq (Get-NvmeInfo (New-NvDisk 'XYZ')).Status '' '깨진 로그'
+}
+It 'NVMe 건강 로그: 진단·종합 상태·보고서 (위험 경고·예비 공간·미디어 오류·온도 경고·고온 기록, Windows 마모 0 대신 로그 사용률, 드라이브 경고 온도, 못 읽은 이유, JSON 왕복, 영어)' {
+    $ok = New-NvDisk; $d = New-Scenario @{ Disks = @($ok) }; $dx = Get-Diagnosis -Data $d
+    Assert (-not @($dx.Findings | Where-Object { $_.Title -match 'NVMe' }).Count) "건강하면 NVMe 안내 없음: $(@($dx.Findings | ForEach-Object { $_.Title }) -join ' | ')"
+    Assert ((Get-DiskStatus $ok) -eq '좋음' -and (Format-DiskSmartCell $ok) -eq '좋음 (수명 97%)') "종합·칸: $(Format-DiskSmartCell $ok)"
+    Assert ((Get-DiskWear $ok) -eq 3 -and (Get-DiskTempC $ok) -eq 37 -and (Get-DiskTempLimit $ok) -eq 84 -and (Get-DiskPowerOnHours $ok) -eq 1500) 'Windows 값이 비거나 0 이면 로그 값 (마모 3·온도 37·경고 온도 84·사용 1500 시간)'
+    $wt = New-NvDisk; $wt.TempC = 41; $wt.WearPct = 7; $wt.PowerOnHours = 99
+    Assert ((Get-DiskWear $wt) -eq 3 -and (Get-DiskTempC $wt) -eq 41 -and (Get-DiskPowerOnHours $wt) -eq 99) '온도·사용 시간은 Windows 값 먼저, 마모는 로그 먼저'
+    # 위험 경고 (신뢰성 저하) → 위험·디스크 1순위
+    $rel = New-NvDisk (New-NvHex @{ 0 = 0x04 }); $dx1 = Get-Diagnosis -Data (New-Scenario @{ Disks = @($rel) })
+    $b = @($dx1.Findings | Where-Object { $_.Title -match '위험 경고' })
+    Assert ($b.Count -eq 1 -and $b[0].Level -eq 'bad' -and $b[0].Title -eq 'NVMe 가 스스로 위험 경고 (Samsung SSD 990 PRO 2TB): 신뢰성 저하' -and $b[0].Detail -match '예비 공간 100% · 교체 기준 10% · 수명 사용률 3%') "위험 경고: $($b.Title) / $($b.Detail)"
+    Assert ((Top $dx1) -eq 'DISK' -and (Get-DiskStatus $rel) -eq '나쁨' -and (Format-DiskSmartCell $rel) -eq '나쁨 (신뢰성 저하)') "1순위·종합·칸: $(Format-DiskSmartCell $rel)"
+    # 예비 공간 < 기준 (경고 비트 없이도) · 비트와 같이 와도 한 번만
+    $sp = New-NvDisk (New-NvHex @{ 3 = 9; 4 = 10 }); $dx2 = Get-Diagnosis -Data (New-Scenario @{ Disks = @($sp) })
+    Assert (@($dx2.Findings | Where-Object { $_.Title -eq 'NVMe 가 스스로 위험 경고 (Samsung SSD 990 PRO 2TB): 예비 공간 부족' }).Count -eq 1 -and (Format-DiskSmartCell $sp) -eq '나쁨 (예비 공간 9% · 교체 기준 10%)') "예비 공간 부족: $(Format-DiskSmartCell $sp)"
+    $sp2 = New-NvDisk (New-NvHex @{ 0 = 1; 3 = 9; 4 = 10 }); Assert (@((Get-Diagnosis -Data (New-Scenario @{ Disks = @($sp2) })).Findings | Where-Object { $_.Title -match '위험 경고 \(.+\): 예비 공간 부족$' }).Count -eq 1) '비트와 같이 와도 한 번'
+    # 예비 공간 = 기준 → 주의
+    $eq = New-NvDisk (New-NvHex @{ 3 = 10; 4 = 10 }); $dx3 = Get-Diagnosis -Data (New-Scenario @{ Disks = @($eq) })
+    $e = @($dx3.Findings | Where-Object { $_.Title -match '교체 기준에 닿음' })
+    Assert ($e.Count -eq 1 -and $e[0].Level -eq 'warn' -and $e[0].Title -eq 'NVMe 예비 공간이 교체 기준에 닿음 (Samsung SSD 990 PRO 2TB): 10%' -and (Get-DiskStatus $eq) -eq '주의') "기준에 닿음: $($e.Title)"
+    # 온도 경고 비트만 → 과열 안내 (교체 안내 아님), 칸은 CrystalDiskInfo 처럼 나쁨
+    $hot = New-NvDisk (New-NvHex @{ 0 = 0x02 }); $dx4 = Get-Diagnosis -Data (New-Scenario @{ Disks = @($hot) })
+    Assert (@($dx4.Findings | Where-Object { $_.Title -match '온도 경고 상태' -and $_.Level -eq 'warn' -and $_.Category -eq 'DISK' }).Count -eq 1 -and -not @($dx4.Findings | Where-Object { $_.Title -match '스스로 위험 경고' }).Count -and (Format-DiskSmartCell $hot) -eq '나쁨 (온도 이상)') '온도 경고 비트'
+    Assert (-not @($dx4.Causes | Where-Object { $_.Key -eq 'DISK' }).Count) '온도 경고 비트만으로는 디스크 원인 점수 없음 (과열 점수만)'
+    # 미디어 오류 → 주의 · 고온 기록 → 참고
+    $me = New-NvDisk (New-NvHex @{ 160 = 3; 192 = 12; 196 = 2 }); $dx5 = Get-Diagnosis -Data (New-Scenario @{ Disks = @($me) })
+    Assert (@($dx5.Findings | Where-Object { $_.Title -eq 'NVMe 미디어 오류 기록 (Samsung SSD 990 PRO 2TB): 3 회' -and $_.Level -eq 'warn' }).Count -eq 1) '미디어 오류'
+    Assert (@($dx5.Findings | Where-Object { $_.Title -eq 'NVMe 고온 동작 기록 (Samsung SSD 990 PRO 2TB): 경고 온도 이상 12 분 · 위험 온도 이상 2 분' -and $_.Level -eq 'info' }).Count -eq 1) '고온 기록은 참고'
+    Assert-Eq (Get-DiskStatus $me) '좋음' '미디어 오류는 CrystalDiskInfo 처럼 상태에 안 넣음'
+    # 드라이브 경고 온도: 80°C 는 84°C 기준 아래 (예전 70°C 기준이면 경고), 86°C 는 경고 · 기준이 없거나 이상하면 70°C
+    $t80 = New-NvDisk; $t80.TempC = 80; Assert (-not @((Get-Diagnosis -Data (New-Scenario @{ Disks = @($t80) })).Findings | Where-Object { $_.Title -match 'SSD 온도 높음' }).Count) '80°C < 84°C'
+    $t86 = New-NvDisk; $t86.TempC = 86; Assert (@((Get-Diagnosis -Data (New-Scenario @{ Disks = @($t86) })).Findings | Where-Object { $_.Title -eq 'SSD 온도 높음 (86 °C)' }).Count -eq 1) '86°C ≥ 84°C'
+    Assert-Eq (Get-DiskStatus $t86) '주의' '종합 주의'
+    foreach ($k in 0, 300, 400) { $tx = New-NvDisk $script:NvFx 'x' $k; Assert-Eq (Get-DiskTempLimit $tx) 70 "경고 온도 $k K → 기본 70°C" }
+    Assert-Eq (Get-DiskTempLimit ([ordered]@{ Name = 'x'; Media = 'HDD'; Bus = 'SATA' })) 55 '하드디스크 55°C'
+    # 못 읽은 이유 · USB 제외 · 가상 디스크
+    $e5 = New-NvDisk '' -Err 5; $e50 = New-NvDisk '' -Err 50
+    Assert ((Format-DiskSmartCell $e5) -eq '알 수 없음 (관리자 권한 필요)' -and (Format-DiskSmartCell $e50) -eq '알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)' -and (Get-DiskStatus $e50) -eq '좋음' -and (Get-DiskWear $e50) -eq 0) '못 읽은 이유'
+    $usb = New-NvDisk (New-NvHex @{ 0 = 4 }); $usb.Bus = 'USB'; Assert (-not @((Get-Diagnosis -Data (New-Scenario @{ Disks = @($usb) })).Findings | Where-Object { $_.Title -match 'NVMe' }).Count) 'USB 외장 NVMe 는 PC 원인 아님'
+    $vm = New-NvDisk (New-NvHex @{ 0 = 4; 160 = 5 }) 'QEMU NVMe Ctrl'; Assert (-not @((Get-Diagnosis -Data (New-Scenario @{ Disks = @($vm) })).Findings | Where-Object { $_.Title -match 'NVMe' }).Count) '가상 디스크는 판정 안 함'
+    $dxr = Get-Diagnosis -Data (RoundTrip (New-Scenario @{ Disks = @($rel) })); Assert-Eq @($dxr.Findings | Where-Object { $_.Title -match '스스로 위험 경고' }).Count 1 'JSON 왕복 (-FromJson)'
+    # 보고서: SMART 칸·온도·마모·경고 온도·사용 시간, NVMe 건강 표, 부품 요약 누적 쓰기
+    $html = New-HtmlReport -Data $d -Dx $dx
+    Assert ($html -match '<th>SMART</th>' -and $html -match '좋음 \(수명 97%\)' -and $html -match 'NVMe 건강 정보: Samsung SSD 990 PRO 2TB — 좋음' -and $html -match '<td>쓴 양</td><td>18\.94 TB</td>' -and $html -match '<td>예비 공간 \(교체 기준\)</td><td>100% \(10%\)</td>' -and $html -match '<td>위험 경고</td><td>정상 \(0x00\)</td>' -and $html -match '84 &#176;C / 85 &#176;C') '보고서 NVMe 표'
+    Assert ($html -match '<td>37 &#176;C</td>' -and $html -match '<td>3 %</td>' -and $html -match '<td>1500</td>') '디스크 표에 로그 온도·마모·사용 시간'
+    $ps = @(Get-PartsSummary $d | Where-Object { $_[0] -eq '저장장치' })[0][1]
+    Assert ($ps -match 'Samsung SSD 990 PRO 2TB 1863 GB \(SSD NVMe\) \[좋음\] · 누적 쓰기 18\.94 TB') "부품 요약: $ps"
+    $h1 = New-HtmlReport -Data (New-Scenario @{ Disks = @($rel) }) -Dx $dx1; Assert ($h1 -match '<td>위험 경고</td><td>0x04 신뢰성 저하</td>' -and $h1 -match 'NVMe 건강 정보: Samsung SSD 990 PRO 2TB — 나쁨') '위험 경고 표'
+    $h0d = New-Scenario @{}; $h0 = New-HtmlReport -Data $h0d -Dx (Get-Diagnosis -Data $h0d); Assert ($h0 -notmatch 'NVMe 건강 정보' -and $h0 -notmatch '<th>SMART</th>') '로그가 없으면 표·칸 없음'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        foreach ($x in @($dx1, $dx2, $dx3, $dx4, $dx5)) { foreach ($fi in @($x.Findings | Where-Object { $_.Category -eq 'DISK' })) { $t = Tr "$($fi.Title) $($fi.Detail)"; Assert ($t -notmatch '[가-힣]') "영어: $t" } }
+        foreach ($x in @($ok, $rel, $sp, $eq, $hot, $e5, $e50, (New-NvDisk (New-NvHex @{ 0 = 0xFF })))) { $t = Tr (Format-DiskSmartCell $x); Assert ($t -notmatch '[가-힣]') "영어 칸: $t" }
+        Assert-Eq (Tr (Format-DiskSmartCell $ok)) 'Good (97% life left)' '영어 칸 형식'
+        Assert-Eq (Tr "$($b[0].Title)") 'NVMe drive raised a critical warning (Samsung SSD 990 PRO 2TB): reliability degraded' '영어 위험 경고'
+        Assert-Eq (Tr $ps) 'Samsung SSD 990 PRO 2TB 1863 GB (SSD NVMe) [Good] · 18.94 TB written' '영어 부품 요약'
+        foreach ($rp in @(@($d, $dx), @((New-Scenario @{ Disks = @($rel) }), $dx1), @((New-Scenario @{ Disks = @($sp) }), $dx2), @((New-Scenario @{ Disks = @($eq) }), $dx3), @((New-Scenario @{ Disks = @($hot) }), $dx4), @((New-Scenario @{ Disks = @($me) }), $dx5), @((New-Scenario @{ Disks = @($e5, $e50) }), (Get-Diagnosis -Data (New-Scenario @{ Disks = @($e5, $e50) }))))) {
+            $he = New-HtmlReport -Data $rp[0] -Dx $rp[1]; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+            $se = Tr (Get-SummaryText $rp[0] $rp[1]); Assert ($se -notmatch '[가-힣]') "영어 요약: $se"
+        }
+        $he = New-HtmlReport -Data (New-Scenario @{ Disks = @((New-NvDisk (New-NvHex @{ 0 = 0xFF }))) }) -Dx (Get-Diagnosis -Data (New-Scenario @{ Disks = @((New-NvDisk (New-NvHex @{ 0 = 0xFF }))) }))
+        Assert ($he -match 'NVMe health information: Samsung SSD 990 PRO 2TB — Bad' -and $he -match 'Data written' -and $he -match 'other warning 0xC0' -and $he -notmatch '[가-힣]') '영어 NVMe 표 (모든 경고 비트)'
+    } finally { $script:UiLang = $old }
+}
+It 'NVMe 건강 로그: 지난 검사 대비 미디어 오류·고온 시간 증가 (이력에 해시·개수만, 기준값 붙이기, 증가는 위험·고온 증가는 경고, JSON 왕복, 영어)' {
+    $nd = New-NvDisk (New-NvHex @{ 160 = 3; 192 = 12 }); $d = New-Scenario @{ Disks = @($nd) }
+    $rows = @(Get-DiskHistoryRows $d)
+    Assert ($rows.Count -eq 1 -and $rows[0].K -eq 'n1' -and $rows[0].ME -eq 3 -and $rows[0].WT -eq 12 -and $rows[0].CT -eq 0 -and $null -eq $rows[0].R05) "이력 행: $($rows | ConvertTo-Json -Compress)"
+    Assert (-not (($rows | ConvertTo-Json -Compress) -match 'Samsung|Log|0036')) '이력에는 해시·개수만'
+    Assert (-not @(Get-DiskHistoryRows (New-Scenario @{ Disks = @((New-NvDisk '' -Err 5)) })).Count) '로그를 못 읽었으면 행 없음'
+    $h = @([pscustomobject]@{ Created = (T 10); Computer = 'A'; Disks = @([pscustomobject]@{ K = 'n1'; ME = 1; WT = 2; CT = 0 }) })
+    Add-DiskBaseline $d $h
+    $pv = $d.Disks[0].SmartPrev; Assert ($pv.ME -eq 1 -and $pv.WT -eq 2 -and $pv.CT -eq 0 -and $pv.T -eq (T 10)) "기준값: $($pv | ConvertTo-Json -Compress)"
+    $ni = Get-NvmeInfo $d.Disks[0]; Assert ($ni.MeGrew -eq 2 -and $ni.WtGrew -eq 10 -and $ni.CtGrew -eq 0 -and $ni.PrevT -eq (T 10)) "증가: $($ni.MeGrew) $($ni.WtGrew) $($ni.CtGrew)"
+    $dx = Get-Diagnosis -Data $d
+    $g = @($dx.Findings | Where-Object { $_.Title -match '미디어 오류가 늘어나는 중' })
+    $pt = ((T 10) -replace 'T', ' ').Substring(0, 16)
+    Assert ($g.Count -eq 1 -and $g[0].Level -eq 'bad' -and $g[0].Detail -eq "지난 검사 ($pt) 뒤 늘어남: 미디어 오류 [1->3]. SSD 가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요.") "증가 = 위험: $($g.Title) / $($g.Detail)"
+    Assert (-not @($dx.Findings | Where-Object { $_.Title -match '미디어 오류 기록' }).Count) '증가 안내가 있으면 기록 안내는 합침'
+    $w = @($dx.Findings | Where-Object { $_.Title -match '지난 검사 뒤 고온' })
+    Assert ($w.Count -eq 1 -and $w[0].Level -eq 'warn' -and $w[0].Title -eq 'NVMe 가 지난 검사 뒤 고온으로 동작함 (Samsung SSD 990 PRO 2TB): 경고 온도 이상 10 분 · 위험 온도 이상 0 분' -and -not @($dx.Findings | Where-Object { $_.Title -match '고온 동작 기록' }).Count) "고온 증가: $($w.Title)"
+    Assert-Eq (Top $dx) 'DISK' '디스크 1순위'
+    $dxr = Get-Diagnosis -Data (RoundTrip $d); Assert-Eq @($dxr.Findings | Where-Object { $_.Title -match '미디어 오류가 늘어나는 중' }).Count 1 'JSON 왕복'
+    # 지난 기록에 NVMe 값이 없으면(SATA 값만·첫 검사) 증가 판단 안 함 · 줄어든 값은 무시
+    $d2 = New-Scenario @{ Disks = @((New-NvDisk (New-NvHex @{ 160 = 3 }))) }; Add-DiskBaseline $d2 @([pscustomobject]@{ Created = (T 3); Disks = @([pscustomobject]@{ K = 'n1'; R05 = 0 }) })
+    $n2 = Get-NvmeInfo $d2.Disks[0]; Assert ($n2.MeGrew -eq 0 -and $n2.WtGrew -eq 0) 'NVMe 값 없는 기록'
+    $d3 = New-Scenario @{ Disks = @((New-NvDisk (New-NvHex @{ 160 = 3 }))) }; Add-DiskBaseline $d3 @([pscustomobject]@{ Created = (T 3); Disks = @([pscustomobject]@{ K = 'n1'; ME = 9; WT = 50; CT = 1 }) })
+    $n3 = Get-NvmeInfo $d3.Disks[0]; Assert ($n3.MeGrew -eq 0 -and $n3.WtGrew -eq 0 -and $n3.CtGrew -eq 0) '줄어든 값 (디스크 교체·초기화)'
+    $old = $script:UiLang; $script:UiLang = 'en'
+    try {
+        Assert-Eq (Tr "$($g[0].Title) $($g[0].Detail)") "NVMe media errors are increasing (Samsung SSD 990 PRO 2TB) Increased since the last scan ($pt): media errors [1->3]. The SSD keeps getting worse — back up now and replace it." '영어 증가 안내'
+        Assert-Eq (Tr $w[0].Title) 'NVMe ran hot since the last scan (Samsung SSD 990 PRO 2TB): 10 min above warning · 0 min above critical temperature' '영어 고온 증가'
+        $he = New-HtmlReport -Data $d -Dx $dx; $ko = @([regex]::Matches($he, '[^<>"]{0,15}[가-힣]+[^<>"]{0,15}') | ForEach-Object { $_.Value }); Assert-Eq $ko.Count 0 "영어 보고서: $($ko -join ' | ')"
+    } finally { $script:UiLang = $old }
+}
 It '블랙박스 실시간 오류: 기록용 USB 자체의 디스크·Ntfs 오류는 빼고, 내부 디스크·번호 모르는 오류는 그대로 셈' {
     function Get-WinEvent { param($FilterHashtable, $MaxEvents, $ErrorAction)
         $pv = { param($v) [pscustomobject]@{ Value = $v } }

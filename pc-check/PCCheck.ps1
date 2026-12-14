@@ -1009,6 +1009,8 @@ function Invoke-Collect {
             # SATA(ATA) 디스크 SMART 속성 원자료 (CrystalDiskInfo 처럼 재할당·대기·복구 불가 섹터 판정용) — 읽기 전용, 관리자 권한 필요
             $ata = Get-AtaSmartData
             foreach ($dk in $D.Disks) { $x = $ata[[string]$dk.DeviceId]; if ($x) { $dk.Smart = $x } }
+            # NVMe 건강 로그 (CrystalDiskInfo 처럼 위험 경고·예비 공간·수명·미디어 오류·쓴 양) — 읽기 전용 질의, 관리자 권한 없이도
+            foreach ($dk in $D.Disks) { $n = Get-Num $dk.DeviceId; if ($dk.Bus -eq 'NVMe' -and $null -ne $n) { $dk.Nvme = Get-NvmeHealthRaw ([int]$n) } }
             $D.DiskRead = Measure-SystemDiskRead
             $D.Encryption = Get-SystemEncryption   # BitLocker (읽기 전용)
         } }
@@ -1496,10 +1498,15 @@ function Set-DataProp($Obj, [string]$Name, $Value) {
     if ($Obj -is [System.Collections.IDictionary]) { $Obj[$Name] = $Value } else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
 }
 function Get-DiskHistoryRows($Data) {
-    # 이력에 남길 디스크별 값 (일련번호 대신 짧은 해시) — 다음 검사에서 불량 섹터·케이블 오류가 늘었는지 비교
+    # 이력에 남길 디스크별 값 (일련번호 대신 짧은 해시) — 다음 검사에서 불량 섹터·케이블 오류·NVMe 미디어 오류·고온 시간이 늘었는지 비교
     return @(@(Get-Arr (Get-Prop $Data 'Disks')) | ForEach-Object {
         $k = [string](Get-Prop $_ 'SmartKey')
-        if ($k) { $s = Get-AtaSmartInfo $_; if ($null -ne $s.R05 -or $null -ne $s.RC5 -or $null -ne $s.RC6 -or $null -ne $s.RC7) { [ordered]@{ K = $k; R05 = $s.R05; RC5 = $s.RC5; RC6 = $s.RC6; RC7 = $s.RC7 } } }
+        if ($k) {
+            $s = Get-AtaSmartInfo $_; $n = Get-NvmeInfo $_
+            $row = [ordered]@{ K = $k; R05 = $s.R05; RC5 = $s.RC5; RC6 = $s.RC6; RC7 = $s.RC7 }
+            if ($n.H) { $row.ME = $n.H.MediaErr; $row.WT = $n.H.WarnMin; $row.CT = $n.H.CritMin }   # NVMe 미디어 오류·경고/위험 온도 이상 동작 분
+            if ($null -ne $s.R05 -or $null -ne $s.RC5 -or $null -ne $s.RC6 -or $null -ne $s.RC7 -or $n.H) { $row }
+        }
     })
 }
 function Add-DiskBaseline($Data, $History) {
@@ -1512,22 +1519,199 @@ function Add-DiskBaseline($Data, $History) {
         for ($i = $hist.Count - 1; $i -ge 0; $i--) {
             $e = @(@(Get-Arr (Get-Prop $hist[$i] 'Disks')) | Where-Object { [string](Get-Prop $_ 'K') -eq $k }) | Select-Object -First 1
             if ($e) {
-                Set-DataProp $dk 'SmartPrev' ([ordered]@{ T = (Format-T (ConvertTo-Date (Get-Prop $hist[$i] 'Created'))); R05 = (Get-Num (Get-Prop $e 'R05')); RC5 = (Get-Num (Get-Prop $e 'RC5')); RC6 = (Get-Num (Get-Prop $e 'RC6')); RC7 = (Get-Num (Get-Prop $e 'RC7')) })
+                Set-DataProp $dk 'SmartPrev' ([ordered]@{ T = (Format-T (ConvertTo-Date (Get-Prop $hist[$i] 'Created'))); R05 = (Get-Num (Get-Prop $e 'R05')); RC5 = (Get-Num (Get-Prop $e 'RC5')); RC6 = (Get-Num (Get-Prop $e 'RC6')); RC7 = (Get-Num (Get-Prop $e 'RC7')); ME = (Get-Num (Get-Prop $e 'ME')); WT = (Get-Num (Get-Prop $e 'WT')); CT = (Get-Num (Get-Prop $e 'CT')) })
                 break
             }
         }
     }
 }
+$script:NvmeSource = @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class PCCheckNvme {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle device, uint code, [In] byte[] inBuffer, int inSize, [Out] byte[] outBuffer, int outSize, out int returned, IntPtr overlapped);
+    // IOCTL_STORAGE_QUERY_PROPERTY: 장치 정보를 묻기만 하는 질의 (FILE_ANY_ACCESS — 읽기·쓰기 권한이 필요 없음)
+    public const uint QueryProperty = 0x002D1400;
+    // \\.\PhysicalDriveN 을 접근 권한 0 으로 열어(읽기·쓰기 권한 없이, 다른 프로그램과 공유) 질의만 보냄. 실패하면 null 과 Win32 오류 번호
+    public static byte[] Query(int disk, int[] words, int size, out int error) {
+        error = 0;
+        byte[] input = new byte[size];
+        for (int i = 0; i < words.Length && i * 4 + 4 <= size; i++) { Buffer.BlockCopy(BitConverter.GetBytes(words[i]), 0, input, i * 4, 4); }
+        byte[] output = new byte[size];
+        using (SafeFileHandle h = CreateFileW("\\\\.\\PhysicalDrive" + disk.ToString(), 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (h.IsInvalid) { error = Marshal.GetLastWin32Error(); return null; }
+            int got;
+            if (!DeviceIoControl(h, QueryProperty, input, size, output, size, out got, IntPtr.Zero)) { error = Marshal.GetLastWin32Error(); return null; }
+            if (got <= 0) { error = -1; return null; }
+            if (got < size) { byte[] part = new byte[got]; Array.Copy(output, part, got); return part; }
+            return output;
+        }
+    }
+}
+'@
+function Get-NvmeRequest([int]$PropertyId, [int]$DataType, [int]$Value, [int]$Length) {
+    # IOCTL_STORAGE_QUERY_PROPERTY 요청 앞 48바이트 (DWORD 12개): STORAGE_PROPERTY_QUERY{속성 번호, 표준 질의 0}
+    # + STORAGE_PROTOCOL_SPECIFIC_DATA{NVMe 3, 자료 종류(1 = Identify, 2 = 로그), 요청 값, 하위 값 0(로그 안 위치 — 0 이어야 함), 자료 위치 40, 자료 길이, 나머지 0}
+    return @($PropertyId, 0, 3, $DataType, $Value, 0, 40, $Length, 0, 0, 0, 0)
+}
+function Get-NvmeReplyData($Buf, [int]$Min) {
+    # 응답 확인 (Microsoft 예제와 같게): 앞 48바이트(STORAGE_PROTOCOL_DATA_DESCRIPTOR)의 Version·Size 가 48,
+    # 자료 위치(바이트 24) 40 이상, 자료 길이(바이트 28) $Min 이상, 자료가 버퍼 안 → 자료 $Min 바이트 (아니면 $null)
+    $b = [byte[]]@(Get-Arr $Buf)
+    if ($b.Count -lt 48 + $Min) { return $null }
+    $off = [long][BitConverter]::ToUInt32($b, 24); $len = [long][BitConverter]::ToUInt32($b, 28)
+    if ([BitConverter]::ToUInt32($b, 0) -ne 48 -or [BitConverter]::ToUInt32($b, 4) -ne 48 -or $off -lt 40 -or $len -lt $Min -or (8 + $off + $Min) -gt $b.Count) { return $null }
+    $r = New-Object byte[] $Min; [Array]::Copy($b, [int](8 + $off), $r, 0, $Min)
+    return , $r
+}
+function Get-NvmeHealthRaw([int]$Disk) {
+    # NVMe 건강 로그(SMART/Health 정보 로그 02h, 512바이트) + 경고·위험 온도 기준 — 읽기 전용 질의, 관리자 권한 없이도 됨
+    # Log = 로그 16진 글자 (못 읽으면 ''), Err = 못 읽은 이유 (Win32 오류 번호: 5 권한 없음, 1·50·87 드라이버가 지원 안 함 · -2 응답 형식이 다름)
+    # WcK·CcK = Identify Controller 의 경고(WCTEMP)·위험(CCTEMP) 온도 (켈빈, 0 = 알려 주지 않음) — 일련번호 등 다른 Identify 자료는 저장하지 않음
+    $out = [ordered]@{ Log = ''; Err = 0; WcK = $null; CcK = $null }
+    try {
+        if (-not ('PCCheckNvme' -as [type])) { Add-Type -TypeDefinition $script:NvmeSource -ErrorAction Stop }
+        foreach ($prop in 50, 49) {   # 장치 단위(50, Microsoft 예제) 먼저, 안 되면 컨트롤러 단위(49, CrystalDiskInfo·LibreHardwareMonitor)
+            $e = 0; $log = Get-NvmeReplyData ([PCCheckNvme]::Query($Disk, [int[]](Get-NvmeRequest $prop 2 2 512), 560, [ref]$e)) 512
+            if ($log) { $out.Log = ConvertTo-HexString $log; $out.Err = 0; break }
+            $out.Err = $(if ($e) { $e } else { -2 })
+            if ($e -eq 2 -or $e -eq 5) { break }   # 디스크 없음·권한 없음은 다시 물어도 같음
+        }
+        if ($out.Log) {
+            $e = 0; $idf = Get-NvmeReplyData ([PCCheckNvme]::Query($Disk, [int[]](Get-NvmeRequest 49 1 1 4096), 4144, [ref]$e)) 4096
+            if ($idf) { $out.WcK = [int][BitConverter]::ToUInt16($idf, 266); $out.CcK = [int][BitConverter]::ToUInt16($idf, 268) }
+        }
+    } catch { if (-not $out.Err) { $out.Err = -1 }; Write-PCLog "nvme health ($Disk): $($_.Exception.Message)" }
+    return $out
+}
+function Get-U128([byte[]]$B, [int]$O) {
+    # 16바이트 작은 자리부터 (128비트 카운터) → 실수. 위 64비트가 0 이 아니어도(2^64 이상) 크기를 잃지 않게
+    return ([double][BitConverter]::ToUInt64($B, $O) + [double][BitConverter]::ToUInt64($B, $O + 8) * 18446744073709551616.0)
+}
+function ConvertFrom-NvmeHealthLog($Bytes) {
+    # NVMe SMART/Health 정보 로그(512바이트, 작은 자리부터) 해석 (순수 함수, NVMe 규격 · Windows nvme.h 의 위치)
+    # 온도는 켈빈 − 273 (Microsoft 예제·CrystalDiskInfo 와 같게, 0 = 알려 주지 않음), 읽은·쓴 양은 1000 × 512 바이트 단위
+    $b = [byte[]]@(Get-Arr $Bytes); if ($b.Count -lt 512) { return $null }
+    $k = [int][BitConverter]::ToUInt16($b, 1)
+    return [ordered]@{
+        Crit = [int]$b[0]; TempC = $(if ($k -gt 0) { $k - 273 } else { $null }); Spare = [int]$b[3]; SpareThr = [int]$b[4]; Used = [int]$b[5]
+        ReadUnits = (Get-U128 $b 32); WriteUnits = (Get-U128 $b 48); PowerCycles = (Get-U128 $b 112); PowerOnHours = (Get-U128 $b 128)
+        Unsafe = (Get-U128 $b 144); MediaErr = (Get-U128 $b 160); ErrLog = (Get-U128 $b 176)
+        WarnMin = [long][BitConverter]::ToUInt32($b, 192); CritMin = [long][BitConverter]::ToUInt32($b, 196)
+    }
+}
+function Get-NvmeInfo($Disk) {
+    # NVMe 건강 판정 (CrystalDiskInfo 9.x 의 NVMe 규칙 그대로, 순수 함수):
+    # 가상 디스크(이름이 Parallels·VMware·QEMU 로 시작) = 알 수 없음, 위험 경고 비트가 하나라도 있으면 나쁨,
+    # 예비 공간 기준이 1~100 일 때 예비 공간 < 기준 = 나쁨, 같으면(기준 100 제외) 주의, 남은 수명(100 − 사용률, 0 아래는 0) 10% 이하 = 주의 (수명만으로 나쁨은 아님), 그 밖은 좋음
+    # 미디어 오류·온도는 CrystalDiskInfo 처럼 상태에 넣지 않고 진단 안내로 따로. 지난 검사 값(SmartPrev)이 있으면 늘어난 양
+    $r = [ordered]@{ Status = ''; H = $null; Bits = @(); Life = $null; WarnC = $null; CritC = $null; Err = 0; MeGrew = 0; WtGrew = 0; CtGrew = 0; PrevMe = $null; PrevT = '' }
+    $nv = Get-Prop $Disk 'Nvme'; if (-not $nv) { return $r }
+    $e = Get-Num (Get-Prop $nv 'Err'); if ($null -ne $e) { $r.Err = [int]$e }
+    $h = ConvertFrom-NvmeHealthLog (ConvertFrom-HexBytes ([string](Get-Prop $nv 'Log'))); if (-not $h) { return $r }
+    $r.H = $h; $r.Life = [int][math]::Max(0, 100 - $h.Used)
+    $wk = Get-Num (Get-Prop $nv 'WcK'); if ($wk -gt 0) { $r.WarnC = [int]$wk - 273 }
+    $ck = Get-Num (Get-Prop $nv 'CcK'); if ($ck -gt 0) { $r.CritC = [int]$ck - 273 }
+    $names = @('예비 공간 부족', '온도 이상', '신뢰성 저하', '읽기 전용 전환', '백업 장치 고장', '영구 메모리 읽기 전용')
+    $r.Bits = @(for ($i = 0; $i -lt 6; $i++) { if ($h.Crit -band (1 -shl $i)) { $names[$i] } })
+    if ($h.Crit -band 0xC0) { $r.Bits += ('기타 경고 0x{0:X2}' -f ($h.Crit -band 0xC0)) }
+    $thrOk = ($h.SpareThr -ge 1 -and $h.SpareThr -le 100)
+    $r.Status = $(if ([string](Get-Prop $Disk 'Name') -match '^(Parallels|VMware|QEMU)') { '알 수 없음' }
+        elseif ($h.Crit -ne 0) { '나쁨' } elseif ($thrOk -and $h.Spare -lt $h.SpareThr) { '나쁨' }
+        elseif ($thrOk -and $h.SpareThr -ne 100 -and $h.Spare -eq $h.SpareThr) { '주의' } elseif ($r.Life -le 10) { '주의' } else { '좋음' })
+    $pv = Get-Prop $Disk 'SmartPrev'
+    if ($pv) {
+        $r.PrevT = [string](Get-Prop $pv 'T')
+        $o = Get-Num (Get-Prop $pv 'ME'); if ($null -ne $o) { $r.PrevMe = $o; if ($h.MediaErr -gt $o) { $r.MeGrew = $h.MediaErr - $o } }
+        $o = Get-Num (Get-Prop $pv 'WT'); if ($null -ne $o -and $h.WarnMin -gt $o) { $r.WtGrew = $h.WarnMin - $o }
+        $o = Get-Num (Get-Prop $pv 'CT'); if ($null -ne $o -and $h.CritMin -gt $o) { $r.CtGrew = $h.CritMin - $o }
+    }
+    return $r
+}
+function Format-NvmeCell($Disk) {
+    # 디스크 표 SMART 칸의 NVMe 값: 좋음 (수명 99%) / 주의 (수명 8%) / 나쁨 (신뢰성 저하) / 못 읽었으면 이유
+    $i = Get-NvmeInfo $Disk
+    if (-not $i.Status) {
+        if (-not (Get-Prop $Disk 'Nvme')) { return '' }
+        if ($i.Err -eq 5) { return '알 수 없음 (관리자 권한 필요)' }
+        return '알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)'
+    }
+    if ($i.Status -eq '나쁨' -and @($i.Bits).Count) { return "나쁨 ($(@($i.Bits) -join ' · '))" }
+    if ($i.Status -eq '나쁨') { return "나쁨 (예비 공간 $($i.H.Spare)% · 교체 기준 $($i.H.SpareThr)%)" }
+    if ($i.Status -eq '알 수 없음') { return '알 수 없음' }
+    return "$($i.Status) (수명 $($i.Life)%)"
+}
+function Format-DiskSmartCell($Disk, [bool]$IsAdmin = $true) {
+    # SMART 칸: SATA 는 속성 판정, NVMe 는 건강 로그 판정
+    $a = Format-AtaSmartCell $Disk $IsAdmin; if ($a) { return $a }
+    return (Format-NvmeCell $Disk)
+}
+function Get-DiskWear($Disk) {
+    # SSD 마모(수명 사용률 %): NVMe 건강 로그의 사용률이 있으면 그것 (Windows 의 Wear 는 NVMe 에서 0 으로 나오는 경우가 많음), 없으면 Windows 값
+    $i = Get-NvmeInfo $Disk; if ($i.H) { return [int]$i.H.Used }
+    return (Get-Num (Get-Prop $Disk 'WearPct'))
+}
+function Get-DiskTempC($Disk) {
+    # 현재 온도: Windows 값, 없으면 NVMe 건강 로그 (관리자 권한 없이도 읽힘 — 0 이하·100 넘음은 잘못된 값으로 봄, CrystalDiskInfo 와 같게)
+    $t = Get-Num (Get-Prop $Disk 'TempC'); if ($null -ne $t -and $t -gt 0) { return $t }
+    $i = Get-NvmeInfo $Disk; if ($i.H -and $null -ne $i.H.TempC -and $i.H.TempC -gt 0 -and $i.H.TempC -le 100) { return $i.H.TempC }
+    return $t
+}
+function Get-DiskTempLimit($Disk) {
+    # 온도 경고 기준: 하드디스크 55°C, NVMe 는 드라이브가 정한 경고 온도(WCTEMP, 50~100°C 일 때), 그 밖 SSD 70°C
+    if ((Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$') { return 55 }
+    $w = (Get-NvmeInfo $Disk).WarnC; if ($null -ne $w -and $w -ge 50 -and $w -le 100) { return $w }
+    return 70
+}
+function Get-DiskPowerOnHours($Disk) {
+    # 사용 시간: Windows 값, 없으면(NVMe 는 보통 비어 있음) NVMe 건강 로그
+    $p = Get-Prop $Disk 'PowerOnHours'; if ($null -ne (Get-Num $p)) { return $p }
+    $i = Get-NvmeInfo $Disk; if ($i.H) { return (Format-NvmeNum $i.H.PowerOnHours) }
+    return $p
+}
+function Format-NvmeNum($v) {
+    # NVMe 128비트 카운터를 정수 글자로 (long 범위를 넘는 잘못된 값이어도 예외 없이)
+    return ([double]$v).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
+}
+function Format-NvmeTB($Units) {
+    # NVMe 읽은·쓴 양 (1 단위 = 1000 × 512 바이트) → TB (10^12 바이트, 소수 둘째 자리, 지수 표기 없이)
+    return ([double]$Units * 512000 / 1e12).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)
+}
+function Get-NvmeHtml($Data) {
+    # 디스크별 NVMe 건강 정보 (CrystalDiskInfo 의 NVMe 항목처럼) — 건강 로그를 읽은 NVMe 디스크만
+    $out = ''
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        $i = Get-NvmeInfo $dk; if (-not $i.H) { continue }
+        $h = $i.H
+        $kv = @(
+            @('위험 경고', $(if (@($i.Bits).Count) { ('0x{0:X2} ' -f $h.Crit) + (@($i.Bits) -join ' · ') } else { '정상 (0x00)' })),
+            @('현재 온도', $(if ($null -ne $h.TempC) { "$($h.TempC) °C" } else { '-' })),
+            @('경고·위험 온도 기준 (드라이브)', "$(if ($null -ne $i.WarnC) { "$($i.WarnC) °C" } else { '-' }) / $(if ($null -ne $i.CritC) { "$($i.CritC) °C" } else { '-' })"),
+            @('예비 공간 (교체 기준)', "$($h.Spare)% ($($h.SpareThr)%)"),
+            @('수명 사용률 (남은 수명)', "$($h.Used)% ($($i.Life)%)"),
+            @('읽은 양', "$(Format-NvmeTB $h.ReadUnits) TB"), @('쓴 양', "$(Format-NvmeTB $h.WriteUnits) TB"),
+            @('전원 켠 횟수', (Format-NvmeNum $h.PowerCycles)), @('전원 켜진 시간', "$(Format-NvmeNum $h.PowerOnHours) h"),
+            @('비정상 종료 (전원 끊김)', (Format-NvmeNum $h.Unsafe)), @('미디어·무결성 오류', (Format-NvmeNum $h.MediaErr)), @('오류 기록 수', (Format-NvmeNum $h.ErrLog)),
+            @('경고 온도 이상 동작', "$($h.WarnMin) 분"), @('위험 온도 이상 동작', "$($h.CritMin) 분"))
+        $out += "<h4>$(HtmlEnc "NVMe 건강 정보: $(Get-Prop $dk 'Name') — $($i.Status)")</h4><table class=`"kv`">" + (($kv | ForEach-Object { "<tr><td>$(HtmlEnc $_[0])</td><td>$(HtmlEnc $_[1])</td></tr>" }) -join '') + '</table>'
+    }
+    if ($out) { $out += "<p class='sub'>$(HtmlEnc '판정 기준: CrystalDiskInfo (위험 경고가 있거나 예비 공간이 교체 기준보다 적으면 나쁨, 예비 공간이 기준과 같거나 남은 수명이 10% 이하이면 주의). 1 TB = 10^12 바이트.')</p>" }
+    return $out
+}
 function Get-DiskStatus($Disk) {
     # CrystalDiskInfo 의 건강 상태처럼 한 단어로: 좋음 / 주의 / 나쁨 (정보가 하나도 없으면 빈 값)
-    $h = [string](Get-Prop $Disk 'Health'); $we = Get-Num (Get-Prop $Disk 'WearPct')
-    $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-Num (Get-Prop $Disk 'TempC')
-    $hdd = (Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$'
+    $h = [string](Get-Prop $Disk 'Health'); $we = Get-DiskWear $Disk   # NVMe 는 건강 로그의 사용률 (Windows Wear 는 0 으로 나오는 경우가 많음)
+    $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-DiskTempC $Disk
     $sm = (Get-AtaSmartInfo $Disk).Status   # SATA SMART 속성 판정 (CrystalDiskInfo 기준, 자료가 있을 때만)
+    $nv = (Get-NvmeInfo $Disk).Status   # NVMe 건강 로그 판정 (CrystalDiskInfo 기준, 읽었을 때만)
     # 마모(쓰기 수명 사용률)는 수명 추정일 뿐 고장 상태가 아님 — '나쁨'은 드라이브가 알린 상태 이상·SMART 임계값 아래·자체 고장 예측으로만 (마모 80% 이상은 '주의')
-    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or $sm -eq '나쁨') { return '나쁨' }
-    if ($h -match '^(Warning|1)$' -or $sm -eq '주의' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge $(if ($hdd) { 55 } else { 70 }))) { return '주의' }
-    if ($h -match '^(Healthy|0)$' -or $null -ne $we -or $sm -eq '좋음') { return '좋음' }
+    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or $sm -eq '나쁨' -or $nv -eq '나쁨') { return '나쁨' }
+    if ($h -match '^(Warning|1)$' -or $sm -eq '주의' -or $nv -eq '주의' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge (Get-DiskTempLimit $Disk))) { return '주의' }
+    if ($h -match '^(Healthy|0)$' -or $null -ne $we -or $sm -eq '좋음' -or $nv -eq '좋음') { return '좋음' }
     return ''
 }
 function Measure-FileReadSpeed([string]$Path, [int]$MaxMB = 128, [double]$MaxSec = 2.0) {
@@ -1584,7 +1768,7 @@ function Get-PartsSummary($Data) {
     } elseif (Get-Num (Get-Prop $s 'RamGB')) { $rows += , @('RAM', "$(Get-Prop $s 'RamGB') GB") }
     $gp = @(Get-Arr (Get-Prop $Data 'Gpus') | ForEach-Object { "$(Get-GpuLabel $_)$(if (Get-Num (Get-Prop $_ 'VramGB')) { " ($(Get-Prop $_ 'VramGB') GB)" })" })
     if ($gp.Count) { $rows += , @('그래픽카드', ($gp -join ' / ')) }
-    $dk = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { $st = Get-DiskStatus $_; "$(Get-Prop $_ 'Name') $(Get-Prop $_ 'SizeGB') GB ($(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus')))$(if ($st) { " [$st]" })" })
+    $dk = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { $st = Get-DiskStatus $_; $ni = Get-NvmeInfo $_; "$(Get-Prop $_ 'Name') $(Get-Prop $_ 'SizeGB') GB ($(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus')))$(if ($st) { " [$st]" })$(if ($ni.H) { " · 누적 쓰기 $(Format-NvmeTB $ni.H.WriteUnits) TB" })" })   # 쓴 양 = 중고 SSD 사용량 (NVMe 건강 로그)
     $rd = Get-Num (Get-Prop (Get-Prop $Data 'DiskRead') 'MBps')
     if ($dk.Count) { $rows += , @('저장장치', (($dk -join ' / ') + $(if ($null -ne $rd) { " · 읽기 $rd MB/s" } else { '' }))) }
     if (Test-Laptop $Data) {
@@ -1958,12 +2142,44 @@ function Get-Diagnosis {
             & $find 'warn' 'DISK' "불량 섹터 기록 ($dn): 재할당 $([int]$sm.R05) · 대기 $([int]$sm.RC5) · 복구 불가 $([int]$sm.RC6)" "$(@($sm.Reasons) -join ' / ') — CrystalDiskInfo 기준 주의 상태입니다. 지금은 작동해도 숫자가 늘면 고장으로 이어집니다. 중요한 자료를 백업하고, 다음 검사에서 숫자가 늘었는지 확인하세요." 10
         }
         if (@($sm.Fell).Count) { & $find 'info' 'DISK' "SMART 값 줄어듦 ($dn)" "$ptx 줄어듦: $(@($sm.Fell) -join ' / '). 드라이브가 값을 다시 계산하면(대기 섹터가 정상으로 확인되는 경우 등) 줄어들 수 있습니다. 참고용입니다." 0 }
+        # NVMe 건강 로그 (CrystalDiskInfo 기준): 위험 경고 비트·예비 공간 부족 = 위험, 예비 공간이 기준에 닿음 = 경고, 온도 경고 비트 = 과열, 미디어 오류 = 경고(늘면 위험), 고온 동작 시간
+        $ni = Get-NvmeInfo $dk
+        if ($ni.H -and $ni.Status -ne '알 수 없음') {
+            $nh = $ni.H; $dang = @($ni.Bits | Where-Object { $_ -ne '온도 이상' })
+            $npt = $ni.PrevT.Replace('T', ' '); if ($npt.Length -gt 16) { $npt = $npt.Substring(0, 16) }
+            $nptx = $(if ($npt) { "지난 검사 ($npt) 뒤" } else { '지난 검사 뒤' })
+            if ($nh.SpareThr -ge 1 -and $nh.SpareThr -le 100 -and $nh.Spare -lt $nh.SpareThr -and $dang -notcontains '예비 공간 부족') { $dang += '예비 공간 부족' }
+            if ($dang.Count) {
+                & $add 'DISK' 50 "NVMe 위험 경고: $dn"
+                & $find 'bad' 'DISK' "NVMe 가 스스로 위험 경고 ($dn): $($dang -join ' · ')" "드라이브가 보낸 위험 경고입니다 (CrystalDiskInfo 판정 나쁨 · 예비 공간 $($nh.Spare)% · 교체 기준 $($nh.SpareThr)% · 수명 사용률 $($nh.Used)%). 즉시 백업하고 SSD 교체를 준비하세요." 30
+            } elseif ($nh.SpareThr -ge 1 -and $nh.SpareThr -lt 100 -and $nh.Spare -eq $nh.SpareThr) {
+                & $add 'DISK' 15 "NVMe 예비 공간 기준 도달: $dn"
+                & $find 'warn' 'DISK' "NVMe 예비 공간이 교체 기준에 닿음 ($dn): $($nh.Spare)%" '불량 블록을 대신할 예비 공간이 드라이브가 정한 기준까지 줄었습니다 (CrystalDiskInfo 판정 주의). 중요한 자료를 백업하고 교체를 준비하세요.' 10
+            }
+            if (@($ni.Bits) -contains '온도 이상') {
+                & $add 'THERMAL' 6 'NVMe 온도 경고'
+                & $find 'warn' 'DISK' "NVMe 온도 경고 상태 ($dn)" '드라이브가 지금 온도 기준을 벗어났다고 알립니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (온도가 내려가면 경고가 풀림).' 3
+            }
+            if ($ni.MeGrew -gt 0) {
+                & $add 'DISK' 40 "NVMe 미디어 오류 증가: $dn"
+                & $find 'bad' 'DISK' "NVMe 미디어 오류가 늘어나는 중 ($dn)" "$nptx 늘어남: 미디어 오류 [$(Format-NvmeNum $ni.PrevMe)->$(Format-NvmeNum $nh.MediaErr)]. SSD 가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요." 25
+            } elseif ($nh.MediaErr -gt 0) {
+                & $add 'DISK' 15 "NVMe 미디어 오류: $dn"
+                & $find 'warn' 'DISK' "NVMe 미디어 오류 기록 ($dn): $(Format-NvmeNum $nh.MediaErr) 회" '드라이브가 복구하지 못한 데이터 무결성 오류를 기록했습니다. 중요한 자료를 백업하고, 다음 검사에서 늘었는지 확인하세요.' 8
+            }
+            if ($ni.WtGrew -gt 0 -or $ni.CtGrew -gt 0) {
+                & $add 'THERMAL' 6 'NVMe 고온 동작 (지난 검사 뒤)'
+                & $find 'warn' 'DISK' "NVMe 가 지난 검사 뒤 고온으로 동작함 ($dn): 경고 온도 이상 $($ni.WtGrew) 분 · 위험 온도 이상 $($ni.CtGrew) 분" '드라이브가 스스로 기록한 시간입니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (뜨거우면 속도가 떨어지고 수명이 줄어듦).' 3
+            } elseif ($nh.WarnMin -gt 0 -or $nh.CritMin -gt 0) {
+                & $find 'info' 'DISK' "NVMe 고온 동작 기록 ($dn): 경고 온도 이상 $($nh.WarnMin) 분 · 위험 온도 이상 $($nh.CritMin) 분" '드라이브가 지금까지 쌓아 온 시간입니다 (언제였는지는 알 수 없음). 다음 검사에서 늘었으면 냉각을 확인하세요.' 0
+            }
+        }
         # UltraDMA CRC 오류(C7)가 늘면 디스크보다 SATA 케이블·포트 문제 (CrystalDiskInfo 도 따로 봄)
         if ($sm.CrcGrew -gt 0) {
             & $add 'DISK' 8 "SATA 케이블 오류 증가: $dn"
             & $find 'warn' 'DISK' "SATA 케이블·포트 오류 증가 ($dn)" "UltraDMA CRC 오류가 지난 검사 뒤 $($sm.CrcGrew) 회 늘었습니다. 디스크 자체보다 SATA 케이블·포트 문제일 때가 많습니다 — 케이블을 새것으로 바꾸거나 다른 SATA 포트에 꽂아 보세요." 5
         }
-        $we = Get-Num (Get-Prop $dk 'WearPct')
+        $we = Get-DiskWear $dk   # NVMe 는 건강 로그의 사용률 (Windows Wear 가 0 이어도)
         if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.' 10 }
         $re = Get-Num (Get-Prop $dk 'ReadErr')
         if ($null -ne $re -and [int64]$re -gt 0) { & $add 'DISK' 15 "복구 불가 읽기 오류 $re"; & $find 'warn' 'DISK' "디스크 읽기 오류 ($(Get-Prop $dk 'Name'))" "복구되지 않은 읽기 오류 $re 회." 8 }
@@ -1974,10 +2190,10 @@ function Get-Diagnosis {
         # 하드디스크는 보통 3~5년(약 2.6만~4.4만 시간) 지나면 고장률이 오름 — 상태가 정상이어도 백업·교체 계획 안내
         if ($isHdd -and $null -ne $poh -and $poh -ge 35000) { & $find 'info' 'DISK' "오래 사용한 하드디스크 ($(Get-Prop $dk 'Name'), 약 $([math]::Round($poh / 8760, 1)) 년)" '고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.' 2 }
         # TempMaxC(TemperatureMax)는 드라이브가 알려 준 허용(경고) 온도라 '과거에 뜨거웠다'는 근거가 아님 — 판정에 쓰지 않고 표에만 표시
-        $tc = Get-Num (Get-Prop $dk 'TempC')
-        # HDD 는 55°C 이상이면 수명이 크게 줄어듦 (SSD 는 70°C) — HDD 에 'NVMe 방열판' 안내를 하지 않도록 구분
+        $tc = Get-DiskTempC $dk; $tl = Get-DiskTempLimit $dk
+        # HDD 는 55°C 이상이면 수명이 크게 줄어듦 (SSD 는 70°C, NVMe 는 드라이브가 정한 경고 온도가 있으면 그것) — HDD 에 'NVMe 방열판' 안내를 하지 않도록 구분
         if ((Format-DiskMedia (Get-Prop $dk 'Media')) -match '(?i)^HDD$') { if ($null -ne $tc -and [int]$tc -ge 55) { & $add 'THERMAL' 6 'HDD 고온'; & $find 'warn' 'DISK' "HDD 온도 높음 ($tc °C)" '하드디스크 앞쪽 케이스 팬·공기 흐름을 확인하세요.' 3 } }
-        elseif ($null -ne $tc -and [int]$tc -ge 70) { & $add 'THERMAL' 6 'SSD 고온'; & $find 'warn' 'DISK' "SSD 온도 높음 ($tc °C)" 'NVMe 방열판/공기 흐름을 확인하세요.' 3 }
+        elseif ($null -ne $tc -and [int]$tc -ge $tl) { & $add 'THERMAL' 6 'SSD 고온'; & $find 'warn' 'DISK' "SSD 온도 높음 ($tc °C)" 'NVMe 방열판/공기 흐름을 확인하세요.' 3 }
     }
     if ($extDiskEv.Count) {
         & $find 'info' 'DISK' "USB·카드 리더 디스크 오류 $($extDiskEv.Count) 건" 'PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).' 0
@@ -2466,7 +2682,7 @@ function New-HtmlReport {
     $dumpRows = @(Get-Arr (Get-Prop $Data 'Dumps') | ForEach-Object { $bi = Get-BugInfo (Get-Prop $_ 'Code'); [ordered]@{ T = (Get-Prop $_ 'T'); Name = (Get-Prop $_ 'Name'); C = (Get-Prop $_ 'Code'); N = $(if (Get-Prop $_ 'Code') { $bi.N } else { '' }); H = (Get-BugParamHint (Format-BugCode (Get-Prop $_ 'Code')) @(Get-Arr (Get-Prop $_ 'Params'))); KB = "$(Get-Prop $_ 'SizeKB') KB" } })
     $dimmRows = @(Get-Arr (Get-Prop $Data 'Dimms') | ForEach-Object { [ordered]@{ Slot = (Get-Prop $_ 'Slot'); Sz = "$(Get-Prop $_ 'SizeGB') GB"; Ddr = (Get-Prop $_ 'DDR'); Sp = "$(Get-Prop $_ 'ConfiguredMHz') / $(Get-Prop $_ 'RatedMHz')"; Mk = (Get-Prop $_ 'Maker'); Pt = (Get-Prop $_ 'Part') } })
     $isAdmR = (Get-Prop $m 'IsAdmin') -ne $false
-    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Sm = (Format-AtaSmartCell $_ $isAdmR); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne (Get-Prop $_ 'TempC')) { "$(Get-Prop $_ 'TempC') °C" }); We = $(if ($null -ne (Get-Prop $_ 'WearPct')) { "$(Get-Prop $_ 'WearPct') %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-Prop $_ 'PowerOnHours') } })
+    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Sm = (Format-DiskSmartCell $_ $isAdmR); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne ($tcv = Get-DiskTempC $_)) { "$tcv °C" }); We = $(if ($null -ne ($wev = Get-DiskWear $_)) { "$wev %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne ($wcv = (Get-NvmeInfo $_).WarnC)) { "$wcv °C" } elseif ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-DiskPowerOnHours $_) } })
     $memD = @(Get-Arr (Get-Prop $Data 'MemDiag'))
     $summary = Get-SummaryText $Data $Dx
     $c = $Dx.Counts
@@ -2628,6 +2844,7 @@ $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','
 $(if (@($diskRows | Where-Object { $_.Sm }).Count) { ConvertTo-HtmlTable $diskRows @('Name','St','Sm','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','SMART','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') } else { ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') })
 $(if (@($diskRows | Where-Object { $_.Tx }).Count) { '<p class="sub">' + (HtmlEnc '최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).') + '</p>' })
 $(Get-AtaSmartHtml $Data)
+$(Get-NvmeHtml $Data)
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
 $(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
 $(if (@(Get-Arr (Get-Prop $Data 'NvLogs')).Count) { '<details class="sec"><summary>GPU 상시 기록 (nvidia-smi)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'NvLogs')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = (Get-NvLogEndText $_); G = $(if ($null -ne (Get-Prop $_ 'MaxTempC')) { "$(Get-Prop $_ 'MaxTempC') °C" } else { '-' }); P = $(if ($null -ne (Get-Prop $_ 'MaxPowerW')) { "$(Get-Prop $_ 'MaxPowerW') W" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','P','V') @('파일','시작','길이','끝','GPU 최고','최고 전력','판정')) + "<p class='sub'>$(HtmlEnc '기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.')</p></div></details>" })
@@ -2895,7 +3112,7 @@ function Get-StageAt($Plan, [double]$Elapsed) {
 }
 
 # 별도 실행 공간(백그라운드 수집·블랙박스)에 넘겨야 하는 설정값 — 새 전역 설정을 만들면 여기에 추가
-$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs', 'NvLogFieldSets')   # 별도 실행 공간에서 쓰는 설정 (GPU 상시 기록 이어서 하기 포함)
+$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'NvmeSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs', 'NvLogFieldSets')   # 별도 실행 공간에서 쓰는 설정 (GPU 상시 기록 이어서 하기 포함)
 function New-PCRunspace {
     # 이 스크립트의 함수·설정을 그대로 가진 별도 실행 공간
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -5091,6 +5308,41 @@ $script:EnPairs = @(
     @('탐색 오류율', 'Seek Error Rate'), @('(09) 사용 시간', '(09) Power-On Hours'), @('스핀 재시도 횟수', 'Spin Retry Count'), @('(0C) 사용 횟수', '(0C) Power Cycle Count'),
     @('회복 불가능 오류 횟수', 'Reported Uncorrectable Errors'), @('명령 시간 초과', 'Command Timeout'), @('헬륨 잔량', 'Current Helium Level'), @('공기 흐름 온도', 'Airflow Temperature'), @('재할당된 이벤트 수', 'Reallocation Event Count'),
     @('보류 중인 섹터 수', 'Current Pending Sector Count'), @('회복 불가능 섹터 수', 'Uncorrectable Sector Count'), @('울트라 DMA CRC 오류 횟수', 'UltraDMA CRC Error Count'), @('제조사 고유 항목', 'Vendor Specific'),
+    # ---- NVMe 건강 로그 (CrystalDiskInfo 기준)
+    @('RE:NVMe 가 스스로 위험 경고 \((.+?)\): ', 'NVMe drive raised a critical warning ($1): '),
+    @('RE:NVMe 위험 경고: ', 'NVMe critical warning: '),
+    @('RE:드라이브가 보낸 위험 경고입니다 \(CrystalDiskInfo 판정 나쁨 · 예비 공간 (\d+)% · 교체 기준 (\d+)% · 수명 사용률 (\d+)%\)\. ', 'The drive itself raised a critical warning (CrystalDiskInfo: Bad · available spare $1% · threshold $2% · percentage used $3%). '),
+    @('즉시 백업하고 SSD 교체를 준비하세요.', 'Back up now and prepare to replace the SSD.'),
+    @('RE:NVMe 예비 공간이 교체 기준에 닿음 \((.+?)\): (\d+)%', 'NVMe available spare reached its threshold ($1): $2%'),
+    @('RE:NVMe 예비 공간 기준 도달: ', 'NVMe spare at threshold: '),
+    @('불량 블록을 대신할 예비 공간이 드라이브가 정한 기준까지 줄었습니다 (CrystalDiskInfo 판정 주의). 중요한 자료를 백업하고 교체를 준비하세요.', 'The spare space that replaces bad blocks has dropped to the threshold the drive set (CrystalDiskInfo: Warning). Back up important data and prepare a replacement.'),
+    @('RE:NVMe 온도 경고 상태 \((.+?)\)', 'NVMe temperature warning active ($1)'),
+    @('드라이브가 지금 온도 기준을 벗어났다고 알립니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (온도가 내려가면 경고가 풀림).', 'The drive reports that it is outside its temperature limits right now. Check the NVMe heatsink and case airflow (the warning clears when it cools down).'),
+    @('NVMe 온도 경고', 'NVMe temperature warning'),
+    @('RE:NVMe 미디어 오류가 늘어나는 중 \((.+?)\)', 'NVMe media errors are increasing ($1)'),
+    @('RE:NVMe 미디어 오류 증가: ', 'NVMe media errors increasing: '),
+    @('RE:미디어 오류 \[(\d+)->(\d+)\]', 'media errors [$1->$2]'),
+    @('SSD 가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요.', 'The SSD keeps getting worse — back up now and replace it.'),
+    @('RE:NVMe 미디어 오류 기록 \((.+?)\): (\d+) 회', 'NVMe media errors recorded ($1): $2'),
+    @('RE:NVMe 미디어 오류: ', 'NVMe media errors: '),
+    @('드라이브가 복구하지 못한 데이터 무결성 오류를 기록했습니다. 중요한 자료를 백업하고, 다음 검사에서 늘었는지 확인하세요.', 'The drive recorded data integrity errors it could not recover. Back up important data and check at the next scan whether the count went up.'),
+    @('RE:NVMe 가 지난 검사 뒤 고온으로 동작함 \((.+?)\): 경고 온도 이상 (\d+) 분 · 위험 온도 이상 (\d+) 분', 'NVMe ran hot since the last scan ($1): $2 min above warning · $3 min above critical temperature'),
+    @('NVMe 고온 동작 (지난 검사 뒤)', 'NVMe ran hot (since the last scan)'),
+    @('드라이브가 스스로 기록한 시간입니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (뜨거우면 속도가 떨어지고 수명이 줄어듦).', 'The drive recorded this time itself. Check the NVMe heatsink and case airflow (heat slows the drive and shortens its life).'),
+    @('RE:NVMe 고온 동작 기록 \((.+?)\): 경고 온도 이상 (\d+) 분 · 위험 온도 이상 (\d+) 분', 'NVMe high-temperature time on record ($1): $2 min above warning · $3 min above critical temperature'),
+    @('드라이브가 지금까지 쌓아 온 시간입니다 (언제였는지는 알 수 없음). 다음 검사에서 늘었으면 냉각을 확인하세요.', 'This is the total the drive has accumulated so far (when it happened is unknown). If it grows by the next scan, check the cooling.'),
+    @('RE:NVMe 건강 정보: ', 'NVMe health information: '),
+    @('RE: · 누적 쓰기 ([\d\.]+) TB', ' · $1 TB written'),
+    @('RE:\(수명 (\d+)%\)', '($1% life left)'),
+    @('RE:\(예비 공간 (\d+)% · 교체 기준 (\d+)%\)', '(available spare $1% · threshold $2%)'),
+    @('알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)', 'Unknown (the driver does not provide NVMe health data)'),
+    @('판정 기준: CrystalDiskInfo (위험 경고가 있거나 예비 공간이 교체 기준보다 적으면 나쁨, 예비 공간이 기준과 같거나 남은 수명이 10% 이하이면 주의). 1 TB = 10^12 바이트.', 'Judged by CrystalDiskInfo rules (Bad with a critical warning or available spare below its threshold; Warning when the spare equals the threshold or 10% or less life is left). 1 TB = 10^12 bytes.'),
+    @('예비 공간 부족', 'spare low'), @('온도 이상', 'temperature'), @('신뢰성 저하', 'reliability degraded'), @('읽기 전용 전환', 'read-only'), @('백업 장치 고장', 'backup device failed'), @('영구 메모리 읽기 전용', 'persistent memory read-only'),
+    @('RE:기타 경고 0x', 'other warning 0x'),
+    @('위험 경고', 'Critical warning'), @('정상 (0x00)', 'OK (0x00)'), @('현재 온도', 'Temperature'), @('경고·위험 온도 기준 (드라이브)', 'Warning / critical temperature (drive)'),
+    @('예비 공간 (교체 기준)', 'Available spare (threshold)'), @('수명 사용률 (남은 수명)', 'Percentage used (life left)'), @('읽은 양', 'Data read'), @('쓴 양', 'Data written'),
+    @('전원 켠 횟수', 'Power cycles'), @('전원 켜진 시간', 'Power-on hours'), @('비정상 종료 (전원 끊김)', 'Unsafe shutdowns (power lost)'), @('미디어·무결성 오류', 'Media and data integrity errors'), @('오류 기록 수', 'Error log entries'),
+    @('경고 온도 이상 동작', 'Time above warning temperature'), @('위험 온도 이상 동작', 'Time above critical temperature'),
     @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
     @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
     @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),

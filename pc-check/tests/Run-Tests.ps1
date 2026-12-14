@@ -306,9 +306,19 @@ It '문서: README 자주 묻는 질문 (외부 전송·100점인데 꺼짐·관
     Assert ($readme -match '## 자주 묻는 질문') '섹션'
     foreach ($k in '인터넷으로 내 정보가 나가나요', '100점인데', '관리자 권한', '경고를 띄워요', '보내려면', '효과를 확인') { Assert ($readme -match [regex]::Escape($k)) "질문: $k" }
 }
-It '문서: 판매 준비 체크리스트가 최신 기능(-HideName·shop.txt·Silent·블랙박스 실기 확인)을 다룸' {
+It '문서: 판매 준비 체크리스트가 최신 기능(-HideName·shop.txt·Silent·블랙박스, 2.12.0 디스크 SMART·NVMe·VRAM 실기 확인)을 다룸' {
     $c = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot '..\판매-준비-체크리스트.md')
     foreach ($k in '-HideName', 'shop.txt', '-Mode Silent', '블랙박스', '코드 서명') { Assert ($c -match [regex]::Escape($k)) "항목: $k" }
+    foreach ($k in 'SMART 칸·속성 표가 CrystalDiskInfo 와 같은 판정', 'NVMe 건강 표', "표준 5분 판정('PASSed')", "'도구 중간 종료'") { Assert ($c.Contains($k)) "실기 확인: $k" }
+}
+It '문서: 비교 개선 목록에 2.12.0 의 2차 비교 조사 10가지가 회차와 함께 완료로 표시됨' {
+    $c = [IO.File]::ReadAllText((Join-Path $root '비교-개선목록.md'))
+    $sec = [regex]::Match($c, '(?s)## 2차 비교 조사.*').Value
+    Assert-Eq @([regex]::Matches($sec, '(?m)^- \[x\] \d+\. ')).Count 10 '10가지 완료'
+    Assert (-not ($sec -match '(?m)^- \[ \]')) '남은 항목 없음'
+    foreach ($n in 162..171) { Assert ($sec.Contains("($($n)회)")) "$($n)회" }
+    $cl = [IO.File]::ReadAllText((Join-Path $root 'CHANGELOG.md'))
+    foreach ($n in 162..171) { Assert ($cl -match "(?m)^- $($n)회: ") "변경 이력에도 $($n)회" }
 }
 It '문서: 여러 PC 무인 검사 배치 예시 (-ExitCode, 큰 종료 코드부터 확인)' {
     $readme = [IO.File]::ReadAllText((Join-Path $root 'README.md'))

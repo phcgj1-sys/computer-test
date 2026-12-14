@@ -31,7 +31,7 @@ param(
 )
 
 $script:AppName    = 'PC 원클릭 진단'
-$script:AppVersion = '2.11.1'
+$script:AppVersion = '2.12.0'
 $script:IsWin      = ($env:OS -eq 'Windows_NT')
 
 # =====================================================================
@@ -245,17 +245,377 @@ function New-EmptyData {
         Shutdowns = @(); Unexpected = @(); CleanShutdowns = @(); Boots = @(); BugChecks = @(); Dumps = @()
         GpuEvents = @(); Whea = @(); DiskEvents = @(); Disks = @(); MemDiag = @()
         DriverInstalls = @(); AppCrashes = @(); OcTools = @(); Thermal = @(); GpuSensors = @(); Blackbox = @(); NvLogs = @()
+        LogCoverage = $null   # 실제로 남아 있는 Windows 기록 기간 (System·Application 가장 오래된 기록·크기·지워진 시각)
+        Encryption = $null    # 시스템 드라이브 BitLocker 상태 (BIOS·메인보드 작업 전 복구 키 안내용)
+        Devices = @()         # 장치 관리자 문제 장치(코드 43·28 등)와 그래픽(디스플레이) 장치 — 이름·종류·코드·버스·제조사/제품 번호만
 
         Errors = @()
     }
 }
 
-function Get-EventsSafe([string]$Log, $Ids, [string]$Provider, [datetime]$Since, [int]$Max = 500) {
-    $f = @{ LogName = $Log; StartTime = $Since }
-    if ($Ids) { $f.Id = $Ids }
-    if ($Provider) { $f.ProviderName = $Provider }
-    try { return @(Get-WinEvent -FilterHashtable $f -MaxEvents $Max -ErrorAction Stop) }
-    catch { return @() }   # 기록이 없으면 예외가 나므로 빈 배열
+# ---- 장치 관리자 문제 장치 (Win32_PnPEntity 의 ConfigManagerErrorCode = 장치 관리자의 노란 느낌표)
+function Get-PnpIdInfo([string]$PnpId) {
+    # 장치 경로에서 버스와 제조사·제품 번호(VEN_·DEV_ 또는 VID_·PID_)만 꺼냄. 뒤쪽 인스턴스 경로에는 일련번호가 들어갈 수 있어 버림 (순수 함수)
+    $bus = ''; $ids = ''
+    if ($PnpId) {
+        $parts = $PnpId.Split([char]'\')
+        $bus = $parts[0].Trim().ToUpperInvariant()
+        if ($parts.Count -ge 2) {
+            $m = [regex]::Match($parts[1], '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4}|VID_[0-9A-F]{4}&PID_[0-9A-F]{4})')
+            if ($m.Success) { $ids = $m.Value.ToUpperInvariant() }
+        }
+    }
+    return [ordered]@{ Bus = $bus; Ids = $ids }
+}
+function Get-GpuVendorById([string]$Ids) {
+    # 그래픽카드 제조사 PCI 번호: 10DE NVIDIA · 1002 AMD · 8086 Intel (그 밖은 '' — 가상 머신 화면·서버 관리 칩 등)
+    if ($Ids -match '^VEN_10DE&') { return 'NVIDIA' }
+    if ($Ids -match '^VEN_1002&') { return 'AMD' }
+    if ($Ids -match '^VEN_8086&') { return 'Intel' }
+    return ''
+}
+function Get-DeviceClassName([string]$PnpClass, [string]$ClassGuid) {
+    # 장치 종류 (PNPClass 가 비어 있는 오래된 드라이버는 ClassGuid 로)
+    if ($PnpClass) { return $PnpClass }
+    switch ($ClassGuid.ToLowerInvariant()) {
+        '{4d36e968-e325-11ce-bfc1-08002be10318}' { return 'Display' }
+        '{4d36e972-e325-11ce-bfc1-08002be10318}' { return 'Net' }
+        '{4d36e97b-e325-11ce-bfc1-08002be10318}' { return 'SCSIAdapter' }
+        '{4d36e96a-e325-11ce-bfc1-08002be10318}' { return 'HDC' }
+        '{4d36e967-e325-11ce-bfc1-08002be10318}' { return 'DiskDrive' }
+        '{36fc9e60-c465-11cf-8056-444553540000}' { return 'USB' }
+        '{4d36e96c-e325-11ce-bfc1-08002be10318}' { return 'MEDIA' }
+        '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}' { return 'Bluetooth' }
+        '{ca3e7ab9-b4c3-4ae6-8251-579ef933890f}' { return 'Camera' }
+        '{6bdd1fc6-810f-11d0-bec7-08002be2092f}' { return 'Image' }
+        '{c166523c-fe0c-4a94-a586-f1a80cfbbf3e}' { return 'AudioEndpoint' }
+        '{eec5ad98-8080-425f-922a-dabf3de3f69a}' { return 'WPD' }
+    }
+    return ''
+}
+function ConvertTo-DeviceRecord($Name, [string]$PnpClass, [string]$ClassGuid, $Code, $Present, [string]$Service, [string]$PnpId) {
+    # Win32_PnPEntity 한 줄 → 저장용 기록 (순수 함수). 블루투스로 연결된 기기·소리 입출력(블루투스 이어폰 이름이 붙음)·휴대 장치(휴대폰)
+    # 이름에는 사람 이름이 들어갈 수 있어 일반 이름으로
+    $ii = Get-PnpIdInfo $PnpId
+    $cls = Get-DeviceClassName $PnpClass $ClassGuid
+    $nm = ([string]$Name).Trim()
+    if ($ii.Bus -match '^BTH') { $nm = '블루투스 연결 장치' }
+    elseif ($cls -eq 'AudioEndpoint' -or $PnpId -match '^SWD\\MMDEVAPI\\') { $nm = '소리 입출력 장치' }
+    elseif ($cls -eq 'WPD' -or $ii.Bus -eq 'WPDBUSENUM') { $nm = '휴대 장치(휴대폰·카메라 등)' }
+    if (-not $nm) { $nm = $(if ($ii.Ids) { "$($ii.Bus) $($ii.Ids)" } else { '(이름 없음)' }) }
+    if ($nm.Length -gt 120) { $nm = $nm.Substring(0, 120) }
+    $c = Get-Num $Code
+    return [ordered]@{ Name = $nm; Class = $cls; Code = $(if ($null -ne $c -and $c -ge 0 -and $c -le 100000) { [int]$c } else { 0 })
+        Present = $(if ($Present -is [bool]) { $Present } else { $null }); Service = $Service; Bus = $ii.Bus; Ids = $ii.Ids }
+}
+function Get-DeviceCode($Dev) {
+    # 기록의 오류 코드 (숫자가 아니거나 범위를 벗어나면 0)
+    $c = Get-Num (Get-Prop $Dev 'Code')
+    if ($null -eq $c -or $c -lt 0 -or $c -gt 100000) { return 0 }
+    return [int]$c
+}
+function Test-BasicDisplayGpu($Dev) {
+    # 제조사 드라이버 없이 Microsoft 기본 디스플레이 드라이버(BasicDisplay)로 동작하는 실제 그래픽카드 (PCI NVIDIA·AMD·Intel)
+    return ([string](Get-Prop $Dev 'Service') -eq 'BasicDisplay' -and [string](Get-Prop $Dev 'Bus') -eq 'PCI' -and [bool](Get-GpuVendorById ([string](Get-Prop $Dev 'Ids'))))
+}
+function Get-CmProblemText($Code) {
+    # 장치 관리자 오류 코드의 뜻 (Microsoft 문서 '장치 관리자의 오류 코드' 기준, 짧게)
+    $c = Get-Num $Code
+    if ($null -eq $c -or $c -lt 0 -or $c -gt 100000) { return '' }
+    switch ([int]$c) {
+        1 { return '설정이 잘못됨' }
+        3 { return '드라이버 손상 또는 메모리 부족' }
+        10 { return '장치를 시작할 수 없음' }
+        12 { return '쓸 수 있는 자원이 부족함' }
+        14 { return '다시 시작해야 작동함' }
+        18 { return '드라이버를 다시 설치해야 함' }
+        19 { return '레지스트리 설정이 손상됨' }
+        21 { return 'Windows 가 장치를 제거하는 중' }
+        22 { return '사용 안 함으로 설정됨' }
+        24 { return '장치가 없거나 드라이버가 일부만 설치됨' }
+        28 { return '드라이버가 설치되지 않음' }
+        29 { return '펌웨어(BIOS)가 자원을 주지 않아 꺼짐' }
+        31 { return '드라이버를 불러오지 못함' }
+        32 { return '드라이버(서비스)가 꺼져 있음' }
+        37 { return '드라이버 초기화 실패' }
+        38 { return '이전 드라이버가 아직 메모리에 있음 (다시 시작 필요)' }
+        39 { return '드라이버가 손상되었거나 없음' }
+        40 { return '드라이버 서비스 정보가 잘못됨' }
+        41 { return '드라이버는 불러왔지만 장치를 찾지 못함' }
+        43 { return '장치가 문제를 보고해 Windows 가 중지함' }
+        44 { return '프로그램·서비스가 장치를 끔' }
+        45 { return '연결되어 있지 않음' }
+        47 { return '안전 제거 준비 상태 (다시 연결 필요)' }
+        48 { return '문제가 알려진 드라이버라 차단됨' }
+        49 { return '레지스트리(시스템 하이브) 크기 초과' }
+        52 { return '드라이버 디지털 서명을 확인할 수 없음' }
+    }
+    return "오류 코드 $([int]$c)"
+}
+function Get-DeviceClassText([string]$Class) {
+    # 장치 종류를 쉬운 말로 (보고서 표·발견 사항)
+    switch ($Class) {
+        'Display' { return '그래픽' }
+        'Net' { return '네트워크' }
+        'Bluetooth' { return '블루투스' }
+        'MEDIA' { return '소리·영상' }
+        'AudioEndpoint' { return '소리 입출력' }
+        'Camera' { return '카메라' }
+        'Image' { return '카메라·스캐너' }
+        'SCSIAdapter' { return '저장장치 컨트롤러' }
+        'HDC' { return '저장장치 컨트롤러' }
+        'DiskDrive' { return '디스크' }
+        'System' { return '시스템 장치' }
+        'HIDClass' { return '입력 장치' }
+        'Keyboard' { return '키보드' }
+        'Mouse' { return '마우스' }
+        'Monitor' { return '모니터' }
+        'SecurityDevices' { return '보안 장치(TPM)' }
+        'Printer' { return '프린터' }
+        'WPD' { return '휴대 장치' }
+    }
+    if ($Class) { return $Class }
+    return '알 수 없음'
+}
+function Test-DeviceRecord($Dev) {
+    # 판정·표에 쓸 수 있는 장치 기록인지 (손으로 고친 JSON 의 문자·숫자 칸은 건너뜀)
+    return ($null -ne $Dev -and -not ($Dev -is [string]) -and -not ($Dev -is [ValueType]))
+}
+function Test-IntegratedGpuId([string]$Ids) {
+    # CPU·칩셋에 붙은 내장 그래픽(빼서 바꿀 수 없음)인지 장치 번호로 (순수 함수)
+    # Intel: 외장 Arc(DG1 4905~4908·Alchemist 56xx·Battlemage E2xx)가 아니면 내장. AMD: APU 내장 그래픽 번호대(1xxx·96xx~99xx). NVIDIA 등은 외장
+    $m = [regex]::Match([string]$Ids, '^VEN_(8086|1002)&DEV_([0-9A-F]{4})$')
+    if (-not $m.Success) { return $false }
+    $dev = $m.Groups[2].Value
+    if ($m.Groups[1].Value -eq '8086') { return -not ($dev -match '^(56|E2)' -or $dev -match '^490[5-8]$') }
+    return ($dev -match '^(1|9[6-9])')
+}
+function Get-DeviceProblemFindings($Devices, [bool]$IsVM, [bool]$GpuEvidence, [bool]$CrashEvidence, [bool]$IsLaptop) {
+    # 장치 관리자 문제 장치 → 발견 사항과 원인 점수 (순수 함수)
+    # 연결 안 된 장치(45)·소프트웨어 장치(ROOT)·가상 머신 장치는 빼고, 가상 머신에서 실행했으면 모두 참고(감점·원인 점수 없음)로
+    $fs = New-Object System.Collections.ArrayList; $pts = New-Object System.Collections.ArrayList
+    $nodrv = New-Object System.Collections.ArrayList; $periph = New-Object System.Collections.ArrayList; $other = New-Object System.Collections.ArrayList
+    $f = { param($lv, $cat, $t, $dt, $pen) [void]$fs.Add([ordered]@{ Level = $lv; Category = $cat; Title = $t; Detail = $dt; Penalty = $pen }) }
+    $p = { param($cs, $n, $r) [void]$pts.Add([ordered]@{ Cause = $cs; Pts = $n; Reason = $r }) }
+    foreach ($d in @(Get-Arr $Devices)) {
+        if (-not (Test-DeviceRecord $d) -or (Get-Prop $d 'Present') -eq $false) { continue }
+        $code = Get-DeviceCode $d
+        $bus = [string](Get-Prop $d 'Bus'); $ids = [string](Get-Prop $d 'Ids'); $cls = [string](Get-Prop $d 'Class')
+        if ($code -eq 45 -or $bus -in 'ROOT', 'VMBUS', 'HTREE' -or $ids -match '^(VEN_(1414|15AD|1234|80EE|1AF4|1B36)|VID_(0E0F|0627|80EE))&') { continue }
+        $where = " (장치: $(Get-Prop $d 'Name'))"
+        if ($code -eq 0) {
+            if ($cls -eq 'Display' -and (Test-BasicDisplayGpu $d)) {
+                & $f 'warn' 'GPU_DRIVER' '그래픽카드가 기본 디스플레이 드라이버로 동작 중 (제조사 드라이버 없음)' "그래픽카드 제조사(NVIDIA·AMD·Intel) 사이트에서 드라이버를 설치하세요. 설치해도 다시 기본 드라이버로 돌아가면 드라이버 충돌이나 그래픽카드 고장을 의심하세요. (장치: $(Get-GpuVendorById $ids) GPU [$ids])" 8
+                if ($GpuEvidence -or $CrashEvidence) { & $p 'GPU_DRIVER' 10 '제조사 그래픽 드라이버 없음 (기본 디스플레이 드라이버)' }
+            }
+            continue
+        }
+        if ($code -in 18, 28) { [void]$nodrv.Add($d); continue }
+        $mean = Get-CmProblemText $code
+        if ($cls -eq 'Display') {
+            if ($code -eq 43 -and $bus -eq 'PCI') {
+                $lv43 = $(if ($GpuEvidence) { 'bad' } else { 'warn' }); $pen43 = $(if ($GpuEvidence) { 25 } else { 15 })
+                if (Test-IntegratedGpuId $ids) {
+                    # 내장 그래픽: 빼서 다른 슬롯·PC 에 꽂아 볼 수 없고 코드 43 은 대개 드라이버·BIOS 문제 → 그래픽 드라이버 원인만
+                    & $p 'GPU_DRIVER' 15 '내장 그래픽 코드 43 (Windows 가 중지함)'
+                    & $f $lv43 'GPU_DRIVER' '내장 그래픽이 Windows 에 의해 중지됨 (코드 43)' "그래픽 드라이버를 완전히 지우고(DDU 등) PC(노트북)·메인보드 제조사나 Intel·AMD 사이트의 그래픽 드라이버를 다시 설치하고, BIOS 업데이트도 확인하세요.$where" $pen43
+                } else {
+                    & $p 'GPU_HW' 15 '그래픽카드 코드 43 (Windows 가 중지함)'; & $p 'GPU_DRIVER' 15 '그래픽카드 코드 43 (Windows 가 중지함)'
+                    # 노트북 그래픽 칩은 납땜되어 있어 다른 슬롯·PC 에서 확인할 수 없음 → 제조사 서비스센터
+                    $adv = $(if ($IsLaptop) { '그래픽 드라이버를 완전히 지우고(DDU 등) 노트북 제조사 사이트의 그래픽 드라이버를 다시 설치하세요. 깨끗하게 설치한 드라이버로도 코드 43 이면 그래픽 칩 고장일 때가 많으니 제조사 서비스센터에서 점검받으세요.' }
+                        else { '그래픽 드라이버를 완전히 지우고(DDU 등) 다시 설치하세요. 계속되면 다른 슬롯이나 다른 PC 에서 확인하세요 — 깨끗하게 설치한 드라이버로도 코드 43 이면 하드웨어 고장일 때가 많습니다.' })
+                    & $f $lv43 'GPU_HW' '그래픽카드가 Windows 에 의해 중지됨 (코드 43)' "$adv$where" $pen43
+                }
+            } elseif ($code -in 10, 31, 39, 43, 48, 52) {
+                & $p 'GPU_DRIVER' 10 "그래픽 드라이버 문제 (코드 $code)"
+                & $f 'warn' 'GPU_DRIVER' "그래픽 드라이버 문제 (코드 $code)" "$mean. 그래픽 드라이버를 완전히 지우고 그래픽카드 제조사의 최신 드라이버를 다시 설치하세요.$where" 8
+            } elseif ($code -eq 22) {
+                & $f 'info' 'GPU_DRIVER' '그래픽 장치가 사용 안 함으로 설정됨 (코드 22)' "일부러 끈 것이 아니면 장치 관리자에서 이 장치를 '디바이스 사용'으로 바꾸세요.$where" 0
+            } elseif ($code -eq 12) {
+                & $f 'warn' 'GPU_HW' '그래픽카드가 자원 부족으로 작동하지 않음 (코드 12)' "BIOS 에서 Above 4G decoding(4G 이상 디코딩)을 켜거나 다른 슬롯에 꽂아 보세요. 그래픽카드를 여러 장 쓸 때 자주 생깁니다.$where" 5
+            } else { [void]$other.Add($d) }
+            continue
+        }
+        if ($cls -in 'SCSIAdapter', 'HDC', 'DiskDrive' -and $code -in 10, 43) {
+            # USB 메모리·외장 케이스(UAS)·SD 카드는 PC 디스크 고장이 아님 (디스크 원인 점수 없이 주변 장치로 — 외장 디스크 상태·이벤트와 같은 기준)
+            if ($bus -in 'USB', 'USBSTOR', 'SD', 'SDBUS' -or [string](Get-Prop $d 'Service') -in 'UASPStor', 'USBSTOR') { [void]$periph.Add($d); continue }
+            & $p 'DISK' 10 "저장장치가 작동하지 않음 (코드 $code)"
+            & $f 'warn' 'DISK' "저장장치가 작동하지 않음 (코드 $code)" "$mean. 자료를 먼저 백업하고, 메인보드 칩셋·저장장치(Intel RST·NVMe) 드라이버를 다시 설치한 뒤 디스크 연결(SATA 케이블·M.2 슬롯)을 확인하세요.$where" 10
+            continue
+        }
+        if ($cls -in 'Net', 'Bluetooth', 'MEDIA', 'Camera', 'Image', 'USB' -and $code -in 10, 31, 39, 43, 52 -and $bus -notin 'SWD', 'SW', 'UMB') { [void]$periph.Add($d); continue }
+        [void]$other.Add($d)
+    }
+    $lst = {
+        param($xs, [bool]$withMean)
+        $t = @($xs | Select-Object -First 5 | ForEach-Object { $c = Get-DeviceCode $_; "$(Get-Prop $_ 'Name') ($(Get-DeviceClassText ([string](Get-Prop $_ 'Class'))) · 코드 $c$(if ($withMean) { ": $(Get-CmProblemText $c)" }))" }) -join ', '
+        if ($xs.Count -gt 5) { $t += " 외 $($xs.Count - 5) 개" }
+        $t
+    }
+    if ($periph.Count) {
+        & $f 'warn' 'DRIVER' "작동하지 않는 장치 $($periph.Count) 개" "$(& $lst $periph $true) — 장치 드라이버를 다시 설치하세요. USB 장치는 다른 포트·케이블로 연결해 보세요 (코드 43 USB 장치는 장치·케이블 불량이나 전원 부족일 때가 많음)." ([math]::Min(6, 3 * $periph.Count))
+    }
+    if ($nodrv.Count) {
+        & $f 'info' 'DRIVER' "드라이버가 설치되지 않은 장치 $($nodrv.Count) 개" "$(& $lst $nodrv $false) — 메인보드(노트북) 제조사 사이트에서 칩셋·관리 엔진(MEI) 등 드라이버를 설치하세요." 0
+    }
+    if ($other.Count) {
+        & $f 'info' 'DRIVER' "그 밖의 문제 장치 $($other.Count) 개" "$(& $lst $other $true) — 보고서의 '장치 관리자 문제 장치' 표를 참고하세요." 0
+    }
+    if ($IsVM) { foreach ($x in $fs) { $x.Level = 'info'; $x.Penalty = 0 }; $pts.Clear() }
+    return [pscustomobject]@{ Findings = @($fs); Points = @($pts) }
+}
+function Get-DeviceProblemRows($Devices) {
+    # 보고서 표: 장치 관리자에서 문제 표시가 있는 장치 + 기본 디스플레이 드라이버로 동작하는 그래픽카드 (연결 안 된 장치 제외)
+    return @(foreach ($d in @(Get-Arr $Devices)) {
+        if (-not (Test-DeviceRecord $d) -or (Get-Prop $d 'Present') -eq $false) { continue }
+        $code = Get-DeviceCode $d
+        $basic = ($code -eq 0 -and (Test-BasicDisplayGpu $d))
+        if (($code -in 0, 45) -and -not $basic) { continue }
+        $ids = [string](Get-Prop $d 'Ids')
+        [ordered]@{ N = $(if ($basic) { "$(Get-GpuVendorById $ids) GPU [$ids]" } else { [string](Get-Prop $d 'Name') }); C = (Get-DeviceClassText ([string](Get-Prop $d 'Class')))
+            K = $(if ($basic) { '-' } else { "$code" }); M = $(if ($basic) { '제조사 드라이버 없음 (Microsoft 기본 디스플레이 드라이버)' } else { Get-CmProblemText $code }) }
+    })
+}
+function Get-VideoControllerKind([string]$Name, [string]$InfFilename, [string]$PnpId) {
+    # 그래픽카드 목록에 넣을지 (순수 함수): 'normal' · 'basic'(제조사 드라이버 없이 기본 디스플레이 드라이버로 동작하는 PCI NVIDIA·AMD·Intel 그래픽카드) · 'skip'(가상·원격 화면, 디스플레이 장치 없음)
+    # 한국어 Windows 는 이름이 'Microsoft 기본 디스플레이 어댑터'·'Microsoft 원격 디스플레이 어댑터' 라서 드라이버 파일(display.inf)로도 확인
+    if ($InfFilename -eq 'display.inf' -or $Name -match 'Microsoft Basic Display|Microsoft 기본 디스플레이') {
+        $ii = Get-PnpIdInfo $PnpId
+        if ($ii.Bus -eq 'PCI' -and (Get-GpuVendorById $ii.Ids)) { return 'basic' }
+        return 'skip'
+    }
+    if ($Name -match 'Microsoft Basic|Remote Display|Virtual|Parsec|Meta Virtual|원격 디스플레이') { return 'skip' }
+    return 'normal'
+}
+function Get-GpuLabel($Gpu) {
+    # 그래픽카드 표시 이름: 제조사 드라이버 없이 기본 디스플레이 드라이버로 동작 중이면 뒤에 '(기본 드라이버)'
+    $n = [string](Get-Prop $Gpu 'Name')
+    if ((Get-Prop $Gpu 'Basic') -eq $true) { return "$n (기본 드라이버)" }
+    return $n
+}
+
+function ConvertTo-EncryptionInfo([string]$Source, $ProtectionStatus, $ConversionStatus, $RecoveryPassword, $ShellValue, [string]$Drive = 'C:') {
+    # BitLocker 상태 → on(보호 켜짐)·suspended(일시 중단)·off·unknown (순수 함수)
+    $prot = 'unknown'; $conv = $null
+    if ($Source -eq 'wmi') {
+        # Win32_EncryptableVolume: ProtectionStatus 0 꺼짐·1 켜짐·2 알 수 없음, ConversionStatus 0 해독됨·1 암호화됨·2 암호화 중·3 해독 중·4 암호화 일시 중지·5 해독 일시 중지
+        $ps = Get-Num $ProtectionStatus; $cs = Get-Num $ConversionStatus; if ($null -ne $cs) { $conv = [int]$cs }
+        if ($ps -eq 1) { $prot = 'on' }
+        elseif ($ps -eq 0) {
+            # 0 = 암호화 안 됨·암호화 진행 중·키가 풀려 있음 (Microsoft 문서). 다 암호화됐는데 보호가 꺼짐 = 일시 중단 (장치 암호화 '활성화 대기' 포함)
+            # 암호화 중(2)·암호화 일시 중지(4)는 TPM 보호기가 이미 걸려 있을 수 있어 켜짐으로 봄 (BIOS 작업 전 주의 쪽 — 탐색기 값 3 '암호화 중'과 같게)
+            $prot = $(if ($cs -eq 1) { 'suspended' } elseif ($cs -in 2, 4) { 'on' } else { 'off' })
+        }
+    } elseif ($Source -eq 'shell') {
+        # 탐색기 속성 System.Volume.BitLockerProtection (공식 문서가 없는 값 — 경고가 아닌 안내에만): 1 켜짐 · 3 암호화 중 · 6 켜짐(잠김) · 5 일시 중단 · 2 꺼짐
+        $sv = Get-Num $ShellValue
+        if ($sv -in 1, 3, 6) { $prot = 'on' } elseif ($sv -eq 5) { $prot = 'suspended' } elseif ($sv -eq 2) { $prot = 'off' }
+    }
+    $rp = $(if ($Source -eq 'wmi' -and $RecoveryPassword -is [bool]) { $RecoveryPassword } else { $null })
+    return [ordered]@{ Source = $Source; Drive = $Drive; Protection = $prot; Conversion = $conv; RecoveryPassword = $rp }
+}
+function Get-SystemEncryption {
+    # 시스템 드라이브 BitLocker 상태 (읽기 전용 — 복구 키 값은 읽지 않고, 숫자 암호 보호기는 개수만 셀 뿐 ID 는 저장·기록하지 않으며, 설정도 바꾸지 않음)
+    $drv = [string]$env:SystemDrive; if ($drv -notmatch '^[A-Za-z]:$') { $drv = 'C:' }
+    try {
+        $v = @(Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$drv'" -ErrorAction Stop) | Select-Object -First 1
+        if ($v) {
+            $rp = $null
+            try {
+                # 숫자 암호(48자리 복구 키) 보호기가 있는지만 셈 (KeyProtectorType 3)
+                $k = Invoke-CimMethod -InputObject $v -MethodName GetKeyProtectors -Arguments @{ KeyProtectorType = [uint32]3 } -ErrorAction Stop
+                if ($k.ReturnValue -eq 0) { $rp = (@($k.VolumeKeyProtectorID | Where-Object { $_ }).Count -gt 0) }
+            } catch {}
+            return (ConvertTo-EncryptionInfo 'wmi' $v.ProtectionStatus $v.ConversionStatus $rp -Drive $drv)
+        }
+    } catch {}
+    try {
+        # 관리자 권한이 없으면 WMI 를 못 읽음 → 탐색기 속성 (복구 키가 있는지는 모름)
+        $sh = New-Object -ComObject Shell.Application
+        $val = $sh.NameSpace("$drv\").Self.ExtendedProperty('System.Volume.BitLockerProtection')
+        if ($null -ne $val) { return (ConvertTo-EncryptionInfo 'shell' -ShellValue $val -Drive $drv) }
+    } catch {}
+    return (ConvertTo-EncryptionInfo '' -Drive $drv)
+}
+function Get-EncryptionCaution($Enc, $IsAdmin) {
+    # BIOS 업데이트·CMOS 초기화·메인보드 교체 안내가 나오는 프로그램이므로, BitLocker 가 켜져 있으면 복구 키부터 (안내만 — 감점·등급 영향 없음)
+    if ($null -eq $Enc -or $Enc -is [string]) { return $null }
+    $p = [string](Get-Prop $Enc 'Protection'); $rp = Get-Prop $Enc 'RecoveryPassword'; $src = [string](Get-Prop $Enc 'Source')
+    $drv = [string](Get-Prop $Enc 'Drive'); if ($drv -notmatch '^[A-Za-z]:$') { $drv = 'C:' }
+    $why = 'BIOS 업데이트·설정 초기화(CMOS)·메인보드나 CPU 교체 뒤에는 복구 키를 묻는 화면이 뜰 수 있고, 키가 없으면 데이터를 잃습니다.'
+    if ($p -eq 'on') {
+        if ($src -eq 'wmi' -and $rp -is [bool] -and -not $rp) {
+            return [ordered]@{ Level = 'warn'; Title = 'BitLocker 복구 키(숫자 암호) 없음 — BIOS 작업 전에 복구 키를 만들어 백업하세요'
+                Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다. $why 관리자 명령 프롬프트에서 'manage-bde -protectors -add $drv -RecoveryPassword' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 (이 프로그램은 설정을 바꾸지 않습니다)." }
+        }
+        return [ordered]@{ Level = 'info'; Title = 'BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요'
+            Detail = "시스템 드라이브가 BitLocker 로 암호화돼 있습니다. $why 복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.$(if ($rp -isnot [bool]) { if ($IsAdmin -eq $false) { ' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)' } else { ' (복구 키가 있는지는 확인하지 못함)' } })" }
+    }
+    if ($p -eq 'suspended') {
+        return [ordered]@{ Level = 'info'; Title = 'BitLocker 일시 중단 상태'
+            Detail = '드라이브는 암호화돼 있지만 보호가 잠시 꺼져 있어 지금은 BIOS 작업으로 복구 화면이 뜨지 않습니다. 보호가 다시 켜지면(재부팅·Microsoft 계정 로그인 뒤) 같은 주의가 필요하니 복구 키를 미리 확인해 두세요.' }
+    }
+    return $null
+}
+function Get-EncryptionBanner($Data) {
+    # 보고서 머리말('지금 할 일' 바로 아래)·'가장 의심되는 원인'(해결 순서에 BIOS·메인보드 작업이 나옴) 위와 상담용 요약의 한 줄
+    $e = Get-Prop $Data 'Encryption'; if ($null -eq $e -or $e -is [string]) { return '' }
+    if ([string](Get-Prop $e 'Protection') -ne 'on') { return '' }
+    $rp = Get-Prop $e 'RecoveryPassword'
+    if ([string](Get-Prop $e 'Source') -eq 'wmi' -and $rp -is [bool] -and -not $rp) { return 'BitLocker 켜짐 · 복구 키 없음: BIOS 업데이트·초기화·메인보드 교체 전에 복구 키를 만들어 백업하세요' }
+    return 'BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요'
+}
+function Get-EncryptionText($Enc, $IsAdmin) {
+    # 보고서 '시스템 정보'의 BitLocker 줄 (예전 JSON 은 줄 없음)
+    if ($null -eq $Enc -or $Enc -is [string]) { return '' }
+    $rp = Get-Prop $Enc 'RecoveryPassword'
+    switch ([string](Get-Prop $Enc 'Protection')) {
+        'on' {
+            $t = $(if ($rp -is [bool]) { if ($rp) { '켜짐 (복구 키 있음)' } else { '켜짐 (복구 키 없음)' } } elseif ($IsAdmin -eq $false) { '켜짐 (복구 키 확인은 관리자 권한 필요)' } else { '켜짐 (복구 키 확인 못 함)' })
+            if ((Get-Num (Get-Prop $Enc 'Conversion')) -in 2, 4) { $t += ' · 암호화 진행 중' }
+            return $t
+        }
+        'suspended' { return '일시 중단' }
+        'off' { return '꺼짐' }
+    }
+    if ($IsAdmin -eq $false) { return '알 수 없음 (관리자 권한 필요)' }
+    return '알 수 없음'
+}
+function Get-EventQueryStatus($ErrorRecord) {
+    # Get-WinEvent 실패 이유 (순수 함수): none 기록 없음(정상) · missing 로그·공급자 없음(정상, 예: AMD PC 의 nvlddmkm) · denied 권한 없음 · error 그 밖
+    if ($null -eq $ErrorRecord) { return 'ok' }
+    $id = [string]$ErrorRecord.FullyQualifiedErrorId; $ex = $ErrorRecord.Exception
+    if ($id -match 'NoMatchingEventsFound') { return 'none' }
+    if ($id -match 'NoMatchingLogs?Found|NoMatchingProviders?Found|LogNotFound|ProviderNotFound' -or ($ex -and $ex.GetType().Name -match 'EventLogNotFoundException')) { return 'missing' }
+    if ($ex -is [UnauthorizedAccessException] -or ($ex -and $ex.InnerException -is [UnauthorizedAccessException]) -or $id -match 'Unauthorized|AccessDenied') { return 'denied' }
+    return 'error'
+}
+function New-EventXPath([string]$Provider, [datetime]$Since, [int[]]$NotIds) {
+    # Get-WinEvent -FilterXPath 질의 (공급자·기간 + 뺄 이벤트 ID) — 해시 필터로는 'ID 가 아닌 것'을 고를 수 없음
+    $c = @()
+    if ($Provider) { $c += "Provider[@Name='$Provider']" }
+    foreach ($i in @($NotIds)) { $c += "EventID!=$i" }
+    $c += "TimeCreated[timediff(@SystemTime) <= $([int64][math]::Max([double]0, ((Get-Date) - $Since).TotalMilliseconds))]"
+    return "*[System[$($c -join ' and ')]]"
+}
+function Get-EventsSafe([string]$Log, $Ids, [string]$Provider, [datetime]$Since, [int]$Max = 500, [string]$XPath) {
+    $st = 'ok'; $r = @()
+    try {
+        if ($XPath) { $r = @(Get-WinEvent -LogName $Log -FilterXPath $XPath -MaxEvents $Max -ErrorAction Stop) }
+        else {
+            $f = @{ LogName = $Log; StartTime = $Since }
+            if ($Ids) { $f.Id = $Ids }
+            if ($Provider) { $f.ProviderName = $Provider }
+            $r = @(Get-WinEvent -FilterHashtable $f -MaxEvents $Max -ErrorAction Stop)
+        }
+    } catch { $st = Get-EventQueryStatus $_; $r = @() }   # 기록이 없으면 예외가 나므로 빈 배열
+    # 읽지 못한 기록·상한(최근 N 건)에 걸린 기록을 남김 — 보고서가 읽은 것보다 많이 말하지 않도록 (수집 중에만)
+    if ($null -ne $script:EventQueryStats) {
+        $idt = (@($Ids | Where-Object { $null -ne $_ }) -join ',')
+        if ($XPath -and -not $idt) { $idt = (@([regex]::Matches($XPath, 'EventID!=(\d+)') | ForEach-Object { '!' + $_.Groups[1].Value }) -join ',') }   # XPath 로 뺀 ID (WHEA '17 제외')
+        [void]$script:EventQueryStats.Add([ordered]@{ Log = $Log; Provider = $Provider; Ids = $idt; Status = $st; Count = $r.Count; Max = $Max; Capped = ($st -eq 'ok' -and $r.Count -ge $Max) })
+    }
+    return $r
 }
 function Get-EventData($e) {
     # 이벤트의 EventData 를 이름 → 값 사전으로 (속성 순서는 Windows 버전마다 다를 수 있음)
@@ -283,6 +643,87 @@ function ConvertFrom-HexParam([string]$Hex) {
     if ($Hex -and [uint64]::TryParse(($Hex -replace '^0x', ''), [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $v }
     return $null
 }
+function ConvertTo-NtStatus($v) {
+    # 매개변수의 아래 32비트(NTSTATUS) — 64비트 Windows 는 0xffffffffc0000005 처럼 부호 확장해 기록하므로 끝 8자리만 봄
+    if ($null -eq $v) { return $null }
+    $h = $(if ($v -is [string]) { $v.Trim() -replace '^0[xX]', '' } else { try { '{0:x}' -f $v } catch { '' } })
+    if ($h -notmatch '^[0-9a-fA-F]+$') { return $null }
+    if ($h.Length -gt 8) { $h = $h.Substring($h.Length - 8) }
+    $r = [uint32]0
+    if ($h -and [uint32]::TryParse($h, [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$r)) { return $r }
+    return $null
+}
+function Get-VminRule {
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정 — Intel 발표 기준을 한곳에서 관리 (릴리스 전에 Intel 최신 안내 확인)
+    #  서명 0xB0671 (Raptor Lake B0) · 0x12B 근본 수정 · Intel 현재 권장 0x12F 이상 (메인보드 BIOS 로 배포)
+    return @{ Sig = 0xB0671; Fix = 0x12B; Recommended = 0x12F }
+}
+function ConvertFrom-UpdateRevision($Value) {
+    # 레지스트리 HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0 의 마이크로코드 리비전 → 정수 (순수 함수)
+    #  'Update Revision'·'Previous Update Revision' (REG_BINARY): 8바이트(Windows 10·예전 11 — MSR 0x8B 값, 리비전은 뒤 4바이트) 또는 4바이트(새 Windows 11)
+    #  'Current Record Version'·'Firmware Record Version' (REG_DWORD). 0·0xFFFFFFFF·없음은 모름($null)
+    if ($null -eq $Value) { return $null }
+    $r = $null
+    if ($Value -is [array]) {
+        $b = $null; try { $b = [byte[]]$Value } catch { return $null }
+        if ($b.Length -ge 8) { $r = [int64][BitConverter]::ToUInt32($b, 4); if ($r -eq 0) { $r = [int64][BitConverter]::ToUInt32($b, 0) } }   # 뒤 4바이트가 0 이면 앞 4바이트 (AMD)
+        elseif ($b.Length -ge 4) { $r = [int64][BitConverter]::ToUInt32($b, 0) }
+    } else {
+        try { $r = [int64]$Value -band [int64]4294967295 } catch { return $null }   # DWORD 는 Int32 로 읽혀 음수일 수 있음
+    }
+    if ($null -eq $r -or $r -eq 0 -or $r -eq [int64]4294967295) { return $null }
+    return $r
+}
+function Get-CpuSignature([string]$ProcessorId, [string]$Identifier) {
+    # CPU 서명 = CPUID 1 EAX (패밀리·모델·스테핑) (순수 함수)
+    #  Win32_Processor.ProcessorId 는 EDX 8자리 + EAX 8자리 (예: BFEBFBFF000B0671), 없으면 'Intel64 Family 6 Model 183 Stepping 1' 에서 계산
+    $id = "$ProcessorId".Trim()
+    if ($id -match '^[0-9A-Fa-f]{16}$') {
+        $eax = [Convert]::ToInt64($id.Substring(8, 8), 16) -band 0x0FFF3FFF   # 프로세서 종류·예약 비트 제외
+        if ($eax -ne 0) { return [int64]$eax }
+    }
+    if ("$Identifier" -match 'Family (\d+) Model (\d+) Stepping (\d+)') {
+        $f = [int]$Matches[1]; $m = [int]$Matches[2]; $s = [int]$Matches[3]
+        if ($f -lt 1 -or $f -gt 270 -or $m -gt 255 -or $s -gt 15) { return $null }
+        if ($f -ne 6 -and $f -lt 15 -and $m -gt 15) { return $null }   # 확장 모델은 패밀리 6·15 이상만
+        $bf = [math]::Min($f, 15); $ef = $f - $bf   # 패밀리 15 넘는 부분은 확장 패밀리 (AMD)
+        return [int64](($ef -shl 20) -bor (($m -shr 4) -shl 16) -bor ($bf -shl 8) -bor (($m -band 15) -shl 4) -bor $s)
+    }
+    return $null
+}
+function Get-MicrocodeInfo([string]$ProcessorId, $Reg) {
+    # CPU 서명·지금 쓰는 마이크로코드·BIOS 가 넣은 마이크로코드 → '0xB0671' 같은 글자, 모르면 '' (순수 함수 — 레지스트리는 부르는 쪽에서 읽어 넘김)
+    #  새 Windows 11: 'Current Record Version'(실행 중)·'Firmware Record Version'(BIOS), 그 전: 'Update Revision'·'Previous Update Revision'
+    $sig = Get-CpuSignature $ProcessorId ([string](Get-Prop $Reg 'Identifier'))
+    $cur = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Current Record Version'); if ($null -eq $cur) { $cur = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Update Revision') }
+    $fw = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Firmware Record Version'); if ($null -eq $fw) { $fw = ConvertFrom-UpdateRevision (Get-Prop $Reg 'Previous Update Revision') }
+    $hx = { param($v) if ($null -eq $v) { '' } else { '0x{0:X}' -f $v } }
+    return [ordered]@{ Sig = (& $hx $sig); Rev = (& $hx $cur); BiosRev = (& $hx $fw) }
+}
+function Get-RaptorVminStatus($Data) {
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정 대상인지와 지금 마이크로코드 상태: old(0x12B 전)·partial(0x12B~0x12F 전)·ok·unknown (순수 함수)
+    #  대상 = Intel 이 보증을 연장한 데스크톱 24개 모델 (i9-13900·14900, i7-13700·14700 의 K/KF/KS/F/일반형, i7-13790F·14790F, i5-13600K/KF·14600K/KF)
+    #  T·E·TE·H·HX·U·P·i5 일반형·i3 는 대상 아님. 서명을 알면 0xB0671 일 때만, 가상 머신은 판단하지 않음
+    $res = [ordered]@{ Applies = $false; Rev = $null; BiosRev = $null; State = '' }
+    $sys = Get-Prop $Data 'System'; $k = Get-VminRule
+    if ([bool](Get-Prop $sys 'IsVM')) { return $res }
+    if ([string](Get-Prop $sys 'CPU') -notmatch '(?<![\w-])(i9-1[34]900(KS|KF|K|F)?|i7-1[34]700(KF|K|F)?|i7-1[34]790F|i5-1[34]600(KF|K))(?!\w)') { return $res }
+    $sig = ConvertFrom-HexParam ([string](Get-Prop $sys 'CpuSig'))
+    if ($null -ne $sig -and $sig -ne $k.Sig) { return $res }   # 다른 서명 (자료가 서로 안 맞음) — 넘겨짚지 않음
+    $res.Applies = $true
+    $res.Rev = ConvertFrom-HexParam ([string](Get-Prop $sys 'Microcode')); $res.BiosRev = ConvertFrom-HexParam ([string](Get-Prop $sys 'MicrocodeBios'))
+    $res.State = $(if ($null -eq $res.Rev -or $res.Rev -eq 0) { 'unknown' } elseif ($res.Rev -lt $k.Fix) { 'old' } elseif ($res.Rev -lt $k.Recommended) { 'partial' } else { 'ok' })
+    return $res
+}
+function Get-MicrocodeText($Sys) {
+    # 보고서 '시스템 정보'의 CPU 서명·마이크로코드 줄 (예전 JSON 은 줄 없음)
+    $sig = [string](Get-Prop $Sys 'CpuSig'); $rev = [string](Get-Prop $Sys 'Microcode'); $bios = [string](Get-Prop $Sys 'MicrocodeBios')
+    if (-not $sig -and -not $rev) { return '' }
+    $t = "$(if ($sig) { $sig } else { '-' }) / $(if ($rev) { $rev } else { '-' })"
+    $rv = ConvertFrom-HexParam $rev; $bv = ConvertFrom-HexParam $bios
+    if ($null -ne $rv -and $null -ne $bv -and $rv -gt $bv) { $t += " (BIOS 가 넣은 것은 $bios — Windows 가 더 새 마이크로코드를 넣음)" }
+    return $t
+}
 function Get-BugParamHint([string]$Code, $Params) {
     # 블루스크린 매개변수로 원인을 한 단계 더 좁힘 (흔한 코드만, 모르면 빈 값)
     $p = @($Params | ForEach-Object { ConvertFrom-HexParam $_ })
@@ -292,11 +733,13 @@ function Get-BugParamHint([string]$Code, $Params) {
             switch ($p[0]) { 0 { return 'CPU 내부 하드웨어 오류(Machine Check) — CPU·전압·오버클럭·쿨러' } 3 { return '하드웨어 비마스크 인터럽트(NMI) — 메인보드·확장 카드' } 4 { return 'PCIe 장치 오류 — 그래픽카드·NVMe SSD·슬롯·라이저 케이블' } default { return '' } }
         }
         '0x101' { if ($p.Count -ge 4 -and $null -ne $p[3]) { return "CPU 코어 $($p[3]) 번이 응답하지 않음 — CPU·전압·오버클럭" } }
+        { $_ -in '0x7a', '0x77' } { return (Get-InpageStatus $Code $Params) }
         '0x9f' { if ($p[0] -eq 3) { return '장치가 절전·깨우기 전환을 끝내지 못함 — 장치 드라이버(USB·네트워크·그래픽) 업데이트' } elseif ($p[0] -eq 4) { return '전원 전환 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x133' { if ($p[0] -eq 0) { return '한 드라이버 작업이 너무 오래 걸림 — 저장장치(SSD 펌웨어)·네트워크 드라이버' } elseif ($p[0] -eq 1) { return '드라이버 작업이 누적되어 시간 초과 — 저장장치·칩셋 드라이버' } }
         '0x1a' { if ($p[0] -eq 0x41790) { return '메모리 페이지 표 손상 — RAM 불량에서 흔함 (XMP 끄고 RAM 검사)' } elseif ($p[0] -eq 0x61941) { return '잘못된 메모리 주소 참조 — 드라이버 또는 RAM' } }
-        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e' } { if ($p[0] -eq [uint64]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수)
- return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($p[0] -eq [uint64]2147483651) { return '디버그 중단점 — 드라이버 오류' } }
+        { $_ -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' } { $st = ConvertTo-NtStatus @($Params)[0]; if ($st -eq [uint32]3221225477) {   # 0xC0000005 (PowerShell 은 0xc0000005 를 음수 Int32 로 읽으므로 10진수, 부호 확장 0xffffffffc0000005 포함)
+ return '잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM' } elseif ($st -eq [uint32]2147483651) { return '디버그 중단점 — 드라이버 오류' }
+            elseif ($st -eq [uint32]3221225501) { return '잘못된 CPU 명령(Illegal instruction) — CPU 불안정(전압·오버클럭) 또는 드라이버' } }   # 0xC000001D
     }
     return ''
 }
@@ -404,6 +847,7 @@ function Invoke-Collect {
     $D.Meta.Days = $Days
     $D.Meta.IsAdmin = Test-IsAdmin
     $since = (Get-Date).AddDays(-$Days)
+    $script:EventQueryStats = [System.Collections.Generic.List[object]]::new()   # Get-EventsSafe 가 읽기 결과를 남김 (PS7 에서 New-Object 목록을 @() 로 감싸면 오류)
 
     $steps = @(
         @{ Name = '시스템 정보';            Run = {
@@ -425,13 +869,17 @@ function Invoke-Collect {
                 CPU = ($cpu.Name -replace '\s+', ' ').Trim(); Cores = $cpu.NumberOfCores; Threads = $cpu.NumberOfLogicalProcessors
                 Board = ("$($mb.Manufacturer) $($mb.Product)").Trim(); BIOS = $bios.SMBIOSBIOSVersion; BIOSDate = (Format-T $bios.ReleaseDate)
                 RamGB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-                LastBoot = (Format-T $os.LastBootUpTime); PowerPlan = $plan; FastStartup = $fast
+                LastBoot = (Format-T $os.LastBootUpTime); PowerPlan = $plan; FastStartup = $fast; InstallDate = (Format-T $os.InstallDate)   # 설치·대형 업데이트 날짜 (기록이 그 뒤로만 있는지 확인)
                 Model = ("$($cs.Manufacturer) $($cs.Model)").Trim()
                 CrashDump = $dumpCfg; PageFiles = $pageFiles
                 MachineId = (Get-MachineIdHash ([string](Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue).UUID))
                 IsLaptop = [bool]($cs.PCSystemType -eq 2)   # 2 = Mobile (노트북)
                 IsVM = [bool]($cs.HypervisorPresent -and ("$($cs.Manufacturer) $($cs.Model)" -match 'Virtual|VMware|QEMU|KVM|Xen|Parallels|VirtualBox|Hyper-V|Amazon EC2|Google Compute'))
             }
+            # CPU 서명(CPUID)·마이크로코드 리비전 — Intel 13·14세대 전압 문제 확인용 (레지스트리 읽기만)
+            $cpuReg = $null; try { $cpuReg = Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop } catch {}
+            $mc = Get-MicrocodeInfo ([string]$cpu.ProcessorId) $cpuReg
+            $D.System.CpuSig = $mc.Sig; $D.System.Microcode = $mc.Rev; $D.System.MicrocodeBios = $mc.BiosRev
             $D.Batteries = @(Get-BatteryInfo)
         } }
         @{ Name = '그래픽카드';             Run = {
@@ -447,7 +895,14 @@ function Invoke-Collect {
             }
             $list = @()
             foreach ($v in Get-CimInstance Win32_VideoController) {
-                if ($v.Name -match 'Microsoft Basic|Remote Display|Virtual|Parsec|Meta Virtual') { continue }
+                # 제조사 드라이버 없이 기본 디스플레이 드라이버로 동작하는 실제 그래픽카드는 숨기지 않고 '기본 드라이버'로 표시 (가상·원격 화면은 제외)
+                $kind = Get-VideoControllerKind ([string]$v.Name) ([string]$v.InfFilename) ([string]$v.PNPDeviceID)
+                if ($kind -eq 'skip') { continue }
+                if ($kind -eq 'basic') {
+                    $vid = Get-PnpIdInfo ([string]$v.PNPDeviceID); $bv = Get-GpuVendorById $vid.Ids
+                    $list += [ordered]@{ Name = "$bv GPU [$($vid.Ids)]"; Vendor = $bv; VramGB = $null; Driver = $v.DriverVersion; DriverDate = (Format-T $v.DriverDate); Status = $v.Status; Basic = $true }
+                    continue
+                }
                 $vram = $null
                 if ($reg.ContainsKey($v.Name)) { $vram = $reg[$v.Name] } elseif ($v.AdapterRAM) { $vram = [double]$v.AdapterRAM }
                 $vendor = if ($v.Name -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { 'NVIDIA' } elseif ($v.Name -match 'AMD|Radeon') { 'AMD' } elseif ($v.Name -match 'Intel') { 'Intel' } else { '' }
@@ -488,6 +943,21 @@ function Invoke-Collect {
             # 정상 종료·재시작 (GPU 상시 기록이 끊긴 이유 구분): 이벤트 로그 서비스 중지(6006) + 종료 시작(Kernel-Power 109, 빠른 시작 종료도 남음)
             $D.CleanShutdowns = @(@(Get-EventsSafe 'System' 6006 'EventLog' $since) + @(Get-EventsSafe 'System' 109 'Microsoft-Windows-Kernel-Power' $since) | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })
             $D.Boots = @(Get-EventsSafe 'System' 27 'Microsoft-Windows-Kernel-Boot' $since | ForEach-Object { [ordered]@{ T = (Format-T $_.TimeCreated) } })   # 부팅 (빠른 시작 포함)
+            # Windows 기록이 실제로 남아 있는 기간 (이벤트 뷰어처럼): 가장 오래된 기록·크기·가득 참, 기록 지움(Eventlog 104, 지운 사람 이름은 저장 안 함)
+            $cov = [ordered]@{ System = $null; Application = $null; Clears = @() }
+            foreach ($ln in 'System', 'Application') {
+                try {
+                    $li = Get-WinEvent -ListLog $ln -ErrorAction Stop; $old = ''
+                    try { $old = Format-T (@(Get-WinEvent -LogName $ln -Oldest -MaxEvents 1 -ErrorAction Stop)[0].TimeCreated) } catch {}
+                    $cov[$ln] = [ordered]@{ Oldest = $old; Records = $li.RecordCount; SizeMB = [math]::Round([double]$li.FileSize / 1MB, 1); MaxMB = [math]::Round([double]$li.MaximumSizeInBytes / 1MB, 1); Full = [bool]$li.IsLogFull }
+                } catch {}
+            }
+            $cov.Clears = @(Get-EventsSafe 'System' 104 'Microsoft-Windows-Eventlog' $since 50 | ForEach-Object {
+                $ch = ''; try { $ch = [string]([xml]$_.ToXml()).Event.UserData.LogFileCleared.Channel } catch {}
+                if (-not $ch) { try { $ch = [string]$_.Properties[2].Value } catch {} }
+                [ordered]@{ T = (Format-T $_.TimeCreated); Channel = $ch }
+            })
+            $D.LogCoverage = $cov
         } }
         @{ Name = '블루스크린 기록';         Run = {
             $D.BugChecks = @(Get-EventsSafe 'System' 1001 $null $since | Where-Object { $_.ProviderName -match 'WER-SystemErrorReporting|BugCheck' } | ForEach-Object {
@@ -515,7 +985,9 @@ function Invoke-Collect {
             })
         } }
         @{ Name = '하드웨어 오류(WHEA)';     Run = {
-            $D.Whea = @(Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' $since | ForEach-Object {
+            # WHEA 17(수정된 PCIe 오류)이 수천 건 쌓여도 18·19·47 이 '최근 500 건'에서 밀려나지 않게 17 과 나머지를 따로 읽음
+            $wh = @(Get-EventsSafe 'System' 17 'Microsoft-Windows-WHEA-Logger' $since) + @(Get-EventsSafe 'System' $null 'Microsoft-Windows-WHEA-Logger' $since 500 (New-EventXPath 'Microsoft-Windows-WHEA-Logger' $since @(17)))
+            $D.Whea = @($wh | Where-Object { $_ } | Sort-Object TimeCreated -Descending | ForEach-Object {
                 $txt = Get-EventText $_; $comp = ''
                 if ($txt -match '(?m)(Component|구성 요소)\s*:\s*(.+)$') { $comp = $Matches[2].Trim() }
                 [ordered]@{ T = (Format-T $_.TimeCreated); Id = $_.Id; Level = [int]$_.Level; Comp = $comp; Msg = (Get-FirstLine $txt) }
@@ -523,16 +995,24 @@ function Invoke-Collect {
         } }
         @{ Name = '저장장치';                Run = {
             $ev = @()
-            $ev += Get-EventsSafe 'System' @(7, 11, 51, 153) 'disk' $since
+            $ev += Get-EventsSafe 'System' @(7, 11, 51, 52, 153, 154) 'disk' $since   # 52 = 드라이브가 스스로 고장 예측(SMART), 154 = 하드웨어 오류로 입출력 실패
             $ev += Get-EventsSafe 'System' 55 'Ntfs' $since
             $ev += Get-EventsSafe 'System' @(129, 153) 'stornvme' $since
             $ev += Get-EventsSafe 'System' @(129) 'storahci' $since
-            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = (Get-EventDiskNumber $tx); Msg = (Get-FirstLine $tx) } })
+            $letters = Get-DriveLetterDiskMap   # Ntfs 오류의 드라이브 문자(C:) → 디스크 번호
+            $extNums = @(Get-ExternalDiskNumbers $letters)   # 지금 USB·SD·MMC 인 디스크 (Windows 디스크 제외) — 이 번호의 오류만 외장(Ext)으로
+            $D.DiskEvents = @($ev | Sort-Object TimeCreated -Descending | Select-Object -First 200 | ForEach-Object { $tx = Get-EventText $_; $dn = Resolve-EventDiskNumber @($_.Properties | ForEach-Object { $_.Value }) $tx $letters; [ordered]@{ T = (Format-T $_.TimeCreated); Source = $_.ProviderName; Id = $_.Id; DiskNum = $dn; Ext = [bool]($null -ne $dn -and $extNums -contains $dn); Msg = (Get-FirstLine $tx) } })
             $D.Disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
                 $r = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
-                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours }   # CrystalDiskInfo 처럼 쓰기 오류·기록상 최고 온도·사용 시간
+                [ordered]@{ Name = $_.FriendlyName; DeviceId = [string]$_.DeviceId; Media = (Format-DiskMedia $_.MediaType); Bus = (Format-DiskBus $_.BusType); SizeGB = [math]::Round($_.Size / 1GB); Health = [string]$_.HealthStatus; TempC = $r.Temperature; WearPct = $r.Wear; ReadErr = $r.ReadErrorsUncorrected; WriteErr = $r.WriteErrorsUncorrected; TempMaxC = $r.TemperatureMax; PowerOnHours = $r.PowerOnHours; SmartKey = (Get-DiskKey $(if ($_.Model) { $_.Model } else { $_.FriendlyName }) $_.SerialNumber) }   # CrystalDiskInfo 처럼 쓰기 오류·사용 시간 (TemperatureMax 는 드라이브가 보고한 최고 허용(경고) 온도 — 기록상 최고값 아님) · SmartKey = 다음 검사에서 같은 디스크를 알아보는 해시 (일련번호는 저장 안 함)
             })
+            # SATA(ATA) 디스크 SMART 속성 원자료 (CrystalDiskInfo 처럼 재할당·대기·복구 불가 섹터 판정용) — 읽기 전용, 관리자 권한 필요
+            $ata = Get-AtaSmartData
+            foreach ($dk in $D.Disks) { $x = $ata[[string]$dk.DeviceId]; if ($x) { $dk.Smart = $x } }
+            # NVMe 건강 로그 (CrystalDiskInfo 처럼 위험 경고·예비 공간·수명·미디어 오류·쓴 양) — 읽기 전용 질의, 관리자 권한 없이도
+            foreach ($dk in $D.Disks) { $n = Get-Num $dk.DeviceId; if ($dk.Bus -eq 'NVMe' -and $null -ne $n) { $dk.Nvme = Get-NvmeHealthRaw ([int]$n) } }
             $D.DiskRead = Measure-SystemDiskRead
+            $D.Encryption = Get-SystemEncryption   # BitLocker (읽기 전용)
         } }
         @{ Name = '메모리 진단 결과';        Run = {
             $D.MemDiag = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-MemoryDiagnostics-Results' } -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object {
@@ -560,6 +1040,10 @@ function Invoke-Collect {
             $oc = 'MSIAfterburner', 'EVGAPrecisionX1', 'ThrottleStop', 'XTU', 'RyzenMaster', 'AsusGpuTweakII', 'GPUTweakIII', 'AISuite3', 'ArmouryCrate.Service'
             $D.OcTools = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $oc -contains $_.ProcessName } | Select-Object -ExpandProperty ProcessName -Unique)
             $D.Thermal = @(Get-ThermalReadings)
+            # 장치 관리자 문제 장치(코드 43·31·28 등)와 그래픽(디스플레이) 장치. 연결 안 된 장치(코드 45)는 빼고 장치 경로 뒤쪽(일련번호가 들어갈 수 있음)은 저장하지 않음
+            $D.Devices = @(Get-CimInstance Win32_PnPEntity -Filter "(ConfigManagerErrorCode <> 0 AND ConfigManagerErrorCode <> 45) OR ClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'" -ErrorAction Stop |
+                ForEach-Object { ConvertTo-DeviceRecord $_.Name ([string]$_.PNPClass) ([string]$_.ClassGuid) $_.ConfigManagerErrorCode $_.Present ([string]$_.Service) ([string]$_.PNPDeviceID) } |
+                Where-Object { $_.Present -ne $false -and $_.Code -ne 45 } | Select-Object -First 100)
         } }
     )
 
@@ -579,6 +1063,9 @@ function Invoke-Collect {
     }
     $D.Meta.ScanSec = [math]::Round($all.Elapsed.TotalSeconds, 1)
     $D.Meta.StepSec = $times
+    # 읽지 못한(권한·오류) 기록과 상한에 걸린 기록만 남김 (없는 로그·공급자는 정상 — 예: AMD PC 의 nvlddmkm)
+    $D.Meta.EventQueries = @($script:EventQueryStats | Where-Object { $_.Status -in 'denied', 'error' -or $_.Capped })
+    $script:EventQueryStats = $null
     return $D
 }
 
@@ -615,22 +1102,73 @@ function Get-Prop($o, [string]$n) {
     $p = $o.PSObject.Properties[$n]; if ($p) { return $p.Value }; return $null
 }
 
+function Get-LogCoverage($Data) {
+    # 실제로 남아 있는 Windows 기록 기간 (순수 함수) — 요청 기간보다 짧으면 그만큼만 '문제 없음'이라고 말할 수 있음
+    # 시작 = max(요청 기간 시작, System 가장 오래된 기록, 기간 안에서 System 기록을 지운 마지막 시각). 예전 JSON(값 없음)은 $null
+    # 꺼짐·블루스크린·WHEA·디스크 기록은 System 로그에 있음 → Application 만 지운 것은 범위를 줄이지 않고 AppClearT 로 따로 (프로그램 충돌·드라이버 오류 보고만 영향)
+    $lc = Get-Prop $Data 'LogCoverage'; if ($null -eq $lc -or $lc -is [string]) { return $null }
+    $m = Get-Prop $Data 'Meta'
+    $req = [int](Get-Num (Get-Prop $m 'Days')); if ($req -le 0) { $req = 30 }
+    $now = ConvertTo-Date (Get-Prop $m 'Created'); if (-not $now) { return $null }
+    $win = $now.AddDays(-$req); $start = $win
+    $sys = Get-Prop $lc 'System'; if ($sys -is [string]) { $sys = $null }
+    $old = ConvertTo-Date (Get-Prop $sys 'Oldest')
+    if ($old -and $old -gt $start) { $start = $old }
+    $clearT = $null; $appClearT = $null
+    foreach ($c in @(Get-Arr (Get-Prop $lc 'Clears'))) {
+        if ($c -is [string]) { continue }
+        $ch = [string](Get-Prop $c 'Channel')
+        if ($ch -notmatch '^(System|Application)$') { continue }   # 다른 로그(Setup 등)를 지운 것은 상관없음
+        $t = ConvertTo-Date (Get-Prop $c 'T'); if (-not ($t -and $t -gt $win -and $t -le $now)) { continue }
+        if ($ch -eq 'System') { if ($null -eq $clearT -or $t -gt $clearT) { $clearT = $t } }
+        elseif ($null -eq $appClearT -or $t -gt $appClearT) { $appClearT = $t }
+    }
+    if ($clearT -and $clearT -gt $start) { $start = $clearT }
+    if ($appClearT -and $appClearT -le $start) { $appClearT = $null }   # System 기록 범위가 더 짧으면 그것이 다 말함
+    $cd = [int][math]::Max([double]0, [math]::Floor(($now - $start).TotalDays))
+    $inst = ConvertTo-Date (Get-Prop (Get-Prop $Data 'System') 'InstallDate')
+    $size = Get-Num (Get-Prop $sys 'SizeMB'); $max = Get-Num (Get-Prop $sys 'MaxMB')
+    $reason = ''
+    if ($clearT) { $reason = 'cleared' }
+    elseif ($old -and $inst -and [math]::Abs(($inst - $old).TotalDays) -le 1) { $reason = 'install' }
+    elseif ((Get-Prop $sys 'Full') -eq $true -or ($null -ne $size -and $null -ne $max -and $max -gt 0 -and $size -ge 0.9 * $max)) { $reason = 'size' }
+    $fmt = { param($d) if ($d) { $d.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } else { '' } }
+    return [ordered]@{ Requested = $req; CoveredDays = $cd; Oldest = (& $fmt $old); ClearT = (& $fmt $clearT); Reason = $reason; MaxMB = $max; AppClearT = (& $fmt $appClearT); Start = (Format-T $start); Span = [math]::Round(($now - $start).TotalDays, 4) }
+}
+function Get-LogCoverageText($Data) {
+    # 보고서 '시스템 정보'의 한 줄: System 로그 가장 오래된 기록·건수·크기 (+ 기간 안에서 지운 시각)
+    $lc = Get-Prop $Data 'LogCoverage'; if ($null -eq $lc -or $lc -is [string]) { return '' }
+    $sys = Get-Prop $lc 'System'; if ($null -eq $sys -or $sys -is [string]) { return '' }
+    $o = ConvertTo-Date (Get-Prop $sys 'Oldest'); if (-not $o) { return '' }
+    $rec = Get-Num (Get-Prop $sys 'Records'); $sz = Get-Num (Get-Prop $sys 'SizeMB'); $mx = Get-Num (Get-Prop $sys 'MaxMB')
+    $t = "가장 오래된 기록 $($o.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))"
+    if ($null -ne $rec) { $t += " · 기록 $([int64]$rec) 건" }
+    if ($null -ne $sz -and $null -ne $mx) { $t += " · $sz/$mx MB" }
+    if ((Get-Prop $sys 'Full') -eq $true) { $t += ' · 가득 참' }
+    $cv = Get-LogCoverage $Data
+    if ($cv -and $cv.ClearT) { $t += " · $($cv.ClearT) 에 지워짐" }
+    return $t
+}
 function Get-ProblemTrend($Data, [int]$RecentDays = 7) {
     # 꺼짐·블루스크린·그래픽 오류·WHEA 의 최근 7일 빈도와 그 이전 빈도 비교
     $m = Get-Prop $Data 'Meta'
     $now = ConvertTo-Date (Get-Prop $m 'Created'); if (-not $now) { $now = Get-Date }
     $days = [int](Get-Num (Get-Prop $m 'Days')); if ($days -le $RecentDays) { return $null }
-    $cut = $now.AddDays(-$RecentDays)
+    $cut = $now.AddDays(-$RecentDays); $from = $now.AddDays(-$days)
+    # Windows 기록이 지워졌거나 덮어써졌으면 남아 있는 기간만 '그 전' 으로 셈 — 비교할 기록이 7일도 안 남았으면 추세를 말하지 않음
+    $cov = Get-LogCoverage $Data
+    if ($cov -and $cov.Start) { $cs = ConvertTo-Date $cov.Start; if ($cs -and $cs -gt $from) { $from = $cs } }
+    $earlierDays = ($cut - $from).TotalDays
+    if ($earlierDays -le 0 -or ($from -gt $now.AddDays(-$days) -and $earlierDays -lt $RecentDays)) { return $null }
     $ts = @()
     # 블루스크린은 BugCheck 와 코드가 있는 Kernel-Power 41 로 두 번 남으므로, 41 은 코드 없는 것(전원 끊김)만 셈
     $ts += @(@(Get-Arr (Get-Prop $Data 'Shutdowns')) | Where-Object { -not (Format-BugCode (Get-Prop $_ 'Code')) } | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') })
     foreach ($k in 'BugChecks', 'Whea') { $ts += @(@(Get-Arr (Get-Prop $Data $k)) | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') }) }
     $ts += @(@(Merge-GpuEvents (Get-Prop $Data 'GpuEvents')) | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') })
-    $ts = @($ts | Where-Object { $_ -and $_ -ge $now.AddDays(-$days) -and $_ -le $now.AddMinutes(10) })   # 검사 시각보다 나중(시계가 과거로 돌아간 PC)은 '최근'으로 세지 않음
+    $ts = @($ts | Where-Object { $_ -and $_ -ge $from -and $_ -le $now.AddMinutes(10) })   # 검사 시각보다 나중(시계가 과거로 돌아간 PC)은 '최근'으로 세지 않음
     $recent = @($ts | Where-Object { $_ -ge $cut }).Count; $earlier = $ts.Count - $recent
-    $earlierDays = $days - $RecentDays
     $rising = ($recent -ge 3) -and (($recent / [double]$RecentDays) -ge 2.0 * ($earlier / [double]$earlierDays))
-    return [pscustomobject]@{ Recent = $recent; Earlier = $earlier; EarlierDays = $earlierDays; Rising = $rising }
+    return [pscustomobject]@{ Recent = $recent; Earlier = $earlier; EarlierDays = [int][math]::Floor($earlierDays + 0.0001); Rising = $rising }
 }
 function Merge-GpuEvents($Events) {
     # 한 번의 그래픽 드라이버 멈춤(TDR)은 Display 4101 과 Windows 오류 보고(LiveKernelEvent 141)로 두 번 남음 → 3분 안의 오류 보고는 같은 사건으로 보고 한 번만 셈
@@ -646,17 +1184,87 @@ function Merge-GpuEvents($Events) {
     return $out
 }
 function Get-EventDiskNumber([string]$Text) {
-    # 디스크 이벤트 본문의 '\Device\Harddisk2\DR2' 에서 디스크 번호
+    # 디스크 이벤트의 디스크 번호: 장치 경로 '\Device\Harddisk2\DR2'(언어와 무관) → disk 153·154 의 'Disk 3 (PDO …)'·'디스크 3(PDO …)' 순서
+    #  (그냥 'Disk 2'·'디스크 2' 는 번호로 읽지 않음 — Ntfs 설명의 파일 경로 '…\Backup Disk 2' 등을 디스크 번호로 오인하지 않게)
     if ($Text -match 'Harddisk(\d+)') { return [int]$Matches[1] }
+    if ($Text -match '\bDisk\s+(\d+)\s*\(PDO') { return [int]$Matches[1] }
+    if ($Text -match '디스크\s*(\d+)\s*\(PDO') { return [int]$Matches[1] }
     return $null
+}
+function Resolve-EventDiskNumber($Props, [string]$Text, $LetterMap) {
+    # 이벤트의 디스크 번호 (순수 함수): Ntfs 의 드라이브 문자 속성(C:) → 디스크 번호 표, 없으면 속성(장치 경로)과 본문에서. 모르면 $null
+    $pv = @(@($Props) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    if ($LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Count) {
+        $dl = @($pv | Where-Object { $_ -match '^[A-Za-z]:\\?$' } | Select-Object -First 1)
+        if ($dl.Count) { $k = $dl[0].Substring(0, 2).ToUpperInvariant(); if ($LetterMap.Contains($k)) { return [int]$LetterMap[$k] } }
+    }
+    return (Get-EventDiskNumber ("$($pv -join ' ') $Text"))
+}
+function Get-DriveLetterDiskMap {
+    # 드라이브 문자 → 디스크 번호 ('C:' → 0). 읽기만, 실패하면(일부 RAID 드라이버) 빈 표 — 지금처럼 번호 모름으로
+    $map = @{}
+    try { Get-Partition -ErrorAction Stop | Where-Object { "$($_.DriveLetter)" -match '^[A-Za-z]$' } | ForEach-Object { $map["$($_.DriveLetter):".ToUpperInvariant()] = [int]$_.DiskNumber } } catch {}
+    return $map
+}
+function Get-ExternalDiskNumbers($LetterMap = $null) {
+    # USB·SD·MMC 디스크 번호 (블랙박스 기록용 USB 자체의 재시도 오류를 PC 디스크 오류로 세지 않게). 읽기만, 실패하면 빈 목록
+    #  저가 노트북은 시스템 디스크가 eMMC(SD·MMC 로 보임) — 그 밖의 내부 디스크가 하나도 없으면 빼지 않고(보고서 Split-DiskEvents 와 같게),
+    #  Windows 가 있는 디스크(시스템 드라이브)는 어떤 경우에도 빼지 않음
+    $nums = @()
+    try {
+        $all = @(Get-Disk -ErrorAction Stop)
+        $ext = @($all | Where-Object { (Format-DiskBus $_.BusType) -match '(?i)^(USB|SD|MMC)$' })
+        if ($ext.Count -and $ext.Count -lt $all.Count) {
+            if ($null -eq $LetterMap) { $LetterMap = Get-DriveLetterDiskMap }
+            $sd = "$env:SystemDrive".ToUpperInvariant(); $sys = $null
+            if ($sd -match '^[A-Z]:$' -and $LetterMap -is [System.Collections.IDictionary] -and $LetterMap.Contains($sd)) { $sys = [int]$LetterMap[$sd] }
+            $nums = @($ext | ForEach-Object { [int]$_.Number } | Where-Object { $_ -ne $sys })
+        }
+    } catch {}
+    return [int[]]$nums
+}
+function Test-SkipLiveDiskEvent($Num, $SkipDisks) {
+    # 블랙박스 실시간 오류에서 뺄 디스크 이벤트인지 (순수 함수) — 번호를 모르면 빼지 않음 (지금처럼 셈)
+    if ($null -eq $Num -or "$Num" -notmatch '^\d+$') { return $false }
+    return (@($SkipDisks) -contains [int]$Num)
+}
+function Get-InpageKey([string]$Code, $Params) {
+    # 0x7A·0x77 (메모리 내용을 디스크에서 다시 읽지 못함) 의 입출력 상태 (순수 함수): badsector·cable·gone·missing·resource, 모르면 ''
+    if ($Code -notin '0x7a', '0x77') { return '' }
+    foreach ($p in @(@($Params) | Select-Object -First 2)) {
+        switch (ConvertTo-NtStatus $p) {
+            { $_ -in [uint32]3221225628, [uint32]3221225834 } { return 'badsector' }   # 0xC000009C·0xC000016A
+            ([uint32]3221225861) { return 'cable' }   # 0xC0000185
+            ([uint32]3221225629) { return 'gone' }   # 0xC000009D
+            ([uint32]3221225486) { return 'missing' }   # 0xC000000E
+            ([uint32]3221225626) { return 'resource' }   # 0xC000009A
+        }
+    }
+    return ''
+}
+function Get-InpageStatus([string]$Code, $Params) {
+    # 0x7A·0x77 의 입출력 상태 해석 — WinDbg !analyze 처럼 불량 섹터·케이블·연결 끊김을 구분 (블루스크린 표의 힌트, 자원 부족은 디스크 점수에서도 뺌)
+    switch (Get-InpageKey $Code $Params) {
+        'badsector' { return '디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체' }
+        'cable' { return '입출력 장치 오류 — SATA 케이블·포트·컨트롤러' }
+        'gone' { return '디스크 연결 끊김 — 케이블·전원' }
+        'missing' { return '장치 없음 (디스크가 사라짐) — 연결·전원' }
+        'resource' { return '메모리 자원 부족 (디스크 고장 아님)' }
+    }
+    return ''
 }
 function Split-DiskEvents($Data) {
     # USB·SD 카드(리더) 디스크의 오류는 PC 내부 디스크 문제와 따로 셈 (빈 카드 리더·불량 USB 메모리 때문에 오판하지 않도록)
-    # 내부 디스크 번호 목록. 이벤트의 디스크 번호가 여기 없으면(USB·빈 카드 리더는 목록에 없는 경우가 많음) 외부 장치로 봄
+    # 새 기록: 수집 때 USB·SD·MMC 디스크로 확인한 번호(Ext)만 외장 — 지금 목록에 없는 내부 디스크(저장소 공간·사라진 디스크)의 오류를 외장으로 넘기지 않음
+    # 예전 기록(Ext 없음): 내부 디스크 번호 목록에 없으면(USB·빈 카드 리더는 목록에 없는 경우가 많음) 외부 장치로 봄
     $inner = @{}
     foreach ($d in @(Get-Arr (Get-Prop $Data 'Disks'))) { if ((Format-DiskBus (Get-Prop $d 'Bus')) -notmatch '(?i)^(USB|SD|MMC)$' -and "$(Get-Prop $d 'DeviceId')" -ne '') { $inner["$(Get-Prop $d 'DeviceId')"] = 1 } }
     $int = @(); $usb = @()
-    foreach ($e in @(Get-Arr (Get-Prop $Data 'DiskEvents'))) { $n = Get-Prop $e 'DiskNum'; if ($null -ne $n -and $inner.Count -and -not $inner.ContainsKey("$n")) { $usb += $e } else { $int += $e } }
+    foreach ($e in @(Get-Arr (Get-Prop $Data 'DiskEvents'))) {
+        $x = Get-Prop $e 'Ext'
+        if ($null -ne $x) { if ([bool]$x) { $usb += $e } else { $int += $e }; continue }
+        $n = Get-Prop $e 'DiskNum'; if ($null -ne $n -and $inner.Count -and -not $inner.ContainsKey("$n")) { $usb += $e } else { $int += $e }
+    }
     return [pscustomobject]@{ Internal = $int; External = $usb }
 }
 function Format-DiskBus($v) {
@@ -704,14 +1312,429 @@ function Get-Num($v) {
     $d = 0.0; if ([double]::TryParse([string]$v, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
     return $null
 }
+function ConvertFrom-HexBytes([string]$Hex) {
+    # 16진 문자열 → 바이트 배열 (형식이 틀리면 $null) — SMART 원자료를 JSON 에 글자로 담았다가 다시 읽을 때
+    $h = ([string]$Hex) -replace '\s', ''
+    if (-not $h -or ($h.Length % 2) -ne 0 -or $h -notmatch '^[0-9A-Fa-f]+$') { return $null }
+    $b = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
+    return , $b
+}
+function ConvertTo-HexString($Bytes) {
+    $b = [byte[]]@(Get-Arr $Bytes); if (-not $b.Count) { return '' }
+    return ([BitConverter]::ToString($b) -replace '-', '')
+}
+function Get-DiskKey([string]$Model, [string]$Serial) {
+    # 같은 디스크를 다음 검사에서 알아보는 짧은 해시 (일련번호 자체는 저장하지 않음). 일련번호가 없으면 빈 값
+    $s = ([string]$Serial).Trim(); if (-not $s) { return '' }
+    return (Get-ShortHash ("disk|" + ([string]$Model).Trim().ToUpperInvariant() + "|" + $s.ToUpperInvariant()))
+}
+function Get-AtaAttrName([string]$Id, [switch]$Ui) {
+    # SMART 속성 이름 (CrystalDiskInfo 의 이름, MIT). -Ui 면 화면 언어로 (영어 보고서의 속성 표)
+    $m = @{ '01' = @('읽기 오류율', 'Read Error Rate'); '03' = @('스핀 업 시간', 'Spin-Up Time'); '04' = @('시작/정지 횟수', 'Start/Stop Count')
+        '05' = @('재할당된 섹터 수', 'Reallocated Sectors Count'); '07' = @('탐색 오류율', 'Seek Error Rate'); '09' = @('사용 시간', 'Power-On Hours'); '16' = @('헬륨 잔량', 'Current Helium Level'); 'BE' = @('공기 흐름 온도', 'Airflow Temperature')
+        '0A' = @('스핀 재시도 횟수', 'Spin Retry Count'); '0C' = @('사용 횟수', 'Power Cycle Count'); 'BB' = @('회복 불가능 오류 횟수', 'Reported Uncorrectable Errors')
+        'BC' = @('명령 시간 초과', 'Command Timeout'); 'C2' = @('온도', 'Temperature'); 'C4' = @('재할당된 이벤트 수', 'Reallocation Event Count')
+        'C5' = @('보류 중인 섹터 수', 'Current Pending Sector Count'); 'C6' = @('회복 불가능 섹터 수', 'Uncorrectable Sector Count'); 'C7' = @('울트라 DMA CRC 오류 횟수', 'UltraDMA CRC Error Count') }
+    $n = $m[([string]$Id).ToUpperInvariant()]; if (-not $n) { $n = @('제조사 고유 항목', 'Vendor Specific') }
+    if ($Ui -and $script:UiLang -eq 'en') { return $n[1] }
+    return $n[0]
+}
+function ConvertFrom-AtaSmart($Data, $Thr) {
+    # SMART READ DATA·THRESHOLDS 섹터(각 512바이트, Windows root/wmi 실패 예측 자료 그대로) 해석 (순수 함수)
+    # 속성 기록 i(최대 30개)는 2 + 12*i 에서 시작: 번호 · 상태 표시 2바이트 · 현재값 · 최악값 · 원시값 6바이트(작은 자리부터) · 예약
+    # 임계값은 임계 섹터에서 같은 번호의 기록 두 번째 바이트 (번호로 짝지음, 없으면 0). 두 섹터가 똑같으면 잘못된 자료 (CrystalDiskInfo 와 같게)
+    $d = [byte[]]@(Get-Arr $Data); $t = [byte[]]@(Get-Arr $Thr)
+    if ($d.Count -lt 362) { return $null }
+    $thrOk = ($t.Count -ge 362); $tm = @{}
+    if ($thrOk) { for ($j = 0; $j -lt 30; $j++) { $o = 2 + 12 * $j; if ($t[$o]) { $tm[[int]$t[$o]] = [int]$t[$o + 1] } } }
+    $same = $thrOk -and $d.Count -eq $t.Count -and ([BitConverter]::ToString($d) -eq [BitConverter]::ToString($t))
+    $attrs = @(); $seen = @{}; $dup = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $o = 2 + 12 * $i; $id = [int]$d[$o]; if (-not $id) { continue }
+        if ($seen.ContainsKey($id)) { $dup = $true }; $seen[$id] = 1
+        $rb = New-Object byte[] 8; [Array]::Copy($d, $o + 5, $rb, 0, 6)
+        $attrs += [ordered]@{
+            Id = $id.ToString('X2'); Cur = [int]$d[$o + 3]; Worst = [int]$d[$o + 4]; Thr = $(if ($tm.ContainsKey($id)) { $tm[$id] } else { 0 })
+            Raw = [BitConverter]::ToUInt64($rb, 0); Raw16 = [int][BitConverter]::ToUInt16($d, $o + 5); Raw32 = [BitConverter]::ToUInt32($d, $o + 5)
+            FF = ($d[$o + 5] -eq 255 -and $d[$o + 6] -eq 255 -and $d[$o + 7] -eq 255 -and $d[$o + 8] -eq 255)
+        }
+    }
+    return [ordered]@{ Attrs = $attrs; Dup = $dup; ThrOk = ($thrOk -and -not $same); Invalid = $same }
+}
+function Get-AtaSmartInfo($Disk) {
+    # SATA(ATA) 디스크 SMART 을 CrystalDiskInfo 기준으로 판정 (순수 함수, CrystalDiskInfo 9.x 의 상태 규칙)
+    # 나쁨 = 현재값이 임계값보다 낮은 항목 (하드디스크는 CrystalDiskInfo 가 보는 항목만, 온도 C2 는 제외) 또는 드라이브 자체 고장 예측
+    # 알 수 없음 = 같은 번호가 두 번·두 섹터가 같음·하드디스크인데 임계값을 못 읽음 (항목을 보기 전에 — 임계값 아래 항목이 있어도 나쁨 아님)
+    #   또는 하드디스크인데 재할당(05)·대기(C5)·복구 불가(C6) 항목이 없음·SSD 인데 임계값이 모두 0 (이 둘은 나쁨이 우선)
+    # 주의 = 하드디스크의 05·C5·C6 원시값(아래 16비트)이 1 이상 (CrystalDiskInfo 기본 기준) · 그 밖은 좋음
+    # 순서: 나쁨 > 알 수 없음 > 주의 > 좋음 (CrystalDiskInfo 의 CheckDiskStatus 와 같게). 자체 고장 예측(Predict)은 자료를 못 믿어도 나쁨
+    # 지난 검사 값(SmartPrev)이 있으면 늘어난 항목(Grew)·줄어든 항목(Fell)·케이블 오류 증가(CrcGrew)
+    $r = [ordered]@{ Status = ''; Type = ''; Attrs = @(); ThrOk = $false; Bad = @(); Reasons = @(); Caution = $false; R05 = $null; RC5 = $null; RC6 = $null; RC7 = $null; Predict = $false; Grew = @(); Fell = @(); CrcGrew = 0; PrevT = '' }
+    $sm = Get-Prop $Disk 'Smart'; if (-not $sm) { return $r }
+    $r.Predict = ([string](Get-Prop $sm 'Predict') -match '^(True|1)$')
+    $p = ConvertFrom-AtaSmart (ConvertFrom-HexBytes ([string](Get-Prop $sm 'Data'))) (ConvertFrom-HexBytes ([string](Get-Prop $sm 'Thr')))
+    if (-not $p) {
+        if ($r.Predict) { $r.Status = '나쁨'; $r.Reasons = @('나쁨 드라이브 자체 판정: 고장 예측 (SMART)') }
+        return $r
+    }
+    $r.Attrs = @($p.Attrs); $r.ThrOk = $p.ThrOk
+    $ids = @($r.Attrs | ForEach-Object { $_.Id })
+    # 하드디스크·SSD 구분: Windows 가 알려 준 종류, 모르면(Unspecified) 이름이 SSD 면 SSD (CrystalDiskInfo 의 예전 SSD 이름 규칙 — SSD·SOLID 가 들어가거나
+    # INTEL·OCZ 등으로 시작. 예전 SSD 는 회전 관련 항목도 보고하므로 이름을 먼저), 아니면 회전 관련 항목(03 스핀 업·0A 스핀 재시도)이 있으면 하드디스크
+    $media = Format-DiskMedia (Get-Prop $Disk 'Media')
+    $nm = ([string](Get-Prop $Disk 'Name')).ToUpperInvariant()
+    $ssdName = ($nm -match 'SOLID|SSD|SILICONHARDDISK' -or $nm -match '^(OCZ|SPCC|PATRIOT|PHOTOFAST|STT_FTM|SUPER TALENT|SANDFORCE|HANYE|INTEL|TOSHIBA THNS|CSSD)')
+    $r.Type = $(if ($media -eq 'HDD') { 'HDD' } elseif ($media -eq 'SSD') { 'SSD' } elseif ($ssdName) { 'SSD' } elseif ($ids -contains '03' -or $ids -contains '0A') { 'HDD' } else { '' })
+    $hddIds = @(1..13) + @(0x16) + @(0xBB..0xBD) + @(0xBF..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
+    # 믿을 수 없는 자료 — CrystalDiskInfo 는 항목을 보기 전에 '알 수 없음': 같은 번호 두 번(섹터가 깨졌을 수 있음)·두 섹터가 같음·
+    # 하드디스크(종류 모름 포함)인데 임계값을 못 읽음. 이때는 임계값 아래 항목도 원시값 주의도 판정하지 않음
+    $early = ($p.Dup -or $p.Invalid -or (-not $r.ThrOk -and $r.Type -ne 'SSD'))
+    $bad = @(); $ssdOnly = $false
+    if ($r.ThrOk -and -not $early) {
+        foreach ($a in $r.Attrs) {
+            $n = [Convert]::ToInt32($a.Id, 16)
+            if ($n -eq 0xC2 -or $a.Thr -eq 0 -or $a.Cur -ge $a.Thr) { continue }   # 온도는 판정에서 뺌, 임계 0 은 판정하지 않음, 같으면 통과 (CrystalDiskInfo 는 '<')
+            if ($n -eq 1 -and $a.Cur -eq 0 -and $a.Raw16 -eq 0) { continue }   # SandForce 컨트롤러의 01 값 버그
+            if ($r.Type -eq 'SSD' -or $hddIds -contains $n) { $bad += $a }   # SSD 는 모든 항목, 하드디스크(·종류 모름)는 정해진 항목만
+            elseif (-not $r.Type) { $ssdOnly = $true }   # 종류를 모르는데 SSD 기준으로만 나쁨인 항목 — 두 기준이 다르므로 좋음이 아니라 알 수 없음
+        }
+    }
+    $r.Bad = @($bad | ForEach-Object { $_.Id })
+    if (-not ($p.Dup -or $p.Invalid)) {
+        # 같은 번호가 두 번이거나 두 섹터가 같으면 원시값도 믿지 않음 (주의·증가 추적·이력에 쓰지 않음 — 임계값만 못 읽은 것은 그대로 씀)
+        foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'), @('C7', 'RC7'))) {
+            $a = @($r.Attrs | Where-Object { $_.Id -eq $x[0] }) | Select-Object -First 1
+            if ($a -and -not ($a.FF -and $x[0] -ne 'C7')) { $r[$x[1]] = $a.Raw16 }   # 원시값이 FF FF FF FF 면 쓰지 않는 값
+        }
+    }
+    $has56 = (@($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' }).Count -gt 0)
+    $anyThr = (@($r.Attrs | Where-Object { $_.Thr -ne 0 }).Count -gt 0)
+    $unknown = ($early -or $ssdOnly)
+    if ($r.Type -eq 'SSD') { if (-not $anyThr) { $unknown = $true } }
+    elseif ($r.Type -eq 'HDD') { if (-not $has56) { $unknown = $true } }
+    elseif (-not $has56 -and -not $anyThr) { $unknown = $true }
+    # 주의는 판정이 알 수 없음이 아닐 때만 (CrystalDiskInfo 는 알 수 없음이면 주의 이유를 보이지 않음)
+    $r.Caution = (-not $unknown -and $r.Type -eq 'HDD' -and @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and -not $_.FF -and $_.Raw16 -ge 1 }).Count -gt 0)
+    $r.Status = $(if ($bad.Count -or $r.Predict) { '나쁨' } elseif ($unknown) { '알 수 없음' } elseif ($r.Caution) { '주의' } else { '좋음' })
+    # 이유 (CrystalDiskInfo 형식): 나쁨 (번호) 이름 / 주의 [번호] 이름 : 원시값(32비트)
+    # 나쁨 줄은 상태가 나쁨일 때 임계값 아래인 항목 — 하드디스크는 CrystalDiskInfo 의 이유 목록(상태 목록에서 16 을 빼고 BE 를 더함), SSD 는 모든 항목(온도 포함)
+    $lines = @()
+    if ($r.Status -eq '나쁨' -and $r.ThrOk -and -not $early) {
+        $rIds = @(1..13) + @(0xBB..0xC1) + @(0xC3..0xD1) + @(0xD3, 0xD4) + @(0xDC..0xE4) + @(0xE6, 0xE7, 0xF0, 0xFA, 0xFE)
+        foreach ($a in $r.Attrs) { if ($a.Thr -ne 0 -and $a.Cur -lt $a.Thr -and ($r.Type -eq 'SSD' -or $rIds -contains [Convert]::ToInt32($a.Id, 16))) { $lines += "나쁨 ($($a.Id)) $(Get-AtaAttrName $a.Id)" } }
+    }
+    if ($r.Predict) { $lines += '나쁨 드라이브 자체 판정: 고장 예측 (SMART)' }
+    if ($r.Type -eq 'HDD' -and $r.Status -in '주의', '나쁨' -and -not $early) {
+        foreach ($a in @($r.Attrs | Where-Object { $_.Id -in '05', 'C5', 'C6' -and $_.Raw32 -ne 0 -and $_.Raw32 -ne [uint32]::MaxValue })) { $lines += "주의 [$($a.Id)] $(Get-AtaAttrName $a.Id) : $($a.Raw32)" }
+    }
+    $r.Reasons = @($lines)
+    # 지난 검사 대비 (CrystalDiskInfo 의 경고 기록처럼 하드디스크의 05·C5·C6, 케이블 오류 C7 은 모든 SATA 디스크)
+    $pv = Get-Prop $Disk 'SmartPrev'
+    if ($pv) {
+        $r.PrevT = [string](Get-Prop $pv 'T')
+        if ($r.Type -eq 'HDD') {
+            foreach ($x in @(@('05', 'R05'), @('C5', 'RC5'), @('C6', 'RC6'))) {
+                $o = Get-Num (Get-Prop $pv $x[1]); $nv = $r[$x[1]]
+                if ($null -ne $o -and $null -ne $nv -and [int]$nv -ne [int]$o) {
+                    $ln = "($($x[0])) $(Get-AtaAttrName $x[0]) [$([int]$o)->$nv]"
+                    if ([int]$nv -gt [int]$o) { $r.Grew += $ln } else { $r.Fell += $ln }
+                }
+            }
+        }
+        $o = Get-Num (Get-Prop $pv 'RC7'); if ($null -ne $o -and $null -ne $r.RC7 -and $r.RC7 -gt [int]$o) { $r.CrcGrew = $r.RC7 - [int]$o }
+    }
+    return $r
+}
+function Format-AtaSmartCell($Disk, [bool]$IsAdmin = $true) {
+    # 디스크 표의 SMART 칸: 좋음 / 주의 (재할당 8 · 대기 2) / 나쁨 (05) / 알 수 없음 (SATA 인데 관리자가 아니면 권한 필요 표시)
+    $s = Get-AtaSmartInfo $Disk
+    if (-not $s.Status) {
+        if (-not $IsAdmin -and (Format-DiskBus (Get-Prop $Disk 'Bus')) -match '(?i)^(SATA|ATA)$') { return '알 수 없음 (관리자 권한 필요)' }
+        return ''
+    }
+    if ($s.Status -eq '나쁨' -and $s.Bad.Count) { return "나쁨 ($(@($s.Bad) -join ', '))" }
+    if ($s.Status -eq '주의') { return "주의 (재할당 $([int]$s.R05) · 대기 $([int]$s.RC5) · 복구 불가 $([int]$s.RC6))" }
+    return $s.Status
+}
+function Format-AtaRaw($A) {
+    # 속성 표의 원시값: 횟수 항목은 10진수, 온도는 °C, 나머지는 CrystalDiskInfo 처럼 16진수 12자리
+    if ($A.Id -in '04', '05', '09', '0A', '0C', 'BB', 'BC', 'C4', 'C5', 'C6', 'C7') { return [string]$A.Raw32 }
+    $t = $A.Raw16 -band 0xFF
+    if ($A.Id -in 'C2', 'BE' -and $t -ge 1 -and $t -le 99) { return "$t °C" }
+    return ('{0:X12}' -f [uint64]$A.Raw)
+}
+function Get-AtaSmartHtml($Data) {
+    # 디스크별 SMART 속성 표 (CrystalDiskInfo 처럼 번호·이름·현재값·최악값·임계값·원시값) — SATA SMART 자료가 있는 디스크만
+    $out = ''
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        $s = Get-AtaSmartInfo $dk; if (-not @($s.Attrs).Count) { continue }
+        $rows = @($s.Attrs | ForEach-Object { [ordered]@{ Id = $_.Id; N = (Get-AtaAttrName $_.Id -Ui); C = $_.Cur; W = $_.Worst; T = $(if ($s.ThrOk) { $_.Thr } else { '---' }); R = (Format-AtaRaw $_) } })
+        $out += "<h4>$(HtmlEnc "SMART 속성: $(Get-Prop $dk 'Name') — $($s.Status)")</h4>" + (ConvertTo-HtmlTable $rows @('Id', 'N', 'C', 'W', 'T', 'R') @('ID', '속성 이름', '현재값', '최악값', '임계값', '원시값'))
+        if (@($s.Reasons).Count) { $out += "<p class='sub'>$(HtmlEnc (@($s.Reasons) -join ' / '))</p>" }
+    }
+    if ($out) { $out += "<p class='sub'>$(HtmlEnc '판정 기준: CrystalDiskInfo (하드디스크의 재할당·대기·복구 불가 섹터가 1 이상이면 주의, 현재값이 임계값보다 낮으면 나쁨). 원시값의 뜻은 제조사마다 다를 수 있음.')</p>" }
+    return $out
+}
+function Join-AtaSmartData($Drives, $DataRows, $ThrRows, $StatusRows) {
+    # root/wmi 실패 예측 자료를 디스크 번호(Win32_DiskDrive.Index)별로 묶음 (순수 함수)
+    # InstanceName 끝의 '_0' 같은 번호를 떼고 대소문자 무시로 PNPDeviceID 와 비교. 속성 표는 자료·임계 섹터가 모두 있는 SATA(ATA) 디스크만
+    # (임계값 자료는 ATA SMART 디스크에만 있음 — NVMe 등이 주는 다른 형식의 자료를 SATA 속성으로 잘못 읽지 않게)
+    $key = { param($s) ([string]$s -replace '_\d+$', '').ToUpperInvariant() }
+    $dm = @{}; foreach ($x in @(Get-Arr $DataRows)) { if ($null -ne (Get-Prop $x 'VendorSpecific') -and (Get-Prop $x 'Active') -ne $false) { $dm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $tm = @{}; foreach ($x in @(Get-Arr $ThrRows)) { if ($null -ne (Get-Prop $x 'VendorSpecific') -and (Get-Prop $x 'Active') -ne $false) { $tm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $sm = @{}; foreach ($x in @(Get-Arr $StatusRows)) { if ((Get-Prop $x 'Active') -ne $false) { $sm[(& $key (Get-Prop $x 'InstanceName'))] = $x } }
+    $out = @{}
+    foreach ($dr in @(Get-Arr $Drives)) {
+        $pk = ([string](Get-Prop $dr 'PNPDeviceID')).ToUpperInvariant(); $ix = Get-Num (Get-Prop $dr 'Index')
+        if (-not $pk -or $null -eq $ix) { continue }
+        $e = [ordered]@{ Data = ''; Thr = ''; Predict = $null }
+        if ($dm.ContainsKey($pk) -and $tm.ContainsKey($pk)) {
+            $db = [byte[]]@(Get-Arr (Get-Prop $dm[$pk] 'VendorSpecific')); $tb = [byte[]]@(Get-Arr (Get-Prop $tm[$pk] 'VendorSpecific'))
+            if ($db.Count -ge 362 -and $tb.Count -ge 362) { $e.Data = ConvertTo-HexString $db; $e.Thr = ConvertTo-HexString $tb }
+        }
+        if ($sm.ContainsKey($pk)) { $e.Predict = [bool](Get-Prop $sm[$pk] 'PredictFailure') }
+        if ($e.Data -or $null -ne $e.Predict) { $out[[string][int]$ix] = $e }
+    }
+    return $out
+}
+function Get-AtaSmartData {
+    # SATA(ATA) 디스크 SMART 원자료: Windows 기본 드라이버가 root/wmi 로 알려 주는 값 (읽기 전용, 보통 관리자 권한 필요 — 실패하면 빈 값)
+    # 세 가지를 따로 물어 하나가 없어도 나머지는 씀
+    $dd = @(); try { $dd = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop) } catch { return @{} }
+    $q = { param($c) try { @(Get-CimInstance -Namespace 'root/wmi' -ClassName $c -ErrorAction Stop) } catch { @() } }
+    return (Join-AtaSmartData $dd (& $q 'MSStorageDriver_FailurePredictData') (& $q 'MSStorageDriver_FailurePredictThresholds') (& $q 'MSStorageDriver_FailurePredictStatus'))
+}
+function Set-DataProp($Obj, [string]$Name, $Value) {
+    # 사전(새로 모은 자료)이든 JSON 에서 읽은 개체든 속성을 넣음
+    if ($null -eq $Obj) { return }
+    if ($Obj -is [System.Collections.IDictionary]) { $Obj[$Name] = $Value } else { $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
+}
+function Get-DiskHistoryRows($Data) {
+    # 이력에 남길 디스크별 값 (일련번호 대신 짧은 해시) — 다음 검사에서 불량 섹터·케이블 오류·NVMe 미디어 오류·고온 시간이 늘었는지 비교
+    return @(@(Get-Arr (Get-Prop $Data 'Disks')) | ForEach-Object {
+        $k = [string](Get-Prop $_ 'SmartKey')
+        if ($k) {
+            $s = Get-AtaSmartInfo $_; $n = Get-NvmeInfo $_
+            $row = [ordered]@{ K = $k; R05 = $s.R05; RC5 = $s.RC5; RC6 = $s.RC6; RC7 = $s.RC7 }
+            if ($n.H) { $row.ME = $n.H.MediaErr; $row.WT = $n.H.WarnMin; $row.CT = $n.H.CritMin }   # NVMe 미디어 오류·경고/위험 온도 이상 동작 분
+            if ($null -ne $s.R05 -or $null -ne $s.RC5 -or $null -ne $s.RC6 -or $null -ne $s.RC7 -or $n.H) { $row }
+        }
+    })
+}
+function Add-DiskBaseline($Data, $History) {
+    # 디스크마다 이 검사보다 앞선 가장 최근 기록의 값을 붙임 (SmartPrev) — 분석(Get-Diagnosis)은 순수하게 두고 -FromJson 으로 다시 만들어도 같은 결과
+    # 같은 디스크(모델·일련번호 해시)면 다른 PC 에서 검사한 기록도 비교 (매장에서 디스크만 옮겨 검사하는 경우)
+    $nowT = ConvertTo-Date (Get-Prop (Get-Prop $Data 'Meta') 'Created'); if (-not $nowT) { $nowT = Get-Date }
+    $hist = @(@(Get-Arr $History) | Where-Object { $t = ConvertTo-Date (Get-Prop $_ 'Created'); $t -and $t -lt $nowT } | Sort-Object { ConvertTo-Date (Get-Prop $_ 'Created') })
+    # 같은 모델·일련번호 해시를 쓰는 디스크가 둘 이상이면(일련번호를 복제한 싸구려 SSD·USB 브리지·RAID 상자) 어느 기록이 어느 디스크 것인지
+    # 알 수 없어 비교하지 않음 — 다른 디스크의 값과 비교하면 검사할 때마다 '늘어남'으로 잘못 나옴 (그 기록 안에서 겹쳐도 같음)
+    $disks = @(Get-Arr (Get-Prop $Data 'Disks'))
+    $kc = @{}; foreach ($dk in $disks) { $k = [string](Get-Prop $dk 'SmartKey'); if ($k) { $kc[$k] = 1 + [int]$kc[$k] } }
+    foreach ($dk in $disks) {
+        $k = [string](Get-Prop $dk 'SmartKey'); if (-not $k -or $kc[$k] -gt 1) { continue }
+        for ($i = $hist.Count - 1; $i -ge 0; $i--) {
+            $es = @(@(Get-Arr (Get-Prop $hist[$i] 'Disks')) | Where-Object { [string](Get-Prop $_ 'K') -eq $k })
+            if ($es.Count -gt 1) { break }
+            $e = $es | Select-Object -First 1
+            if ($e) {
+                Set-DataProp $dk 'SmartPrev' ([ordered]@{ T = (Format-T (ConvertTo-Date (Get-Prop $hist[$i] 'Created'))); R05 = (Get-Num (Get-Prop $e 'R05')); RC5 = (Get-Num (Get-Prop $e 'RC5')); RC6 = (Get-Num (Get-Prop $e 'RC6')); RC7 = (Get-Num (Get-Prop $e 'RC7')); ME = (Get-Num (Get-Prop $e 'ME')); WT = (Get-Num (Get-Prop $e 'WT')); CT = (Get-Num (Get-Prop $e 'CT')) })
+                break
+            }
+        }
+    }
+}
+$script:NvmeSource = @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class PCCheckNvme {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle device, uint code, [In] byte[] inBuffer, int inSize, [Out] byte[] outBuffer, int outSize, out int returned, IntPtr overlapped);
+    // IOCTL_STORAGE_QUERY_PROPERTY: 장치 정보를 묻기만 하는 질의 (FILE_ANY_ACCESS — 읽기·쓰기 권한이 필요 없음)
+    public const uint QueryProperty = 0x002D1400;
+    // \\.\PhysicalDriveN 을 접근 권한 0 으로 열어(읽기·쓰기 권한 없이, 다른 프로그램과 공유) 질의만 보냄. 실패하면 null 과 Win32 오류 번호
+    public static byte[] Query(int disk, int[] words, int size, out int error) {
+        error = 0;
+        byte[] input = new byte[size];
+        for (int i = 0; i < words.Length && i * 4 + 4 <= size; i++) { Buffer.BlockCopy(BitConverter.GetBytes(words[i]), 0, input, i * 4, 4); }
+        byte[] output = new byte[size];
+        using (SafeFileHandle h = CreateFileW("\\\\.\\PhysicalDrive" + disk.ToString(), 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (h.IsInvalid) { error = Marshal.GetLastWin32Error(); return null; }
+            int got;
+            if (!DeviceIoControl(h, QueryProperty, input, size, output, size, out got, IntPtr.Zero)) { error = Marshal.GetLastWin32Error(); return null; }
+            if (got <= 0) { error = -1; return null; }
+            if (got < size) { byte[] part = new byte[got]; Array.Copy(output, part, got); return part; }
+            return output;
+        }
+    }
+}
+'@
+function Get-NvmeRequest([int]$PropertyId, [int]$DataType, [int]$Value, [int]$Length) {
+    # IOCTL_STORAGE_QUERY_PROPERTY 요청 앞 48바이트 (DWORD 12개): STORAGE_PROPERTY_QUERY{속성 번호, 표준 질의 0}
+    # + STORAGE_PROTOCOL_SPECIFIC_DATA{NVMe 3, 자료 종류(1 = Identify, 2 = 로그), 요청 값, 하위 값 0(로그 안 위치 — 0 이어야 함), 자료 위치 40, 자료 길이, 나머지 0}
+    return @($PropertyId, 0, 3, $DataType, $Value, 0, 40, $Length, 0, 0, 0, 0)
+}
+function Get-NvmeReplyData($Buf, [int]$Min) {
+    # 응답 확인 (Microsoft 예제와 같게): 앞 48바이트(STORAGE_PROTOCOL_DATA_DESCRIPTOR)의 Version·Size 가 48,
+    # 자료 위치(바이트 24) 40 이상, 자료 길이(바이트 28) $Min 이상, 자료가 버퍼 안 → 자료 $Min 바이트 (아니면 $null)
+    $b = [byte[]]@(Get-Arr $Buf)
+    if ($b.Count -lt 48 + $Min) { return $null }
+    $off = [long][BitConverter]::ToUInt32($b, 24); $len = [long][BitConverter]::ToUInt32($b, 28)
+    if ([BitConverter]::ToUInt32($b, 0) -ne 48 -or [BitConverter]::ToUInt32($b, 4) -ne 48 -or $off -lt 40 -or $len -lt $Min -or (8 + $off + $Min) -gt $b.Count) { return $null }
+    $r = New-Object byte[] $Min; [Array]::Copy($b, [int](8 + $off), $r, 0, $Min)
+    return , $r
+}
+function Get-NvmeHealthRaw([int]$Disk) {
+    # NVMe 건강 로그(SMART/Health 정보 로그 02h, 512바이트) + 경고·위험 온도 기준 — 읽기 전용 질의, 관리자 권한 없이도 됨
+    # Log = 로그 16진 글자 (못 읽으면 ''), Err = 못 읽은 이유 (Win32 오류 번호: 5 권한 없음, 2 장치 없음, 1·50·87 드라이버가 지원 안 함 ·
+    #   -1 빈 응답 · -2 응답 형식이 다름 · -3 질의를 실행하지 못함 — 보안 프로그램이 질의 코드 준비를 막는 등)
+    # WcK·CcK = Identify Controller 의 경고(WCTEMP)·위험(CCTEMP) 온도 (켈빈, 0 = 알려 주지 않음) — 일련번호 등 다른 Identify 자료는 저장하지 않음
+    $out = [ordered]@{ Log = ''; Err = 0; WcK = $null; CcK = $null }
+    try {
+        if (-not ('PCCheckNvme' -as [type])) { Add-Type -TypeDefinition $script:NvmeSource -ErrorAction Stop }
+        foreach ($prop in 50, 49) {   # 장치 단위(50, Microsoft 예제) 먼저, 안 되면 컨트롤러 단위(49, CrystalDiskInfo·LibreHardwareMonitor)
+            $e = 0; $log = Get-NvmeReplyData ([PCCheckNvme]::Query($Disk, [int[]](Get-NvmeRequest $prop 2 2 512), 560, [ref]$e)) 512
+            if ($log) { $out.Log = ConvertTo-HexString $log; $out.Err = 0; break }
+            $out.Err = $(if ($e) { $e } else { -2 })
+            if ($e -eq 2 -or $e -eq 5) { break }   # 디스크 없음·권한 없음은 다시 물어도 같음
+        }
+        if ($out.Log) {
+            $e = 0; $idf = Get-NvmeReplyData ([PCCheckNvme]::Query($Disk, [int[]](Get-NvmeRequest 49 1 1 4096), 4144, [ref]$e)) 4096
+            if ($idf) { $out.WcK = [int][BitConverter]::ToUInt16($idf, 266); $out.CcK = [int][BitConverter]::ToUInt16($idf, 268) }
+        }
+    } catch { if (-not $out.Err -and -not $out.Log) { $out.Err = -3 }; Write-PCLog "nvme health ($Disk): $($_.Exception.Message)" }
+    return $out
+}
+function Get-U128([byte[]]$B, [int]$O) {
+    # 16바이트 작은 자리부터 (128비트 카운터) → 실수. 위 64비트가 0 이 아니어도(2^64 이상) 크기를 잃지 않게
+    return ([double][BitConverter]::ToUInt64($B, $O) + [double][BitConverter]::ToUInt64($B, $O + 8) * 18446744073709551616.0)
+}
+function ConvertFrom-NvmeHealthLog($Bytes) {
+    # NVMe SMART/Health 정보 로그(512바이트, 작은 자리부터) 해석 (순수 함수, NVMe 규격 · Windows nvme.h 의 위치)
+    # 온도는 켈빈 − 273 (Microsoft 예제·CrystalDiskInfo 와 같게, 0 = 알려 주지 않음), 읽은·쓴 양은 1000 × 512 바이트 단위
+    $b = [byte[]]@(Get-Arr $Bytes); if ($b.Count -lt 512) { return $null }
+    $k = [int][BitConverter]::ToUInt16($b, 1)
+    return [ordered]@{
+        Crit = [int]$b[0]; TempC = $(if ($k -gt 0) { $k - 273 } else { $null }); Spare = [int]$b[3]; SpareThr = [int]$b[4]; Used = [int]$b[5]
+        ReadUnits = (Get-U128 $b 32); WriteUnits = (Get-U128 $b 48); PowerCycles = (Get-U128 $b 112); PowerOnHours = (Get-U128 $b 128)
+        Unsafe = (Get-U128 $b 144); MediaErr = (Get-U128 $b 160); ErrLog = (Get-U128 $b 176)
+        WarnMin = [long][BitConverter]::ToUInt32($b, 192); CritMin = [long][BitConverter]::ToUInt32($b, 196)
+    }
+}
+function Get-NvmeInfo($Disk) {
+    # NVMe 건강 판정 (CrystalDiskInfo 9.x 의 NVMe 규칙 그대로, 순수 함수):
+    # 가상 디스크(이름이 Parallels·VMware·QEMU 로 시작) = 알 수 없음, 위험 경고 비트가 하나라도 있으면 나쁨,
+    # 예비 공간 기준이 1~100 일 때 예비 공간 < 기준 = 나쁨, 같으면(기준 100 제외) 주의, 남은 수명(100 − 사용률, 0 아래는 0) 10% 이하 = 주의 (수명만으로 나쁨은 아님), 그 밖은 좋음
+    # 미디어 오류·온도는 CrystalDiskInfo 처럼 상태에 넣지 않고 진단 안내로 따로. 지난 검사 값(SmartPrev)이 있으면 늘어난 양
+    $r = [ordered]@{ Status = ''; H = $null; Bits = @(); Life = $null; WarnC = $null; CritC = $null; Err = 0; MeGrew = 0; WtGrew = 0; CtGrew = 0; PrevMe = $null; PrevT = '' }
+    $nv = Get-Prop $Disk 'Nvme'; if (-not $nv) { return $r }
+    $e = Get-Num (Get-Prop $nv 'Err'); if ($null -ne $e) { $r.Err = [int]$e }
+    $h = ConvertFrom-NvmeHealthLog (ConvertFrom-HexBytes ([string](Get-Prop $nv 'Log'))); if (-not $h) { return $r }
+    $r.H = $h; $r.Life = [int][math]::Max(0, 100 - $h.Used)
+    $wk = Get-Num (Get-Prop $nv 'WcK'); if ($wk -gt 0) { $r.WarnC = [int]$wk - 273 }
+    $ck = Get-Num (Get-Prop $nv 'CcK'); if ($ck -gt 0) { $r.CritC = [int]$ck - 273 }
+    $names = @('예비 공간 부족', '온도 이상', '신뢰성 저하', '읽기 전용 전환', '백업 장치 고장', '영구 메모리 읽기 전용')
+    $r.Bits = @(for ($i = 0; $i -lt 6; $i++) { if ($h.Crit -band (1 -shl $i)) { $names[$i] } })
+    if ($h.Crit -band 0xC0) { $r.Bits += ('기타 경고 0x{0:X2}' -f ($h.Crit -band 0xC0)) }
+    $thrOk = ($h.SpareThr -ge 1 -and $h.SpareThr -le 100)
+    $r.Status = $(if ([string](Get-Prop $Disk 'Name') -match '^(Parallels|VMware|QEMU)') { '알 수 없음' }
+        elseif ($h.Crit -ne 0) { '나쁨' } elseif ($thrOk -and $h.Spare -lt $h.SpareThr) { '나쁨' }
+        elseif ($thrOk -and $h.SpareThr -ne 100 -and $h.Spare -eq $h.SpareThr) { '주의' } elseif ($r.Life -le 10) { '주의' } else { '좋음' })
+    $pv = Get-Prop $Disk 'SmartPrev'
+    if ($pv) {
+        $r.PrevT = [string](Get-Prop $pv 'T')
+        $o = Get-Num (Get-Prop $pv 'ME'); if ($null -ne $o) { $r.PrevMe = $o; if ($h.MediaErr -gt $o) { $r.MeGrew = $h.MediaErr - $o } }
+        $o = Get-Num (Get-Prop $pv 'WT'); if ($null -ne $o -and $h.WarnMin -gt $o) { $r.WtGrew = $h.WarnMin - $o }
+        $o = Get-Num (Get-Prop $pv 'CT'); if ($null -ne $o -and $h.CritMin -gt $o) { $r.CtGrew = $h.CritMin - $o }
+    }
+    return $r
+}
+function Format-NvmeCell($Disk) {
+    # 디스크 표 SMART 칸의 NVMe 값: 좋음 (수명 99%) / 주의 (수명 8%) / 나쁨 (신뢰성 저하) / 못 읽었으면 이유
+    $i = Get-NvmeInfo $Disk
+    if (-not $i.Status) {
+        if (-not (Get-Prop $Disk 'Nvme')) { return '' }
+        if ($i.Err -eq 5) { return '알 수 없음 (관리자 권한 필요)' }
+        if ($i.Err -in 1, 50, 87, -1, -2) { return '알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)' }
+        return '알 수 없음 (NVMe 건강 정보를 읽지 못함)'   # 장치를 못 찾음·질의를 실행하지 못함 등 — 드라이버 탓으로 단정하지 않음
+    }
+    if ($i.Status -eq '나쁨' -and @($i.Bits).Count) { return "나쁨 ($(@($i.Bits) -join ' · '))" }
+    if ($i.Status -eq '나쁨') { return "나쁨 (예비 공간 $($i.H.Spare)% · 교체 기준 $($i.H.SpareThr)%)" }
+    if ($i.Status -eq '알 수 없음') { return '알 수 없음' }
+    return "$($i.Status) (수명 $($i.Life)%)"
+}
+function Format-DiskSmartCell($Disk, [bool]$IsAdmin = $true) {
+    # SMART 칸: NVMe 건강 로그를 읽었으면 그 판정 (Windows 가 같은 위험 경고로 알리는 실패 예측의 '나쁨'만 보이면 이유가 가려짐),
+    # 아니면 SATA 속성 판정, 그것도 없으면 NVMe 를 못 읽은 이유
+    if ((Get-NvmeInfo $Disk).H) { return (Format-NvmeCell $Disk) }
+    $a = Format-AtaSmartCell $Disk $IsAdmin; if ($a) { return $a }
+    return (Format-NvmeCell $Disk)
+}
+function Get-DiskWear($Disk) {
+    # SSD 마모(수명 사용률 %): NVMe 건강 로그의 사용률이 있으면 그것 (Windows 의 Wear 는 NVMe 에서 0 으로 나오는 경우가 많음), 없으면 Windows 값
+    $i = Get-NvmeInfo $Disk; if ($i.H) { return [int]$i.H.Used }
+    return (Get-Num (Get-Prop $Disk 'WearPct'))
+}
+function Get-DiskTempC($Disk) {
+    # 현재 온도: Windows 값, 없으면 NVMe 건강 로그 (관리자 권한 없이도 읽힘 — 0 이하·100 넘음은 잘못된 값으로 봄, CrystalDiskInfo 와 같게)
+    $t = Get-Num (Get-Prop $Disk 'TempC'); if ($null -ne $t -and $t -gt 0) { return $t }
+    $i = Get-NvmeInfo $Disk; if ($i.H -and $null -ne $i.H.TempC -and $i.H.TempC -gt 0 -and $i.H.TempC -le 100) { return $i.H.TempC }
+    return $t
+}
+function Get-DiskTempLimit($Disk) {
+    # 온도 경고 기준: 하드디스크 55°C, NVMe 는 드라이브가 정한 경고 온도(WCTEMP, 50~100°C 일 때), 그 밖 SSD 70°C
+    if ((Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$') { return 55 }
+    $w = (Get-NvmeInfo $Disk).WarnC; if ($null -ne $w -and $w -ge 50 -and $w -le 100) { return $w }
+    return 70
+}
+function Get-DiskPowerOnHours($Disk) {
+    # 사용 시간: Windows 값, 없으면(NVMe 는 보통 비어 있음) NVMe 건강 로그
+    $p = Get-Prop $Disk 'PowerOnHours'; if ($null -ne (Get-Num $p)) { return $p }
+    $i = Get-NvmeInfo $Disk; if ($i.H) { return (Format-NvmeNum $i.H.PowerOnHours) }
+    return $p
+}
+function Format-NvmeNum($v) {
+    # NVMe 128비트 카운터를 정수 글자로 (long 범위를 넘는 잘못된 값이어도 예외 없이)
+    return ([double]$v).ToString('0', [Globalization.CultureInfo]::InvariantCulture)
+}
+function Format-NvmeTB($Units) {
+    # NVMe 읽은·쓴 양 (1 단위 = 1000 × 512 바이트) → TB (10^12 바이트, 소수 둘째 자리, 지수 표기 없이)
+    return ([double]$Units * 512000 / 1e12).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture)
+}
+function Get-NvmeHtml($Data) {
+    # 디스크별 NVMe 건강 정보 (CrystalDiskInfo 의 NVMe 항목처럼) — 건강 로그를 읽은 NVMe 디스크만
+    $out = ''
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        $i = Get-NvmeInfo $dk; if (-not $i.H) { continue }
+        $h = $i.H
+        $kv = @(
+            @('위험 경고', $(if (@($i.Bits).Count) { ('0x{0:X2} ' -f $h.Crit) + (@($i.Bits) -join ' · ') } else { '정상 (0x00)' })),
+            @('현재 온도', $(if ($null -ne $h.TempC) { "$($h.TempC) °C" } else { '-' })),
+            @('경고·위험 온도 기준 (드라이브)', "$(if ($null -ne $i.WarnC) { "$($i.WarnC) °C" } else { '-' }) / $(if ($null -ne $i.CritC) { "$($i.CritC) °C" } else { '-' })"),
+            @('예비 공간 (교체 기준)', "$($h.Spare)% ($($h.SpareThr)%)"),
+            @('수명 사용률 (남은 수명)', "$($h.Used)% ($($i.Life)%)"),
+            @('읽은 양', "$(Format-NvmeTB $h.ReadUnits) TB"), @('쓴 양', "$(Format-NvmeTB $h.WriteUnits) TB"),
+            @('전원 켠 횟수', (Format-NvmeNum $h.PowerCycles)), @('전원 켜진 시간', "$(Format-NvmeNum $h.PowerOnHours) h"),
+            @('비정상 종료 (전원 끊김)', (Format-NvmeNum $h.Unsafe)), @('미디어·무결성 오류', (Format-NvmeNum $h.MediaErr)), @('오류 기록 수', (Format-NvmeNum $h.ErrLog)),
+            @('경고 온도 이상 동작', "$($h.WarnMin) 분"), @('위험 온도 이상 동작', "$($h.CritMin) 분"))
+        $out += "<h4>$(HtmlEnc "NVMe 건강 정보: $(Get-Prop $dk 'Name') — $($i.Status)")</h4><table class=`"kv`">" + (($kv | ForEach-Object { "<tr><td>$(HtmlEnc $_[0])</td><td>$(HtmlEnc $_[1])</td></tr>" }) -join '') + '</table>'
+    }
+    if ($out) { $out += "<p class='sub'>$(HtmlEnc '판정 기준: CrystalDiskInfo (위험 경고가 있거나 예비 공간이 교체 기준보다 적으면 나쁨, 예비 공간이 기준과 같거나 남은 수명이 10% 이하이면 주의). 1 TB = 10^12 바이트.')</p>" }
+    return $out
+}
 function Get-DiskStatus($Disk) {
     # CrystalDiskInfo 의 건강 상태처럼 한 단어로: 좋음 / 주의 / 나쁨 (정보가 하나도 없으면 빈 값)
-    $h = [string](Get-Prop $Disk 'Health'); $we = Get-Num (Get-Prop $Disk 'WearPct')
-    $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-Num (Get-Prop $Disk 'TempC')
-    $hdd = (Format-DiskMedia (Get-Prop $Disk 'Media')) -match '(?i)^HDD$'
-    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or ($null -ne $we -and $we -ge 98)) { return '나쁨' }
-    if ($h -match '^(Warning|1)$' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge $(if ($hdd) { 55 } else { 70 }))) { return '주의' }
-    if ($h -match '^(Healthy|0)$' -or $null -ne $we) { return '좋음' }
+    $h = [string](Get-Prop $Disk 'Health'); $we = Get-DiskWear $Disk   # NVMe 는 건강 로그의 사용률 (Windows Wear 는 0 으로 나오는 경우가 많음)
+    $re = Get-Num (Get-Prop $Disk 'ReadErr'); $wr = Get-Num (Get-Prop $Disk 'WriteErr'); $tc = Get-DiskTempC $Disk
+    $sm = (Get-AtaSmartInfo $Disk).Status   # SATA SMART 속성 판정 (CrystalDiskInfo 기준, 자료가 있을 때만)
+    $nv = (Get-NvmeInfo $Disk).Status   # NVMe 건강 로그 판정 (CrystalDiskInfo 기준, 읽었을 때만)
+    # 마모(쓰기 수명 사용률)는 수명 추정일 뿐 고장 상태가 아님 — '나쁨'은 드라이브가 알린 상태 이상·SMART 임계값 아래·자체 고장 예측으로만 (마모 80% 이상은 '주의')
+    if (($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$') -or $sm -eq '나쁨' -or $nv -eq '나쁨') { return '나쁨' }
+    if ($h -match '^(Warning|1)$' -or $sm -eq '주의' -or $nv -eq '주의' -or ($null -ne $we -and $we -ge 80) -or ($null -ne $re -and $re -gt 0) -or ($null -ne $wr -and $wr -gt 0) -or ($null -ne $tc -and $tc -ge (Get-DiskTempLimit $Disk))) { return '주의' }
+    if ($h -match '^(Healthy|0)$' -or $null -ne $we -or $sm -eq '좋음' -or $nv -eq '좋음') { return '좋음' }
     return ''
 }
 function Measure-FileReadSpeed([string]$Path, [int]$MaxMB = 128, [double]$MaxSec = 2.0) {
@@ -757,7 +1780,7 @@ function Get-BatteryWearPct($Battery) {
 function Get-PartsSummary($Data) {
     # AIDA64 요약처럼 부품을 한눈에 (보고서 위쪽 표) — 항목·내용 쌍
     $s = Get-Prop $Data 'System'; $rows = @()
-    $cpu = [string](Get-Prop $s 'CPU'); if ($cpu) { $rows += , @('CPU', "$cpu$(if (Get-Prop $s 'Cores') { " ($(Get-Prop $s 'Cores')C/$(Get-Prop $s 'Threads')T)" })") }
+    $cpu = [string](Get-Prop $s 'CPU'); if ($cpu) { $rows += , @('CPU', "$cpu$(if (Get-Prop $s 'Cores') { " ($(Get-Prop $s 'Cores')C/$(Get-Prop $s 'Threads')T)" })$(if ($mcv = [string](Get-Prop $s 'Microcode')) { " · 마이크로코드 $mcv" })") }
     $mb = [string](Get-Prop $s 'Board'); if ($mb) { $rows += , @('메인보드', "$mb$(if (Get-Prop $s 'BIOS') { " · BIOS $(Get-Prop $s 'BIOS')" })") }
     $dm = @(Get-Arr (Get-Prop $Data 'Dimms'))
     if ($dm.Count) {
@@ -766,9 +1789,9 @@ function Get-PartsSummary($Data) {
         $ty = [string](Get-Prop $dm[0] 'DDR'); $sp = [int](Get-Num (Get-Prop $dm[0] 'ConfiguredMHz'))
         $rows += , @('RAM', "$tot GB ($sizes GB$(if ($ty) { ", $ty" })$(if ($sp -gt 0) { "-$sp" }))")
     } elseif (Get-Num (Get-Prop $s 'RamGB')) { $rows += , @('RAM', "$(Get-Prop $s 'RamGB') GB") }
-    $gp = @(Get-Arr (Get-Prop $Data 'Gpus') | ForEach-Object { "$(Get-Prop $_ 'Name')$(if (Get-Num (Get-Prop $_ 'VramGB')) { " ($(Get-Prop $_ 'VramGB') GB)" })" })
+    $gp = @(Get-Arr (Get-Prop $Data 'Gpus') | ForEach-Object { "$(Get-GpuLabel $_)$(if (Get-Num (Get-Prop $_ 'VramGB')) { " ($(Get-Prop $_ 'VramGB') GB)" })" })
     if ($gp.Count) { $rows += , @('그래픽카드', ($gp -join ' / ')) }
-    $dk = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { $st = Get-DiskStatus $_; "$(Get-Prop $_ 'Name') $(Get-Prop $_ 'SizeGB') GB ($(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus')))$(if ($st) { " [$st]" })" })
+    $dk = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { $st = Get-DiskStatus $_; $ni = Get-NvmeInfo $_; "$(Get-Prop $_ 'Name') $(Get-Prop $_ 'SizeGB') GB ($(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus')))$(if ($st) { " [$st]" })$(if ($ni.H) { " · 누적 쓰기 $(Format-NvmeTB $ni.H.WriteUnits) TB" })" })   # 쓴 양 = 중고 SSD 사용량 (NVMe 건강 로그)
     $rd = Get-Num (Get-Prop (Get-Prop $Data 'DiskRead') 'MBps')
     if ($dk.Count) { $rows += , @('저장장치', (($dk -join ' / ') + $(if ($null -ne $rd) { " · 읽기 $rd MB/s" } else { '' }))) }
     if (Test-Laptop $Data) {
@@ -784,6 +1807,12 @@ function Test-Laptop($Data) {
     return [bool](@(Get-Arr (Get-Prop $Data 'Gpus') | Where-Object { [string](Get-Prop $_ 'Name') -match '(?i)\b(Laptop|Mobile)\b|Max-Q' }).Count)
 }
 # 노트북은 교체용 파워가 없으므로 '파워' 원인을 어댑터·배터리 안내로
+$script:LaptopGpuSteps = @(
+    '그래픽카드 오버클럭/언더볼트 설정 해제 (MSI Afterburner 기본값)',
+    'VRAM 검사(memtest_vulkan) 10분 이상 실행 → error 가 나오면 VRAM 불량',
+    '노트북 제조사 사이트에서 그래픽 드라이버·BIOS 업데이트',
+    '그래도 반복되면 노트북 제조사 서비스센터 점검 (진단 보고서 첨부)'
+)
 $script:LaptopPowerSteps = @(
     '정품(같은 와트 수) 전원 어댑터로 연결해 보기 — 와트 수가 낮은 충전기는 고부하에서 꺼짐',
     '배터리 상태 확인: 명령 프롬프트에서 powercfg /batteryreport (마모가 심하면 배터리 교체)',
@@ -814,7 +1843,8 @@ function Get-PsuEstimate($Data) {
             $nmN = ($nm -replace '\((R|TM)\)', ' ' -replace '\s+', ' ')   # 'Intel(R) Arc(TM) A770' → 'Intel Arc A770'
             $w = 0.0
             foreach ($t in $tbl) { if ($nmN -match [regex]::Escape($t[0])) { $w = [double]$t[1]; $srcs += '모델 대표값'; break } }
-            if ($w -le 0 -and (Get-Prop $g 'Vendor') -in 'NVIDIA', 'AMD' -and $nm -notmatch 'Graphics$|Vega \d+ Graphics|Radeon\(TM\) Graphics') { $w = 200.0; $srcs += '일반 그래픽카드 가정' }
+            # 기본 디스플레이 드라이버로 동작하는 AMD 는 내장 그래픽(APU)일 수 있어 가정하지 않음 (NVIDIA 는 PC 에서 별도 그래픽카드)
+            if ($w -le 0 -and (Get-Prop $g 'Vendor') -in 'NVIDIA', 'AMD' -and $nm -notmatch 'Graphics$|Vega \d+ Graphics|Radeon\(TM\) Graphics' -and -not ((Get-Prop $g 'Basic') -eq $true -and (Get-Prop $g 'Vendor') -ne 'NVIDIA')) { $w = 200.0; $srcs += '일반 그래픽카드 가정' }
             $sum += $w
         }
         if ($sum -gt 0) { $gpuW = $sum; $gpuSrc = $(if ($srcs -contains '모델 대표값') { '모델 대표값' } else { '일반 그래픽카드 가정' }) }
@@ -873,12 +1903,12 @@ function Get-Diagnosis {
 
     # ---- 1) 블루스크린 코드 모으기 (이벤트 + 덤프, 같은 사건은 중복 제거)
     $crashes = New-Object System.Collections.ArrayList
-    foreach ($b in $bugEv) { $c = Format-BugCode (Get-Prop $b 'Code'); [void]$crashes.Add(@{ T = (ConvertTo-Date (Get-Prop $b 'T')); Code = $c }) }
+    foreach ($b in $bugEv) { $c = Format-BugCode (Get-Prop $b 'Code'); [void]$crashes.Add(@{ T = (ConvertTo-Date (Get-Prop $b 'T')); Code = $c; Params = @(Get-Arr (Get-Prop $b 'Params')) }) }
     foreach ($d in $dumps) {
-        $t = ConvertTo-Date (Get-Prop $d 'T'); $c = Format-BugCode (Get-Prop $d 'Code')
+        $t = ConvertTo-Date (Get-Prop $d 'T'); $c = Format-BugCode (Get-Prop $d 'Code'); $dp = @(Get-Arr (Get-Prop $d 'Params'))
         $dup = $false
-        foreach ($x in $crashes) { if ($x.T -and $t -and [math]::Abs(($x.T - $t).TotalMinutes) -lt 30) { $dup = $true; if (-not $x.Code) { $x.Code = $c }; break } }
-        if (-not $dup) { [void]$crashes.Add(@{ T = $t; Code = $c }) }
+        foreach ($x in $crashes) { if ($x.T -and $t -and [math]::Abs(($x.T - $t).TotalMinutes) -lt 30) { $dup = $true; if (-not $x.Code) { $x.Code = $c }; if (-not @($x.Params).Count) { $x.Params = $dp }; break } }
+        if (-not $dup) { [void]$crashes.Add(@{ T = $t; Code = $c; Params = $dp }) }
     }
     $powerLoss = @(); $bsod41 = @()
     foreach ($s in $shut) {
@@ -923,7 +1953,12 @@ function Get-Diagnosis {
             $bi = Get-BugInfo $k
             $parts += "$k $($bi.N) $($codeCount[$k])회"
             $mult = [math]::Min(3, $codeCount[$k])
-            foreach ($wk in $bi.W.Keys) { & $add $wk ($bi.W[$wk] * $mult) $(if ($bi.W[$wk] -ge 8) { "블루스크린 $k ($($bi.N))" } else { '' }) }
+            # 0x7A·0x77 인데 입출력 상태가 메모리 자원 부족(0xC000009A)이면 디스크 고장이 아님 — 그 블루스크린은 디스크 점수에서 뺌 (블루스크린 표의 해석과 같게)
+            $nRes = $(if ($k -in '0x7A', '0x77') { @($crashes | Where-Object { $_.Code -eq $k -and (Get-InpageKey $k $_.Params) -eq 'resource' }).Count } else { 0 })
+            foreach ($wk in $bi.W.Keys) {
+                $m2 = $(if ($wk -eq 'DISK' -and $nRes) { [math]::Min(3, [math]::Max(0, $codeCount[$k] - $nRes)) } else { $mult })
+                if ($m2 -gt 0) { & $add $wk ($bi.W[$wk] * $m2) $(if ($bi.W[$wk] -ge 8) { "블루스크린 $k ($($bi.N))" } else { '' }) }
+            }
         }
         if ($codeCount.Count -ge 3 -and $crashes.Count -ge 3) {
             & $add 'RAM' 12 '블루스크린 코드가 매번 다름 (RAM 불량의 전형적 특징)'
@@ -957,6 +1992,10 @@ function Get-Diagnosis {
         }
         & $find $(if ($gpuCount -ge 3) { 'bad' } else { 'warn' }) 'GPU_DRIVER' "그래픽 드라이버 오류 $gpuCount 건" $detail ([math]::Min(25, 4 * $gpuCount))
     }
+    # ---- 4-1) 장치 관리자 문제 장치 (그래픽카드 코드 43·기본 디스플레이 드라이버, 저장장치 컨트롤러, 주변 장치)
+    $dvp = Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $sys 'IsVM')) ($gpuCount -gt 0) ($crashes.Count -gt 0) (Test-Laptop $Data)
+    foreach ($dvpP in $dvp.Points) { & $add $dvpP.Cause $dvpP.Pts $dvpP.Reason }
+    foreach ($dvpF in $dvp.Findings) { & $find $dvpF.Level $dvpF.Category $dvpF.Title $dvpF.Detail $dvpF.Penalty }
 
     # ---- 5) 상관관계: 그래픽 오류 직후 꺼짐/블루스크린
     $gpuTimes = @($gpuEv | ForEach-Object { ConvertTo-Date (Get-Prop $_ 'T') } | Where-Object { $_ })
@@ -1084,6 +2123,8 @@ function Get-Diagnosis {
     }
 
     # ---- 9) 디스크
+    # 내부 디스크의 고장 예측 기록(disk 52)이 있으면 아래 52 안내로만 (SMART 자체 판정과 겹쳐 두 번 세지 않음)
+    $has52 = (@($diskEv | Where-Object { [string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52 }).Count -gt 0)
     foreach ($dk in $disks) {
         $h = [string](Get-Prop $dk 'Health')
         # USB 메모리·외장 SSD·카드는 PC 꺼짐·블루스크린의 원인이 아니므로 디스크 원인 점수 없이 안내만 (자료 보호용)
@@ -1099,8 +2140,77 @@ function Get-Diagnosis {
             & $add 'DISK' 50 "디스크 상태 이상: $(Get-Prop $dk 'Name')"
             & $find 'bad' 'DISK' "디스크 상태 이상: $(Get-Prop $dk 'Name')" "상태: $h — 즉시 백업하세요." 30
         }
-        $we = Get-Num (Get-Prop $dk 'WearPct')
-        if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '교체를 준비하세요.' 10 }
+        # SATA SMART 속성 (CrystalDiskInfo 기준): 현재값이 임계값 아래 = 나쁨, 하드디스크의 재할당·대기·복구 불가 섹터 = 주의, 지난 검사보다 늘면 위험
+        $sm = Get-AtaSmartInfo $dk; $dn = Get-Prop $dk 'Name'
+        $pt = ([string]$sm.PrevT).Replace('T', ' '); if ($pt.Length -gt 16) { $pt = $pt.Substring(0, 16) }
+        $ptx = $(if ($pt) { "지난 검사 ($pt) 뒤" } else { '지난 검사 뒤' })
+        if (@($sm.Bad).Count) {
+            & $add 'DISK' 50 "SMART 임계값 아래: $dn"
+            # 이유 줄에 나쁨 항목이 없으면(16 처럼 CrystalDiskInfo 이유 목록에 없는 항목) 번호·이름으로
+            $bw = @($sm.Reasons | Where-Object { $_ -like '나쁨 `(*' })
+            if (-not $bw.Count) { $bw = @($sm.Bad | ForEach-Object { '나쁨 ' + [char]40 + $_ + [char]41 + ' ' + (Get-AtaAttrName $_) }) }
+            $bwt = (@($bw) + @($sm.Reasons | Where-Object { $bw -notcontains $_ })) -join ' / '
+            & $find 'bad' 'DISK' "디스크 SMART 항목이 임계값 아래 ($dn)" "$bwt. 드라이브가 정한 한계를 넘었습니다 — 즉시 백업하고 디스크를 교체하세요." 30
+        }
+        # NVMe 건강 로그를 읽었으면 위험 경고 바이트가 드라이브 자체 경고 (Windows 의 실패 예측도 같은 경고에서 옴 — 아래 NVMe 안내로만, 온도만이면 과열 안내로만)
+        $ni = Get-NvmeInfo $dk; $nvCrit = ($ni.H -and $ni.Status -ne '알 수 없음' -and $ni.H.Crit -ne 0)
+        # 드라이브 자체 고장 예측 (Windows 기록 52 가 없을 때 — 기록이 지워졌거나 기간 밖), Windows 상태가 이미 '이상'이면 그 안내로
+        if ($sm.Predict -and -not $nvCrit -and -not $has52 -and -not ($h -and $h -notmatch '^(Healthy|0|Unknown|5|Warning|1)$')) {
+            & $add 'DISK' 40 '디스크가 스스로 고장을 예측함 (SMART)'
+            & $find 'bad' 'DISK' "디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업 ($dn)" '드라이브가 SMART 로 곧 고장 날 수 있다고 알렸습니다. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요.' 20
+        }
+        if (@($sm.Grew).Count) {
+            & $add 'DISK' 40 "불량 섹터 증가: $dn"
+            & $find 'bad' 'DISK' "불량 섹터가 늘어나는 중 ($dn)" "$ptx 늘어남: $(@($sm.Grew) -join ' / '). 하드디스크가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요." 25
+        } elseif ($sm.Caution -and -not @($sm.Bad).Count) {
+            & $add 'DISK' 15 "불량 섹터 기록: $dn"
+            & $find 'warn' 'DISK' "불량 섹터 기록 ($dn): 재할당 $([int]$sm.R05) · 대기 $([int]$sm.RC5) · 복구 불가 $([int]$sm.RC6)" "$(@($sm.Reasons) -join ' / ') — CrystalDiskInfo 기준 주의 상태입니다. 지금은 작동해도 숫자가 늘면 고장으로 이어집니다. 중요한 자료를 백업하고, 다음 검사에서 숫자가 늘었는지 확인하세요." 10
+        }
+        if (@($sm.Fell).Count) { & $find 'info' 'DISK' "SMART 값 줄어듦 ($dn)" "$ptx 줄어듦: $(@($sm.Fell) -join ' / '). 드라이브가 값을 다시 계산하면(대기 섹터가 정상으로 확인되는 경우 등) 줄어들 수 있습니다. 참고용입니다." 0 }
+        # 지금 온도 (아래 'SSD 온도 높음'과 같은 기준) — 한 드라이브의 열(온도 경고 비트·지금 고온·고온 시간 증가)은 과열 점수에 한 번만
+        $tc = Get-DiskTempC $dk; $tl = Get-DiskTempLimit $dk; $isHddT = (Format-DiskMedia (Get-Prop $dk 'Media')) -match '(?i)^HDD$'
+        $heat = (-not $isHddT -and $null -ne $tc -and [int]$tc -ge $tl)
+        # NVMe 건강 로그 (CrystalDiskInfo 기준): 위험 경고 비트·예비 공간 부족 = 위험, 예비 공간이 기준에 닿음 = 경고, 온도 경고 비트 = 과열, 미디어 오류 = 경고(늘면 위험), 고온 동작 시간
+        if ($ni.H -and $ni.Status -ne '알 수 없음') {
+            $nh = $ni.H; $dang = @($ni.Bits | Where-Object { $_ -ne '온도 이상' })
+            $npt = $ni.PrevT.Replace('T', ' '); if ($npt.Length -gt 16) { $npt = $npt.Substring(0, 16) }
+            $nptx = $(if ($npt) { "지난 검사 ($npt) 뒤" } else { '지난 검사 뒤' })
+            if ($nh.SpareThr -ge 1 -and $nh.SpareThr -le 100 -and $nh.Spare -lt $nh.SpareThr -and $dang -notcontains '예비 공간 부족') { $dang += '예비 공간 부족' }
+            if ($dang.Count) {
+                & $add 'DISK' 50 "NVMe 위험 경고: $dn"
+                & $find 'bad' 'DISK' "NVMe 가 스스로 위험 경고 ($dn): $($dang -join ' · ')" "드라이브가 보낸 위험 경고입니다 (CrystalDiskInfo 판정 나쁨 · 예비 공간 $($nh.Spare)% · 교체 기준 $($nh.SpareThr)% · 수명 사용률 $($nh.Used)%). 즉시 백업하고 SSD 교체를 준비하세요." 30
+            } elseif ($nh.SpareThr -ge 1 -and $nh.SpareThr -lt 100 -and $nh.Spare -eq $nh.SpareThr) {
+                & $add 'DISK' 15 "NVMe 예비 공간 기준 도달: $dn"
+                & $find 'warn' 'DISK' "NVMe 예비 공간이 교체 기준에 닿음 ($dn): $($nh.Spare)%" '불량 블록을 대신할 예비 공간이 드라이브가 정한 기준까지 줄었습니다 (CrystalDiskInfo 판정 주의). 중요한 자료를 백업하고 교체를 준비하세요.' 10
+            }
+            if (@($ni.Bits) -contains '온도 이상' -and -not $heat) {   # 지금 온도가 기준 이상이면 아래 'SSD 온도 높음' 안내로만
+                $heat = $true
+                & $add 'THERMAL' 6 'NVMe 온도 경고'
+                & $find 'warn' 'DISK' "NVMe 온도 경고 상태 ($dn)" '드라이브가 지금 온도 기준을 벗어났다고 알립니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (온도가 내려가면 경고가 풀림).' 3
+            }
+            if ($ni.MeGrew -gt 0) {
+                & $add 'DISK' 40 "NVMe 미디어 오류 증가: $dn"
+                & $find 'bad' 'DISK' "NVMe 미디어 오류가 늘어나는 중 ($dn)" "$nptx 늘어남: 미디어 오류 [$(Format-NvmeNum $ni.PrevMe)->$(Format-NvmeNum $nh.MediaErr)]. SSD 가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요." 25
+            } elseif ($nh.MediaErr -gt 0) {
+                & $add 'DISK' 15 "NVMe 미디어 오류: $dn"
+                & $find 'warn' 'DISK' "NVMe 미디어 오류 기록 ($dn): $(Format-NvmeNum $nh.MediaErr) 회" '드라이브가 복구하지 못한 데이터 무결성 오류를 기록했습니다. 중요한 자료를 백업하고, 다음 검사에서 늘었는지 확인하세요.' 8
+            }
+            if ($ni.WtGrew -gt 0 -or $ni.CtGrew -gt 0) {
+                $wtl = "NVMe 가 지난 검사 뒤 고온으로 동작함 ($dn): 경고 온도 이상 $($ni.WtGrew) 분 · 위험 온도 이상 $($ni.CtGrew) 분"
+                $wtd = '드라이브가 스스로 기록한 시간입니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (뜨거우면 속도가 떨어지고 수명이 줄어듦).'
+                if ($heat) { & $find 'info' 'DISK' $wtl $wtd 0 }   # 이 드라이브의 열은 이미 셈
+                else { $heat = $true; & $add 'THERMAL' 6 'NVMe 고온 동작 (지난 검사 뒤)'; & $find 'warn' 'DISK' $wtl $wtd 3 }
+            } elseif ($nh.WarnMin -gt 0 -or $nh.CritMin -gt 0) {
+                & $find 'info' 'DISK' "NVMe 고온 동작 기록 ($dn): 경고 온도 이상 $($nh.WarnMin) 분 · 위험 온도 이상 $($nh.CritMin) 분" '드라이브가 지금까지 쌓아 온 시간입니다 (언제였는지는 알 수 없음). 다음 검사에서 늘었으면 냉각을 확인하세요.' 0
+            }
+        }
+        # UltraDMA CRC 오류(C7)가 늘면 디스크보다 SATA 케이블·포트 문제 (CrystalDiskInfo 도 따로 봄)
+        if ($sm.CrcGrew -gt 0) {
+            & $add 'DISK' 8 "SATA 케이블 오류 증가: $dn"
+            & $find 'warn' 'DISK' "SATA 케이블·포트 오류 증가 ($dn)" "UltraDMA CRC 오류가 지난 검사 뒤 $($sm.CrcGrew) 회 늘었습니다. 디스크 자체보다 SATA 케이블·포트 문제일 때가 많습니다 — 케이블을 새것으로 바꾸거나 다른 SATA 포트에 꽂아 보세요." 5
+        }
+        $we = Get-DiskWear $dk   # NVMe 는 건강 로그의 사용률 (Windows Wear 가 0 이어도)
+        if ($null -ne $we -and [int]$we -ge 90) { & $add 'DISK' 15 'SSD 수명 거의 소진'; & $find 'warn' 'DISK' "SSD 수명 소진 ($(Get-Prop $dk 'Name') $we%)" '제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.' 10 }
         $re = Get-Num (Get-Prop $dk 'ReadErr')
         if ($null -ne $re -and [int64]$re -gt 0) { & $add 'DISK' 15 "복구 불가 읽기 오류 $re"; & $find 'warn' 'DISK' "디스크 읽기 오류 ($(Get-Prop $dk 'Name'))" "복구되지 않은 읽기 오류 $re 회." 8 }
         $wr = Get-Num (Get-Prop $dk 'WriteErr')
@@ -1109,19 +2219,25 @@ function Get-Diagnosis {
         $poh = Get-Num (Get-Prop $dk 'PowerOnHours')
         # 하드디스크는 보통 3~5년(약 2.6만~4.4만 시간) 지나면 고장률이 오름 — 상태가 정상이어도 백업·교체 계획 안내
         if ($isHdd -and $null -ne $poh -and $poh -ge 35000) { & $find 'info' 'DISK' "오래 사용한 하드디스크 ($(Get-Prop $dk 'Name'), 약 $([math]::Round($poh / 8760, 1)) 년)" '고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.' 2 }
-        $tmax = Get-Num (Get-Prop $dk 'TempMaxC')
-        if ($null -ne $tmax -and $tmax -ge $(if ($isHdd) { 60 } else { 80 })) { & $find 'info' 'DISK' "디스크 기록상 최고 온도 높음 ($(Get-Prop $dk 'Name') $tmax °C)" '과거에 매우 뜨거웠던 적이 있습니다. 공기 흐름·방열판을 확인하세요.' 0 }
-        $tc = Get-Num (Get-Prop $dk 'TempC')
-        # HDD 는 55°C 이상이면 수명이 크게 줄어듦 (SSD 는 70°C) — HDD 에 'NVMe 방열판' 안내를 하지 않도록 구분
+        # TempMaxC(TemperatureMax)는 드라이브가 알려 준 허용(경고) 온도라 '과거에 뜨거웠다'는 근거가 아님 — 판정에 쓰지 않고 표에만 표시
+        # HDD 는 55°C 이상이면 수명이 크게 줄어듦 (SSD 는 70°C, NVMe 는 드라이브가 정한 경고 온도가 있으면 그것) — HDD 에 'NVMe 방열판' 안내를 하지 않도록 구분
         if ((Format-DiskMedia (Get-Prop $dk 'Media')) -match '(?i)^HDD$') { if ($null -ne $tc -and [int]$tc -ge 55) { & $add 'THERMAL' 6 'HDD 고온'; & $find 'warn' 'DISK' "HDD 온도 높음 ($tc °C)" '하드디스크 앞쪽 케이스 팬·공기 흐름을 확인하세요.' 3 } }
-        elseif ($null -ne $tc -and [int]$tc -ge 70) { & $add 'THERMAL' 6 'SSD 고온'; & $find 'warn' 'DISK' "SSD 온도 높음 ($tc °C)" 'NVMe 방열판/공기 흐름을 확인하세요.' 3 }
+        elseif ($null -ne $tc -and [int]$tc -ge $tl) { & $add 'THERMAL' 6 'SSD 고온'; & $find 'warn' 'DISK' "SSD 온도 높음 ($tc °C)" 'NVMe 방열판/공기 흐름을 확인하세요.' 3 }
     }
     if ($extDiskEv.Count) {
         & $find 'info' 'DISK' "USB·카드 리더 디스크 오류 $($extDiskEv.Count) 건" 'PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).' 0
     }
-    if ($diskEv.Count) {
-        & $add 'DISK' ([math]::Min(30, 3 * $diskEv.Count)) "디스크 오류 기록 $($diskEv.Count) 건"
-        & $find $(if ($diskEv.Count -ge 5) { 'bad' } else { 'warn' }) 'DISK' "디스크 오류 기록 $($diskEv.Count) 건" '디스크/컨트롤러 오류는 멈춤·블루스크린의 원인이 됩니다. 케이블·펌웨어·SMART 를 확인하세요.' ([math]::Min(20, 3 * $diskEv.Count))
+    # 드라이브가 스스로 고장을 예측(disk 52, SMART) — 내부 디스크면 바로 백업 (USB 는 위 외장 안내)
+    $pred = @($diskEv | Where-Object { [string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52 })
+    if ($pred.Count) {
+        & $add 'DISK' 40 '디스크가 스스로 고장을 예측함 (SMART)'
+        & $find 'bad' 'DISK' '디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업' "드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 ($($pred.Count) 건). 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요." 20
+    }
+    #  (Windows 는 고장 예측(52)을 부팅마다 다시 기록 — 위 SMART 안내로만 세고 아래 입출력 오류 수에는 넣지 않음)
+    $ioEv = @($diskEv | Where-Object { -not ([string](Get-Prop $_ 'Source') -eq 'disk' -and (Get-Num (Get-Prop $_ 'Id')) -eq 52) })
+    if ($ioEv.Count) {
+        & $add 'DISK' ([math]::Min(30, 3 * $ioEv.Count)) "디스크 오류 기록 $($ioEv.Count) 건"
+        & $find $(if ($ioEv.Count -ge 5) { 'bad' } else { 'warn' }) 'DISK' "디스크 오류 기록 $($ioEv.Count) 건" '디스크/컨트롤러 오류는 멈춤·블루스크린의 원인이 됩니다. 케이블·펌웨어·SMART 를 확인하세요.' ([math]::Min(20, 3 * $ioEv.Count))
     }
 
     # ---- 10) 온도
@@ -1153,34 +2269,68 @@ function Get-Diagnosis {
     $now = ConvertTo-Date (Get-Prop $meta 'Created'); if (-not $now) { $now = Get-Date }
     foreach ($g in $gpus) {
         $dd = ConvertTo-Date (Get-Prop $g 'DriverDate')
-        if ($dd -and ($now - $dd).TotalDays -gt 365 -and (Get-Prop $g 'Vendor') -in 'NVIDIA', 'AMD') {
+        if ($dd -and ($now - $dd).TotalDays -gt 365 -and (Get-Prop $g 'Vendor') -in 'NVIDIA', 'AMD' -and (Get-Prop $g 'Basic') -ne $true) {   # 기본 디스플레이 드라이버는 '제조사 드라이버 없음'으로 따로 안내
             if ($gpuCount -gt 0) { & $add 'GPU_DRIVER' 8 '그래픽 드라이버가 1년 이상 오래됨' }
             & $find 'info' 'GPU_DRIVER' "그래픽 드라이버가 오래됨 ($($dd.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" "$(Get-Prop $g 'Name') 드라이버를 최신 안정 버전으로 업데이트하세요." 2
         }
     }
     $biosD = ConvertTo-Date (Get-Prop $sys 'BIOSDate')
     $cpuName = [string](Get-Prop $sys 'CPU')
-    # 불안정 이슈 대상: 데스크톱 13·14세대 i9·i7 과 i5-13600/14600 이상 (i5-13400 등 하위 모델·노트북 H/U/P 제외)
-    if ($cpuName -match '(i9-1[34]\d{3}|i7-1[34]\d{3}|i5-1[34][6-9]\d{2})(?![\dHUP])' ) {
-        & $find 'info' 'CPU_OC' 'Intel 13·14세대 CPU' 'BIOS 를 최신(마이크로코드 0x12B 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.' 0
-        if ($crashes.Count -or $whea.Count) { & $add 'CPU_OC' 10 'Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)' }
-    }
-    if ($biosD -and ($now - $biosD).TotalDays -gt 365 * 3 -and ($crashes.Count + $whea.Count) -gt 0) {
-        & $find 'info' 'CPU_OC' "메인보드 BIOS 가 오래됨 ($($biosD.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" '안정성 개선이 포함된 최신 BIOS 를 확인하세요.' 0
-    }
-    if ((Get-Prop $sys 'FastStartup') -eq 1 -and ($plCount + $crashes.Count) -gt 0) {
-        & $find 'info' 'DRIVER' '빠른 시작(Fast Startup) 켜짐' '종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.' 0
-    }
-    # ---- 블랙박스(실시간 기록) — 노하드 등 이벤트 기록이 남지 않는 PC
-    # 수리 후 더 새로운 '전 단계 통과' 기록이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
+    # Intel 13·14세대 데스크톱 전압(Vmin) 불안정: 지금 쓰는 마이크로코드로 판단 (값을 모르면 BIOS 업데이트 안내만)
+    # 수리 후 더 새로운 '전 단계 통과' 블랙박스 기록이 있으면 그 이전 실패 기록은 해결된 것으로 봄 (아래 Intel CPU 오류 근거·블랙박스 안내가 같은 기준)
     $bbAll = @(Get-Arr (Get-Prop $Data 'Blackbox'))
-    $bbLaptop = Test-Laptop $Data
     $passT = $null
     foreach ($bb in $bbAll) {
         if ([string](Get-Prop $bb 'Level') -eq 'ok' -and [string](Get-Prop $bb 'Title') -match '전 단계 통과') {
             $e = ConvertTo-Date (Get-Prop $bb 'End'); if ($e -and ($null -eq $passT -or $e -gt $passT)) { $passT = $e }
         }
     }
+    $vmin = Get-RaptorVminStatus $Data
+    if ($vmin.Applies) {
+        $vk = Get-VminRule; $vx = { param($v) '0x{0:X}' -f $v }
+        # CPU 자체 오류 근거: WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령(0xC000001D), 블랙박스 CPU 연산 검증 오류
+        #  (0x7E·0x8E 는 _M 형식 0x1000007E·0x1000008E 로도 기록됨)
+        $ill = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -in '0x1e', '0x3b', '0x7e', '0x8e', '0x1000007e', '0x1000008e' -and (ConvertTo-NtStatus @(Get-Arr (Get-Prop $_ 'Params'))[0]) -eq [uint32]3221225501 }).Count
+        # 0x124 는 첫 매개변수가 0(Machine Check)·1(CMC)이거나 모를 때만 CPU 근거 — 3(NMI)·4(PCIe)는 메인보드·확장 카드·장치 쪽 (보고서 블루스크린 표의 해석과 같게)
+        #  매개변수는 같은 사건(30분 안)의 블루스크린 기록·덤프에서 (갑작스런 종료 기록에는 매개변수가 없음)
+        $w124 = @(@($bugEv) + @($dumps) | Where-Object { $_ -and (Format-BugCode (Get-Prop $_ 'Code')) -eq '0x124' })
+        $c124 = 0
+        foreach ($x in @($crashes | Where-Object { $_.Code -eq '0x124' })) {
+            $p0 = $null
+            foreach ($w in $w124) {
+                $wt = ConvertTo-Date (Get-Prop $w 'T'); $wp = @(Get-Arr (Get-Prop $w 'Params'))
+                if ($x.T -and $wt -and $wp.Count -and [math]::Abs(($x.T - $wt).TotalMinutes) -lt 30) { $p0 = ConvertFrom-HexParam ([string]$wp[0]); if ($null -ne $p0) { break } }
+            }
+            if ($null -eq $p0 -or $p0 -le 1) { $c124++ }
+        }
+        $cpuEv = @($whea | Where-Object { (Get-Num (Get-Prop $_ 'Id')) -in 18, 19 }).Count + @($crashes | Where-Object { $_.Code -eq '0x101' }).Count + $c124 + $ill +
+            @($bbAll | Where-Object { (Get-Num (Get-Prop $_ 'CpuErrors')) -gt 0 -and -not ($passT -and ($be = ConvertTo-Date (Get-Prop $_ 'End')) -and $be -lt $passT) }).Count
+        $bl = $(if ([string](Get-Prop (Get-Prop $Data 'Encryption') 'Protection') -eq 'on') { ' BitLocker 가 켜져 있으니 BIOS 업데이트 전에 48자리 복구 키를 먼저 확인하세요.' } else { '' })
+        $upd = "메인보드 제조사 사이트에서 마이크로코드 $(& $vx $vk.Recommended) 이상이 들어간 최신 BIOS 로 업데이트하고, BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰세요."
+        $rma = 'CPU 보증(RMA) 문의: 정품 박스 CPU 는 Intel 고객지원, 벌크(트레이) CPU 는 구입처, 완제품 PC 는 제조사. Intel 은 이 CPU 들의 보증을 2년 연장했습니다(구입일로부터 최대 5년).'
+        if ($vmin.State -eq 'old') {
+            & $find 'warn' 'CPU_OC' "Intel 13·14세대 전압 문제: BIOS 업데이트 필요 (마이크로코드 $(& $vx $vmin.Rev) → $(& $vx $vk.Recommended) 이상)" ("이 CPU 는 Intel 이 인정한 전압(Vmin) 불안정 문제 대상인데, 지금 마이크로코드에는 근본 수정(0x12B)이 없습니다. $upd 마이크로코드는 더 나빠지는 것을 막을 뿐 이미 열화된 CPU 를 고치지는 못합니다." + $(if ($cpuEv) { " 이미 CPU 오류가 기록되어 있으니, 업데이트 뒤에도 계속되면 $rma" } else { '' }) + $bl) 3
+        } elseif ($vmin.State -in 'partial', 'ok' -and $cpuEv) {
+            & $find 'warn' 'CPU_OC' "마이크로코드 $(& $vx $vmin.Rev) 인데도 CPU 오류 — Intel 13·14세대 CPU 가 이미 열화됐을 수 있음" ("전압 문제 보호는 적용되어 있지만 CPU 오류(WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령, 연산 검증 오류)가 기록되었습니다. 이미 열화된 CPU 는 마이크로코드로 고쳐지지 않습니다." + $(if ($vmin.State -eq 'partial') { " 먼저 마이크로코드 $(& $vx $vk.Recommended) 이상이 들어간 BIOS 로 업데이트하세요." } else { '' }) + " BIOS 를 기본값으로 초기화(XMP 끄기)하고 다시 시험해도 계속되면 $rma" + $bl) 3
+        } elseif ($vmin.State -eq 'partial') {
+            & $find 'info' 'CPU_OC' "Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 $(& $vx $vmin.Rev) (근본 수정 적용, $(& $vx $vk.Recommended) 이상 권장)" ("근본 수정(0x12B)은 적용되어 있습니다. Intel 은 지금 며칠씩 켜 두고 가벼운 작업만 할 때를 보완한 마이크로코드 $(& $vx $vk.Recommended) 이상을 권장합니다. $upd" + $bl) 0
+        } elseif ($vmin.State -eq 'ok') {
+            & $find 'info' 'CPU_OC' "Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 $(& $vx $vmin.Rev) (보호 적용됨)" "Intel 이 권장하는 마이크로코드($(& $vx $vk.Recommended) 이상)가 적용되어 있습니다. BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰면 더 안전합니다." 0
+        } else {
+            & $find 'info' 'CPU_OC' 'Intel 13·14세대 CPU' 'BIOS 를 최신(마이크로코드 0x12F 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.' 0
+        }
+        if ($crashes.Count -or $whea.Count) { & $add 'CPU_OC' 10 'Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)' }
+    }
+    # BIOS 가 오래됨 — 위 Intel 안내가 이미 BIOS 업데이트를 말하면 겹치지 않게
+    if (-not $vmin.Applies -and $biosD -and ($now - $biosD).TotalDays -gt 365 * 3 -and ($crashes.Count + $whea.Count) -gt 0) {
+        & $find 'info' 'CPU_OC' "메인보드 BIOS 가 오래됨 ($($biosD.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)))" '안정성 개선이 포함된 최신 BIOS 를 확인하세요.' 0
+    }
+    if ((Get-Prop $sys 'FastStartup') -eq 1 -and ($plCount + $crashes.Count) -gt 0) {
+        & $find 'info' 'DRIVER' '빠른 시작(Fast Startup) 켜짐' '종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.' 0
+    }
+    # ---- 블랙박스(실시간 기록) — 노하드 등 이벤트 기록이 남지 않는 PC
+    # 수리 후 더 새로운 '전 단계 통과' 기록($passT, 위에서 계산)이 있으면, 그 이전 실패 기록은 해결된 것으로 보고 참고로만 표시
+    $bbLaptop = Test-Laptop $Data
     foreach ($bb in $bbAll) {
         $lvl = [string](Get-Prop $bb 'Level'); $cz = [string](Get-Prop $bb 'Cause'); $tt = [string](Get-Prop $bb 'Title')
         if ($cz -and -not $script:Causes.Contains($cz)) { $cz = '' }   # 알 수 없는 원인 이름(다른 버전·손으로 고친 기록)은 원인 없이 표시
@@ -1228,6 +2378,32 @@ function Get-Diagnosis {
     $errs = @(Get-Arr (Get-Prop $Data 'Errors'))
     if (-not (Get-Prop $meta 'IsAdmin')) { & $find 'info' 'META' '관리자 권한 없이 실행됨' '일부 기록(덤프 파일 등)을 읽지 못했을 수 있습니다. 원클릭검사.bat 으로 실행하세요.' 0 }
     if ($errs.Count) { & $find 'info' 'META' "일부 항목 수집 실패 $($errs.Count) 건" (($errs | ForEach-Object { "$(Get-Prop $_ 'Step'): $(Get-Prop $_ 'Msg')" }) -join ' / ') 0 }
+    # ---- BitLocker: BIOS·메인보드 작업 전에 복구 키 (안내만, 감점 없음)
+    if ($enc = Get-EncryptionCaution (Get-Prop $Data 'Encryption') (Get-Prop $meta 'IsAdmin')) { & $find $enc.Level 'META' $enc.Title $enc.Detail 0 }
+    # ---- Windows 기록 범위 (이벤트 뷰어·신뢰성 모니터처럼 실제로 남은 기간) — 지워졌거나 덮어써졌으면 읽은 만큼만 말함
+    $cov = Get-LogCoverage $Data
+    # 7일 안에(요청 기간이 그보다 짧으면 그 기간 안에) System 기록이 지워짐 → 경고·판단 보류
+    $covClear = [bool]($cov -and $cov.Reason -eq 'cleared' -and $cov.CoveredDays -lt [math]::Min(7, $cov.Requested))
+    if ($cov -and ($cov.CoveredDays -lt $cov.Requested - 1 -or $covClear)) {
+        $covWhy = switch ($cov.Reason) {
+            'cleared' { "$($cov.ClearT) 에 기록이 지워짐 (정리 프로그램 등). " }
+            'install' { "Windows 설치·대형 업데이트($($cov.Oldest)) 이후 기록만 있음. " }
+            'size' { "기록 크기 한도($($cov.MaxMB) MB)로 오래된 기록이 덮어써짐. " }
+            default { '' }
+        }
+        $covTitle = $(if ($cov.CoveredDays -lt 1) { "Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 (요청 $($cov.Requested) 일)" } else { "Windows 기록이 최근 $($cov.CoveredDays) 일 분량만 남아 있음 (요청 $($cov.Requested) 일)" })
+        & $find $(if ($covClear) { 'warn' } else { 'info' }) 'META' $covTitle "$($covWhy)그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요." 0
+    }
+    if ($cov -and $cov.AppClearT) { & $find 'info' 'META' "프로그램 기록(Application)이 $($cov.AppClearT) 에 지워짐" '프로그램 충돌과 그래픽 드라이버 오류 보고(LiveKernelEvent)는 그 뒤 것만 셉니다. 꺼짐·블루스크린·하드웨어 오류(System 기록)는 그대로 남아 있습니다.' 0 }
+    $eq = @(Get-Arr (Get-Prop $meta 'EventQueries') | Where-Object { $_ -and $_ -isnot [string] })
+    # 질의 이름: 로그/공급자 + ID (WHEA 는 17 과 '17 제외' 두 질의라 ID 가 있어야 구분됨)
+    $eqLabel = { param($q) $pv = [string](Get-Prop $q 'Provider'); $ids = [string](Get-Prop $q 'Ids')
+        $idt = $(if ($ids -match '^!') { "ID $($ids -replace '!', '') 제외" } elseif ($ids) { "ID $ids" } else { '' })
+        if ($pv) { "$(Get-Prop $q 'Log')/$pv$(if ($idt) { " ($idt)" })" } else { "$(Get-Prop $q 'Log')/$idt" } }
+    $eqBad = @($eq | Where-Object { [string](Get-Prop $_ 'Status') -in 'denied', 'error' })
+    if ($eqBad.Count) { & $find 'info' 'META' "일부 Windows 기록을 읽지 못함 ($($eqBad.Count) 건)" ((($eqBad | ForEach-Object { "$(& $eqLabel $_): $(if ([string](Get-Prop $_ 'Status') -eq 'denied') { '권한 없음' } else { '읽기 오류' })" }) -join ' · ') + ' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.') 0 }
+    $eqCap = @($eq | Where-Object { (Get-Prop $_ 'Capped') -eq $true })
+    if ($eqCap.Count) { & $find 'info' 'META' "일부 기록은 최근 것만 읽음 ($($eqCap.Count) 종류)" ((($eqCap | ForEach-Object { "$(& $eqLabel $_): 최근 $(Get-Prop $_ 'Count') 건까지" }) -join ' · ') + ' — 그보다 오래된 같은 종류 기록은 세지 않았습니다.') 0 }
 
     # ---- 권장 파워 용량 (그래픽카드가 있을 때) — 파워가 의심되면 경고로, 아니면 참고로
     $psuE = Get-PsuEstimate $Data
@@ -1265,6 +2441,7 @@ function Get-Diagnosis {
             $conf = if ($v -ge 60) { '높음' } elseif ($v -ge 30) { '중간' } else { '낮음' }
             $nm = $script:Causes[$k].Name; $steps = $script:Playbook[$k]
             if ($k -eq 'PSU' -and $isLaptop) { $nm = '전원(어댑터·배터리)'; $steps = $script:LaptopPowerSteps }
+            if ($k -eq 'GPU_HW' -and $isLaptop) { $steps = $script:LaptopGpuSteps }
             $ranked += [ordered]@{ Key = $k; Name = $nm; Icon = $script:Causes[$k].Icon; Score = $v; Confidence = $conf; Reasons = @($why[$k]); Steps = $steps }
         }
     }
@@ -1276,10 +2453,15 @@ function Get-Diagnosis {
     $grade = if ($health -ge 90) { '양호' } elseif ($health -ge 70) { '주의' } elseif ($health -ge 40) { '점검 필요' } else { '위험' }
     # 노하드 + 블랙박스 기록 없음 + 문제 기록 없음: 기록이 지워져 '깨끗해 보일' 뿐이므로 양호라고 하지 않음
     if ($grade -eq '양호' -and $diskless -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (노하드: 블랙박스 기록 필요)' }
+    # 최근 7일 안에 System 기록이 지워짐 + 블랙박스 기록 없음: 기록이 없어 깨끗해 보일 뿐이므로 양호라고 하지 않음
+    # (덤프·페이지 파일 꺼짐 같은 작은 경고가 있어도 — 기록을 지우는 정리 프로그램이 함께 끄는 경우가 많음. 등급을 낮춘 실제 문제는 '양호' 조건이 이미 거름)
+    if ($grade -eq '양호' -and $covClear -and -not @(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { $grade = '판단 보류 (Windows 기록이 지워짐)' }
     $order = @{ bad = 0; warn = 1; info = 2; ok = 3 }
     $sorted = @($findings | Sort-Object @{ e = { $order[$_.Level] } }, @{ e = { - $_.Penalty } })
     if (@($sorted | Where-Object { $_.Level -in 'bad', 'warn' }).Count -eq 0) {
-        $sorted = @([ordered]@{ Level = 'ok'; Category = 'OK'; Title = "최근 $days 일간 심각한 문제 기록 없음"; Detail = '증상이 계속된다면 VRAM 검사와 RAM 검사로 직접 부하 테스트를 해 보세요. 기록이 남지 않는 순간 정전(파워 문제)일 수도 있습니다.'; Penalty = 0 }) + $sorted
+        $okDays = $days; $okSfx = ''
+        if ($cov -and $cov.CoveredDays -lt $days) { $okDays = [math]::Max(1, $cov.CoveredDays); $okSfx = ' (남아 있는 기록 기준)' }
+        $sorted = @([ordered]@{ Level = 'ok'; Category = 'OK'; Title = "최근 $okDays 일간 심각한 문제 기록 없음$okSfx"; Detail = '증상이 계속된다면 VRAM 검사와 RAM 검사로 직접 부하 테스트를 해 보세요. 기록이 남지 않는 순간 정전(파워 문제)일 수도 있습니다.'; Penalty = 0 }) + $sorted
     }
 
     return [ordered]@{
@@ -1409,7 +2591,7 @@ function Get-PassCertificateHtml($Data) {
     if (-not $pass.Count) { return '' }
     $p = $pass[0]; $end = ([string](Get-Prop $p 'End')).Replace('T', ' '); $min = [int](Get-Num (Get-Prop $p 'Minutes'))
     $shop = [string](Get-Prop (Get-Prop $Data 'Meta') 'Shop')
-    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([int](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
+    $err = "CPU 연산 오류 $([int](Get-Num (Get-Prop $p 'CpuErrors'))) · RAM 검사 오류 $([long](Get-Num (Get-Prop $p 'RamErrors'))) · VRAM 검사 오류 $([int](Get-Num (Get-Prop $p 'GpuTestErrors')))"
     return "<h2>정밀 테스트 통과 확인서</h2><div class='card cmp ok'><p><b>$(HtmlEnc "이 PC 는 $end 에 끝난 단계별 정밀 테스트($min 분)를 모두 통과했습니다.")</b></p>" +
         "<p>$(HtmlEnc '대기 → CPU(연산 검증) → RAM 검사 → GPU·VRAM → 전체 부하 → 전력 출렁임 단계를 꺼짐·오류 없이 마쳤습니다.')</p><p>$(HtmlEnc $err)</p>" +
         (Get-BlackboxStageTable $p) + (Get-RecommendationCheckHtml $p) + "$(if ($shop) { "<p>$(HtmlEnc "점검: $shop")</p>" })<p class='sub'>$(HtmlEnc '확인자 서명: ____________________')</p></div>"
@@ -1459,17 +2641,18 @@ function Get-SummaryText($Data, $Dx) {
     if (Get-Prop $m 'Shop') { [void]$L.Add('점검: %%PCSHOP%%') }
     if (Get-Prop $m 'Note') { [void]$L.Add('메모: %%PCNOTE%%') }
     [void]$L.Add("상태 점수: $($Dx.Health)/100 ($($Dx.Grade))")
-    [void]$L.Add("PC: $(Get-Prop $s 'CPU') / RAM $(Get-Prop $s 'RamGB')GB / $((@(Get-Arr (Get-Prop $Data 'Gpus')) | ForEach-Object { Get-Prop $_ 'Name' }) -join ', ')")
+    [void]$L.Add("PC: $(Get-Prop $s 'CPU') / RAM $(Get-Prop $s 'RamGB')GB / $((@(Get-Arr (Get-Prop $Data 'Gpus')) | ForEach-Object { Get-GpuLabel $_ }) -join ', ')")
     [void]$L.Add("OS: $(Get-Prop $s 'OS') (빌드 $(Get-Prop $s 'Build')) · 보드: $(Get-Prop $s 'Board') BIOS $(Get-Prop $s 'BIOS')")
     $c = $Dx.Counts
     [void]$L.Add("기록: 갑자기꺼짐 $($c.PowerLoss) · 블루스크린 $($c.Bsod) · 그래픽오류 $($c.Gpu) · WHEA $($c.Whea) · 디스크 $($c.Disk)")
     $top = @($Dx.Causes) | Select-Object -First 1
+    if ($ebn = Get-EncryptionBanner $Data) { [void]$L.Add($ebn) }   # BIOS 초기화 같은 '지금 할 일' 보다 먼저
     if ($top -and $top.Score -ge 30) { [void]$L.Add("지금 할 일: $(@($top.Steps)[0])") }
     # 노하드는 Windows 기록이 비어 있으므로 블랙박스 판정과 지난 검사 대비 결과를 함께 적음
     $bb = @(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1
     if ($bb -and (Get-Prop $bb 'Title')) { [void]$L.Add("블랙박스(최근): $(Get-Prop $bb 'Title')") }
     $pv = $Dx.Previous
-    if ($pv) { [void]$L.Add($(if ([int]$pv.NewTotal) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 $($pv.NewTotal) 건" } else { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 없음" })) }
+    if ($pv) { [void]$L.Add($(if ([int]$pv.NewTotal) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 $($pv.NewTotal) 건" } elseif ($pv['Gap']) { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 기록 일부가 남아 있지 않아 비교할 수 없음" } else { "지난 검사($($pv.Created.Replace('T', ' '))) 이후 새 문제 없음" })) }
     if ($rl = Get-RecommendedToolLabel $Dx) { [void]$L.Add("다음 정밀 검사 추천: $rl") }
     if ($Dx.CrashCodes.Count) { [void]$L.Add("블루스크린 코드: $((($Dx.CrashCodes.Keys | ForEach-Object { "$_ x$($Dx.CrashCodes[$_])" }) -join ', '))") }
     if (@($Dx.Causes).Count) {
@@ -1509,7 +2692,16 @@ function New-HtmlReport {
         "<div class='f $($_.Level)'><span class='tag'>$tag</span><div><b>$(HtmlEnc $_.Title)</b><p>$(HtmlEnc $_.Detail)</p></div></div>"
     }) -join "`n"
 
-    $gpuRows = @(Get-Arr (Get-Prop $Data 'Gpus') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); Vram = $(if (Get-Prop $_ 'VramGB') { "$(Get-Prop $_ 'VramGB') GB" } else { '' }); Driver = (Get-Prop $_ 'Driver'); DD = ([string](Get-Prop $_ 'DriverDate')).Split('T')[0]; St = (Get-Prop $_ 'Status') } })
+    $gpuRows = @(Get-Arr (Get-Prop $Data 'Gpus') | ForEach-Object { [ordered]@{ Name = (Get-GpuLabel $_); Vram = $(if (Get-Prop $_ 'VramGB') { "$(Get-Prop $_ 'VramGB') GB" } else { '' }); Driver = (Get-Prop $_ 'Driver'); DD = ([string](Get-Prop $_ 'DriverDate')).Split('T')[0]; St = (Get-Prop $_ 'Status') } })
+    # 장치 관리자 문제 장치 (없으면 칸을 만들지 않음, 주의 이상이 있으면 펼침)
+    $devRows = @(Get-DeviceProblemRows (Get-Prop $Data 'Devices'))
+    $devSec = ''
+    if ($devRows.Count) {
+        $devOpen = @((Get-DeviceProblemFindings (Get-Prop $Data 'Devices') ([bool](Get-Prop $s 'IsVM')) $false $false (Test-Laptop $Data)).Findings | Where-Object { $_.Level -ne 'info' }).Count -gt 0
+        $devSec = '<details class="sec"' + $(if ($devOpen) { ' open' } else { '' }) + '><summary>장치 관리자 문제 장치<span class="cnt">' + $devRows.Count + '</span></summary><div>' +
+            (ConvertTo-HtmlTable $devRows @('N', 'C', 'K', 'M') @('이름', '종류', '코드', '의미')) +
+            '<p class="sub">장치 관리자(devmgmt.msc)에서 노란 느낌표로 보이는 장치와, 제조사 드라이버 없이 기본 드라이버로 동작하는 그래픽카드입니다. 연결되지 않은 장치는 뺐습니다.</p></div></details>'
+    }
     $nvRows = @(Get-Arr (Get-Prop $Data 'NvSmi') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); Temp = "$(Get-Prop $_ 'Temp') °C"; Util = "$(Get-Prop $_ 'Util') %"; Mem = "$(Get-Prop $_ 'MemUsedMB') / $(Get-Prop $_ 'MemTotalMB') MB"; Pw = "$(Get-Prop $_ 'PowerW') / $(Get-Prop $_ 'PowerLimitW') W"; Clk = "$(Get-Prop $_ 'ClockMHz') MHz" } })
     $shutRows = @(Get-Arr (Get-Prop $Data 'Shutdowns') | ForEach-Object {
         $c = Format-BugCode (Get-Prop $_ 'Code')
@@ -1518,7 +2710,8 @@ function New-HtmlReport {
     $bugRows = @(Get-Arr (Get-Prop $Data 'BugChecks') | ForEach-Object { $bi = Get-BugInfo (Get-Prop $_ 'Code'); [ordered]@{ T = (Get-Prop $_ 'T'); C = (Get-Prop $_ 'Code'); N = $bi.N; D = $bi.D; H = (Get-BugParamHint (Format-BugCode (Get-Prop $_ 'Code')) @(Get-Arr (Get-Prop $_ 'Params'))) } })
     $dumpRows = @(Get-Arr (Get-Prop $Data 'Dumps') | ForEach-Object { $bi = Get-BugInfo (Get-Prop $_ 'Code'); [ordered]@{ T = (Get-Prop $_ 'T'); Name = (Get-Prop $_ 'Name'); C = (Get-Prop $_ 'Code'); N = $(if (Get-Prop $_ 'Code') { $bi.N } else { '' }); H = (Get-BugParamHint (Format-BugCode (Get-Prop $_ 'Code')) @(Get-Arr (Get-Prop $_ 'Params'))); KB = "$(Get-Prop $_ 'SizeKB') KB" } })
     $dimmRows = @(Get-Arr (Get-Prop $Data 'Dimms') | ForEach-Object { [ordered]@{ Slot = (Get-Prop $_ 'Slot'); Sz = "$(Get-Prop $_ 'SizeGB') GB"; Ddr = (Get-Prop $_ 'DDR'); Sp = "$(Get-Prop $_ 'ConfiguredMHz') / $(Get-Prop $_ 'RatedMHz')"; Mk = (Get-Prop $_ 'Maker'); Pt = (Get-Prop $_ 'Part') } })
-    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne (Get-Prop $_ 'TempC')) { "$(Get-Prop $_ 'TempC') °C" }); We = $(if ($null -ne (Get-Prop $_ 'WearPct')) { "$(Get-Prop $_ 'WearPct') %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-Prop $_ 'PowerOnHours') } })
+    $isAdmR = (Get-Prop $m 'IsAdmin') -ne $false
+    $diskRows = @(Get-Arr (Get-Prop $Data 'Disks') | ForEach-Object { [ordered]@{ Name = (Get-Prop $_ 'Name'); St = (Get-DiskStatus $_); Sm = (Format-DiskSmartCell $_ $isAdmR); Ty = "$(Format-DiskMedia (Get-Prop $_ 'Media')) $(Format-DiskBus (Get-Prop $_ 'Bus'))"; Sz = "$(Get-Prop $_ 'SizeGB') GB"; He = (Get-Prop $_ 'Health'); Tc = $(if ($null -ne ($tcv = Get-DiskTempC $_)) { "$tcv °C" }); We = $(if ($null -ne ($wev = Get-DiskWear $_)) { "$wev %" }); Re = (Get-Prop $_ 'ReadErr'); Wr = (Get-Prop $_ 'WriteErr'); Tx = $(if ($null -ne ($wcv = (Get-NvmeInfo $_).WarnC)) { "$wcv °C" } elseif ($null -ne (Get-Prop $_ 'TempMaxC')) { "$(Get-Prop $_ 'TempMaxC') °C" }); Ph = (Get-DiskPowerOnHours $_) } })
     $memD = @(Get-Arr (Get-Prop $Data 'MemDiag'))
     $summary = Get-SummaryText $Data $Dx
     $c = $Dx.Counts
@@ -1581,8 +2774,11 @@ function openAll(v){document.querySelectorAll('details').forEach(function(d){d.o
     $pv = $Dx['Previous']
     if ($pv) {
         $pvT = ([string]$pv.Created).Replace('T', ' ').Substring(0, 16)
-        $lbl = [ordered]@{ PowerLoss = '갑자기 꺼짐'; Bsod = '블루스크린'; Gpu = '그래픽 오류'; Whea = 'WHEA'; Disk = '디스크 오류'; Blackbox = '블랙박스 이상' }
-        if ($pv.NewTotal -eq 0) {
+        $lbl = [ordered]@{ PowerLoss = '갑자기 꺼짐'; Bsod = '블루스크린'; Gpu = '그래픽 오류'; Whea = 'WHEA'; Disk = '디스크 오류'; Smart = '디스크 SMART 오류 증가'; Blackbox = '블랙박스 이상' }
+        if ($pv.NewTotal -eq 0 -and $pv['Gap']) {
+            $gT = ([string]$pv['Gap']).Replace('T', ' ').Substring(0, 16)
+            $cmpHtml = "<div class='cmp'><b>지난 검사($pvT · $($pv.Health)점) 이후 기록 일부가 남아 있지 않아 비교할 수 없음</b><p>Windows 기록이 $gT 부터만 남아 있어(지워졌거나 덮어써짐) 그 전에 생긴 문제는 알 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.</p></div>"
+        } elseif ($pv.NewTotal -eq 0) {
             $cmpHtml = "<div class='cmp ok'><b>지난 검사($pvT · $($pv.Health)점) 이후 새로 생긴 문제 없음 ✓</b><p>조치가 효과를 보고 있는 것으로 보입니다. 며칠 더 사용한 뒤 다시 검사해 확인하세요.</p></div>"
         } else {
             $parts = @(); foreach ($k in $lbl.Keys) { if ($pv.New[$k]) { $parts += "$($lbl[$k]) $($pv.New[$k])" } }
@@ -1603,10 +2799,11 @@ function openAll(v){document.querySelectorAll('details').forEach(function(d){d.o
  <div class="ring $gradeCls"><svg width="128" height="128" viewBox="0 0 128 128"><circle class="bg" cx="64" cy="64" r="52"/><circle class="fg" cx="64" cy="64" r="52" stroke-dasharray="$dash $circS"/></svg><b>$($Dx.Health)</b><small>/ 100</small></div>
  <div class="hd"><h1>PC 진단 보고서</h1><div class="grade">상태: $(HtmlEnc $Dx.Grade)</div>
  $nextHtml
+ $(if ($nextHtml -and ($ebh = Get-EncryptionBanner $Data)) { "<p class='note'>🔐 $(HtmlEnc $ebh)</p>" })
  $(if (Get-Prop $m 'Shop') { "<p class='note'>점검: %%PCSHOP%%</p>" })
  $(if (Get-Prop $m 'Note') { "<p class='note'>메모: %%PCNOTE%%</p>" })
  <p class="sub">$(HtmlEnc (Get-Prop $m 'Computer')) · $(HtmlEnc ([string](Get-Prop $m 'Created')).Replace('T',' ')) · 최근 $(Get-Prop $m 'Days')일 분석 · v$(HtmlEnc (Get-Prop $m 'Version'))</p>
- <p class="sub">$(HtmlEnc (Get-Prop $s 'CPU')) · RAM $(HtmlEnc (Get-Prop $s 'RamGB'))GB · $(HtmlEnc ((@(Get-Arr (Get-Prop $Data 'Gpus')) | ForEach-Object { Get-Prop $_ 'Name' }) -join ', '))</p></div>
+ <p class="sub">$(HtmlEnc (Get-Prop $s 'CPU')) · RAM $(HtmlEnc (Get-Prop $s 'RamGB'))GB · $(HtmlEnc ((@(Get-Arr (Get-Prop $Data 'Gpus')) | ForEach-Object { Get-GpuLabel $_ }) -join ', '))</p></div>
 </header>
 <div class="stats">
  <div class="stat$(if ($c.PowerLoss) { ' hot' })"><b>$($c.PowerLoss)</b><span>갑자기 꺼짐</span></div>
@@ -1620,6 +2817,7 @@ $(Get-PassCertificateHtml $Data)
 $(if (($parts = @(Get-PartsSummary $Data)).Count) { "<h2>부품 요약</h2><div class='card'><table class='kv'>" + (($parts | ForEach-Object { "<tr><td>$(HtmlEnc $_[0])</td><td>$(HtmlEnc $_[1])</td></tr>" }) -join '') + '</table></div>' })
 $cmpHtml
 <h2>가장 의심되는 원인</h2>
+$(if ($ebn = Get-EncryptionBanner $Data) { "<p class='note'>$(HtmlEnc $ebn)</p>" })
 $causeHtml
 <p class="sub">점수는 기록된 증거의 강도입니다 (100 = 매우 강함). 해결 순서대로 하나씩 시도하고 다시 검사해 보세요.</p>
 $(if ($rl = Get-RecommendedToolLabel $Dx) { "<div class='cmp ok'><b>다음 정밀 검사 추천: $(HtmlEnc $rl)</b><p>프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.</p></div>" })
@@ -1641,9 +2839,12 @@ $findHtml
 <tr><td>Windows</td><td>$(HtmlEnc (Get-Prop $s 'OS')) (빌드 $(HtmlEnc (Get-Prop $s 'Build')))</td></tr>
 <tr><td>모델</td><td>$(HtmlEnc (Get-Prop $s 'Model'))</td></tr>
 <tr><td>CPU</td><td>$(HtmlEnc (Get-Prop $s 'CPU')) ($(HtmlEnc (Get-Prop $s 'Cores'))코어 / $(HtmlEnc (Get-Prop $s 'Threads'))스레드)</td></tr>
+$(if ($mct = Get-MicrocodeText $s) { "<tr><td>CPU 서명 / 마이크로코드</td><td>$(HtmlEnc $mct)</td></tr>" })
 <tr><td>메인보드</td><td>$(HtmlEnc (Get-Prop $s 'Board')) · BIOS $(HtmlEnc (Get-Prop $s 'BIOS')) ($(HtmlEnc ([string](Get-Prop $s 'BIOSDate')).Split('T')[0]))</td></tr>
 $(if ($stb = Get-Prop $Data 'Stability') { "<tr><td>Windows 안정성 지수</td><td>최근 $(HtmlEnc (Get-Prop $stb 'Latest')) / 10 · 최저 $(HtmlEnc (Get-Prop $stb 'Min')) · 평균 $(HtmlEnc (Get-Prop $stb 'Avg'))</td></tr>" })
 <tr><td>마지막 부팅</td><td>$(HtmlEnc ([string](Get-Prop $s 'LastBoot')).Replace('T',' '))</td></tr>
+$(if ($lct = Get-LogCoverageText $Data) { "<tr><td>Windows 기록 범위</td><td>$(HtmlEnc $lct)</td></tr>" })
+$(if ($etx = Get-EncryptionText (Get-Prop $Data 'Encryption') (Get-Prop $m 'IsAdmin')) { "<tr><td>BitLocker</td><td>$(HtmlEnc $etx)</td></tr>" })
 <tr><td>전원 관리</td><td>$(HtmlEnc (Get-Prop $s 'PowerPlan')) · 빠른 시작 $(if ((Get-Prop $s 'FastStartup') -eq 1) { '켜짐' } elseif ((Get-Prop $s 'FastStartup') -eq 0) { '꺼짐' } else { '-' })</td></tr>
 </table></div></details>
 <details class="sec"><summary>그래픽카드<span class="cnt">$($gpuRows.Count)</span></summary><div>
@@ -1652,6 +2853,7 @@ $(if ($nvRows.Count) { '<h4>NVIDIA 실시간 상태</h4>' + (ConvertTo-HtmlTable
 $(if (@(Get-Arr (Get-Prop $Data 'GpuSensors')).Count) { '<h4>그래픽 센서 (Windows 제공)</h4>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'GpuSensors')) | ForEach-Object { [ordered]@{ I = "어댑터 $(Get-Prop $_ 'Index')"; T = "$(Get-Prop $_ 'TempC') °C"; F = $(if (Get-Prop $_ 'FanRPM') { "$(Get-Prop $_ 'FanRPM') RPM" } else { '-' }) } }) @('I','T','F') @('장치','온도','팬')) })
 
 </div></details>
+$devSec
 <details class="sec"$(if ($c.PowerLoss -or $shutRows.Count) { ' open' })><summary>갑작스런 종료 (Kernel-Power 41)<span class="cnt">$($shutRows.Count)</span></summary><div>
 $(ConvertTo-HtmlTable $shutRows @('T','K','W','B') @('시간','종류','추정','전원버튼'))
 <p class="sub">예기치 않은 종료(이벤트 6008): $(@(Get-Arr (Get-Prop $Data 'Unexpected')).Count) 건</p></div></details>
@@ -1668,7 +2870,10 @@ $(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Whea')) | Select-Object -First
 $(ConvertTo-HtmlTable $dimmRows @('Slot','Sz','Ddr','Sp','Mk','Pt') @('슬롯','용량','종류','속도 MHz (현재/정격)','제조사','모델'))
 <p class="sub">Windows 메모리 진단: $(HtmlEnc $memDiagText)</p></div></details>
 <details class="sec"><summary>저장장치<span class="cnt">$($diskRows.Count)</span></summary><div>
-$(ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고온도','마모','읽기오류','쓰기오류','사용시간(h)'))
+$(if (@($diskRows | Where-Object { $_.Sm }).Count) { ConvertTo-HtmlTable $diskRows @('Name','St','Sm','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','SMART','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') } else { ConvertTo-HtmlTable $diskRows @('Name','St','Ty','Sz','He','Tc','Tx','We','Re','Wr','Ph') @('이름','종합','종류','용량','상태','온도','최고 허용(드라이브 보고)','마모','읽기오류','쓰기오류','사용시간(h)') })
+$(if (@($diskRows | Where-Object { $_.Tx }).Count) { '<p class="sub">' + (HtmlEnc '최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).') + '</p>' })
+$(Get-AtaSmartHtml $Data)
+$(Get-NvmeHtml $Data)
 <h4>디스크 오류 기록</h4>$(ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'DiskEvents')) | Select-Object -First 50) @('T','Source','Id','Msg') @('시간','출처','ID','내용'))</div></details>
 $(if (@(Get-Arr (Get-Prop $Data 'Blackbox')).Count) { '<details class="sec" open><summary>블랙박스 기록 (실시간 테스트)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = $(if (Get-Prop $_ 'Abrupt') { '갑자기 끊김' } else { '정상 종료' }); G = $(if ($null -ne (Get-Prop $_ 'MaxGpuTempC')) { "$(Get-Prop $_ 'MaxGpuTempC') °C" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','V') @('파일','시작','길이','끝','GPU 최고','판정')) + '<h4>가장 최근 기록 그래프</h4>' + (Get-BlackboxChartSvg (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-BlackboxStageTable (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + (Get-RecommendationCheckHtml (@(Get-Arr (Get-Prop $Data 'Blackbox')) | Select-Object -First 1)) + '</div></details>' })
 $(if (@(Get-Arr (Get-Prop $Data 'NvLogs')).Count) { '<details class="sec"><summary>GPU 상시 기록 (nvidia-smi)</summary><div>' + (ConvertTo-HtmlTable (@(Get-Arr (Get-Prop $Data 'NvLogs')) | ForEach-Object { [ordered]@{ F = (Get-Prop $_ 'File'); S = ([string](Get-Prop $_ 'Start')).Replace('T', ' '); M = "$(Get-Prop $_ 'Minutes') 분"; R = (Get-NvLogEndText $_); G = $(if ($null -ne (Get-Prop $_ 'MaxTempC')) { "$(Get-Prop $_ 'MaxTempC') °C" } else { '-' }); P = $(if ($null -ne (Get-Prop $_ 'MaxPowerW')) { "$(Get-Prop $_ 'MaxPowerW') W" } else { '-' }); V = (Get-Prop $_ 'Title') } }) @('F','S','M','R','G','P','V') @('파일','시작','길이','끝','GPU 최고','최고 전력','판정')) + "<p class='sub'>$(HtmlEnc '기록 끊김 = 중지하지 않은 채 끝남 (꺼짐·재부팅·종료). 꺼짐 기록과 시각이 맞으면 위 원인 분석에 반영됩니다.')</p></div></details>" })
@@ -1689,7 +2894,7 @@ $(ConvertTo-HtmlTable (Get-Prop $Data 'DriverInstalls') @('T','Msg') @('시간',
 
 function Get-NewSince($Data, [datetime]$Since) {
     # 지정 시각 이후에 새로 생긴 문제 기록 수
-    $n = [ordered]@{ PowerLoss = 0; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0; Blackbox = 0 }
+    $n = [ordered]@{ PowerLoss = 0; Bsod = 0; Gpu = 0; Whea = 0; Disk = 0; Smart = 0; Blackbox = 0 }
     $after = { param($o) $t = ConvertTo-Date (Get-Prop $o 'T'); return ($null -ne $t -and $t -gt $Since) }
     foreach ($s in @(Get-Arr (Get-Prop $Data 'Shutdowns'))) { if (& $after $s) { if (Format-BugCode (Get-Prop $s 'Code')) { $n.Bsod++ } else { $n.PowerLoss++ } } }
     $bsodEv = @(@(Get-Arr (Get-Prop $Data 'BugChecks')) | Where-Object { & $after $_ }).Count
@@ -1697,6 +2902,13 @@ function Get-NewSince($Data, [datetime]$Since) {
     $n.Gpu = @(@(Merge-GpuEvents (Get-Prop $Data 'GpuEvents')) | Where-Object { & $after $_ }).Count
     $n.Whea = @(@(Get-Arr (Get-Prop $Data 'Whea')) | Where-Object { & $after $_ }).Count
     $n.Disk = @(@((Split-DiskEvents $Data).Internal) | Where-Object { & $after $_ }).Count   # USB·카드 리더 오류 제외
+    # 내부 디스크의 SMART 가 나빠짐 (불량 섹터·SATA 케이블 오류·NVMe 미디어 오류 증가 — 진단의 '늘어나는 중'·'케이블 오류 증가' 안내와 같은 기준), 디스크 수로
+    # 비교 기준이 이 시각 이후의 검사일 때만 셈 (더 오래된 검사와 비교한 증가는 지난 검사 전에 늘었을 수도 있음)
+    foreach ($dk in @(Get-Arr (Get-Prop $Data 'Disks'))) {
+        if ((Format-DiskBus (Get-Prop $dk 'Bus')) -match '(?i)^(USB|SD|MMC)$') { continue }
+        $s = Get-AtaSmartInfo $dk; $nvi = Get-NvmeInfo $dk; $bt = ConvertTo-Date (Get-Prop (Get-Prop $dk 'SmartPrev') 'T')
+        if ($bt -and $bt -ge $Since.AddMinutes(-1) -and (@($s.Grew).Count -or $s.CrcGrew -gt 0 -or $nvi.MeGrew -gt 0)) { $n.Smart++ }
+    }
     # 노하드는 Windows 기록이 없으므로 지난 검사 이후 끝난 블랙박스 기록 중 이상(bad·warn) 판정도 셈
     $n.Blackbox = @(@(Get-Arr (Get-Prop $Data 'Blackbox')) | Where-Object { $e = ConvertTo-Date (Get-Prop $_ 'End'); $null -ne $e -and $e -gt $Since -and [string](Get-Prop $_ 'Level') -in 'bad', 'warn' }).Count
     return $n
@@ -1770,10 +2982,13 @@ function Add-Comparison($Data, $Dx, $History) {
     $pt = ConvertTo-Date (Get-Prop $prev 'Created'); if (-not $pt) { return }
     $new = Get-NewSince $Data $pt
     $total = 0; foreach ($k in $new.Keys) { $total += $new[$k] }
-    $Dx.Previous = [ordered]@{ Created = (Format-T $pt); Health = [int](Get-Num (Get-Prop $prev 'Health')); New = $new; NewTotal = $total }
+    # 지난 검사 뒤에 Windows 기록이 지워졌거나 덮어써졌으면 그 사이 문제는 알 수 없음 → Gap(남은 기록의 시작) 표시
+    $gap = ''; $cov = Get-LogCoverage $Data
+    if ($cov -and $cov.Start -and $cov.Span -lt $cov.Requested) { $cs = ConvertTo-Date $cov.Start; if ($cs -and $cs -gt $pt) { $gap = Format-T $cs } }
+    $Dx.Previous = [ordered]@{ Created = (Format-T $pt); Health = [int](Get-Num (Get-Prop $prev 'Health')); New = $new; NewTotal = $total; Gap = $gap }
 }
 function Add-History($Data, $Dx) {
-    $h = @(Read-History) + @([ordered]@{ Created = (Get-Prop (Get-Prop $Data 'Meta') 'Created'); Computer = (Get-Prop (Get-Prop $Data 'Meta') 'Computer'); Fp = (Get-HwFingerprint $Data); Health = $Dx.Health; Counts = $Dx.Counts })
+    $h = @(Read-History) + @([ordered]@{ Created = (Get-Prop (Get-Prop $Data 'Meta') 'Created'); Computer = (Get-Prop (Get-Prop $Data 'Meta') 'Computer'); Fp = (Get-HwFingerprint $Data); Health = $Dx.Health; Counts = $Dx.Counts; Disks = @(Get-DiskHistoryRows $Data) })
     if ($h.Count -gt 50) { $h = $h[($h.Count - 50)..($h.Count - 1)] }
     $json = ConvertTo-Json -InputObject @($h) -Depth 5
     foreach ($p in (Get-HistoryPaths)) {
@@ -1829,7 +3044,7 @@ function Save-Results {
 #   PC 가 꺼진 뒤 그 파일로 직전 상황(어느 단계·어떤 상태였는지)을 분석합니다.
 # =====================================================================
 $script:BlackboxColsV1 = 'Time,CpuPct,MemPct,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,CpuStress,GpuStress,Event'
-$script:BlackboxCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,Event'
+$script:BlackboxCols = 'Time,Stage,CpuPct,CpuPerfPct,MemPct,BoardTempC,GpuTempC,GpuUtilPct,GpuPowerW,GpuClockMHz,GpuMemMB,GpuThrottle,CpuStress,GpuStress,RamTest,RamErrors,GpuTestErr,RamRegionMB,RamThreads,Event'   # 칸 이름으로 읽으므로 예전 기록도 그대로 읽힘
 
 # 단계별 자동 정밀 테스트 (꺼진 단계로 원인을 좁힘). 시간은 각 도구 제작사 권장에 맞춤 (정밀검사-권장방법-점검.md):
 #  CPU 10분 = Prime95 '짧은 점검 10~15분', RAM 은 MemTest86 기본 4회 반복까지(최대 20분 더), GPU 7분 = memtest_vulkan '최소 6분'
@@ -1881,9 +3096,30 @@ function Get-RecommendationCheck($A) {
     $m = { param($v) "$([int][math]::Floor($v / 60)) 분" }
     $out = @()
     if ($sec.ContainsKey('cpu')) { $out += [ordered]@{ Test = 'CPU 부하 (연산 검증)'; Ref = 'Prime95'; Need = '짧은 점검 10~15분 (완전한 안정성 확인은 6~24시간)'; Got = (& $m $sec['cpu']); Ok = ($sec['cpu'] -ge 590) } }
-    if ($sec.ContainsKey('ram')) { $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = "$p 회 반복"; Ok = ($p -ge 4) } }
-    if ($sec.ContainsKey('gpu')) { $vp = [bool](Get-Prop $A 'VramPassed'); $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = "$(& $m $sec['gpu'])$(if ($vp) { ' · PASSed' })"; Ok = ($vp -or $sec['gpu'] -ge 360) } }
-    if ($sec.ContainsKey('full')) { $fl = $sec['full'] + [double]$sec['pulse']; $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = (& $m $fl); Ok = ($fl -ge 3540) } }
+    if ($sec.ContainsKey('ram')) {
+        # 시험 영역이 1GB 미만이면 큰 CPU 캐시(최대 128MB) 몫이 커서 RAM 셀을 충분히 시험하지 못함 — 예전 기록(영역 정보 없음)은 반복 횟수만
+        $p = [int](Get-Num (Get-Prop $A 'RamPasses')); $rg = Get-Num (Get-Prop $A 'RamRegionMB'); $th = Get-Num (Get-Prop $A 'RamThreads')
+        $small = ($null -ne $rg -and $rg -gt 0 -and $rg -lt 1024)
+        $got = "$p 회 반복$(if ($null -ne $rg -and $rg -gt 0) { " · $([math]::Round($rg / 1024.0, 1)) GB$(if ($null -ne $th -and $th -gt 0) { " · $([int]$th) 스레드" })" })$(if ($small) { ' · 여유 메모리 부족 — 다른 프로그램을 닫고 다시' })"
+        $out += [ordered]@{ Test = 'RAM 검사 (Windows 안)'; Ref = 'MemTest86'; Need = '전체 4회 반복 (Windows 안 검사는 쓰는 중인 메모리를 빼고 시험 — 확실히 하려면 MemTest86 USB 부팅)'; Got = $got; Ok = ($p -ge 4 -and -not $small) }
+    }
+    $ev = Get-Prop $A 'Events'; $has = { param($k) $null -ne (Get-Prop $ev $k) }   # JSON 으로 다시 읽어도 되게 Get-Prop
+    $gf = & $has 'GPUFAIL'; $gstop = & $has 'GPUSTOP'; $gdev = & $has 'VRAMDEV'
+    if ($sec.ContainsKey('gpu')) {
+        # memtest_vulkan 제작사 기준은 '표준 5분 테스트' 판정(PASSed / ERRORS FOUND)까지 — 새 형식 기록(GPUSTART)은 판정을 봤을 때만 충족
+        # (시간만 채우고 도구가 중간에 끝났거나 판정 전에 단계가 끝났거나 그래픽카드가 아닌 장치를 검사했으면 미달)
+        # 예전 기록은 판정(VRAMPASS)을 믿을 수 없어 시간(6분)과 시작 실패만 봄
+        $gs = & $has 'GPUSTART'; $vpass = ($gs -and (& $has 'VRAMPASS')); $verr = ($gs -and (& $has 'VRAMERR'))
+        $got = "$(& $m $sec['gpu'])$(if ($vpass) { ' · PASSed' })$(if ($verr) { ' · ERRORS FOUND' })$(if ($gf) { ' · 시작 실패' })$(if ($gstop) { ' · 도구 중간 종료' })$(if ($gdev) { ' · 그래픽카드가 아닌 장치를 검사' })"
+        if ($gs -and -not ($vpass -or $verr -or $gf -or $gstop)) { $got += ' · 표준 5분 테스트 미완료' }
+        $ok = $(if ($gs) { ($vpass -or $verr) -and -not $gdev } else { $sec['gpu'] -ge 360 -and -not $gf })
+        $out += [ordered]@{ Test = 'VRAM 검사'; Ref = 'memtest_vulkan'; Need = '6분 이상 (표준 5분 테스트 PASSed)'; Got = $got; Ok = $ok }
+    }
+    if ($sec.ContainsKey('full')) {
+        # GPU 부하 도구가 시작되지 못했거나 그래픽카드가 아닌 장치를 돌렸으면 전체·출렁임 단계는 CPU 만 돈 것, 도구가 중간에 끝났으면 일부만 — CPU+GPU 1시간 '충족' 아님
+        $fl = $sec['full'] + [double]$sec['pulse']; $gff = ($gf -or $gdev)
+        $out += [ordered]@{ Test = '전체 부하 (CPU+GPU·전력)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간'; Got = "$(& $m $fl)$(if ($gff) { ' · GPU 미시험' } elseif ($gstop) { ' · GPU 도구 중간 종료' })"; Ok = ($fl -ge 3540 -and -not $gff -and -not $gstop) }
+    }
     if ($sec.ContainsKey('external')) { $out += [ordered]@{ Test = '외부 도구 테스트 (기록만)'; Ref = 'OCCT'; Need = '안정성 인증 최소 1시간 (무료판은 테스트당 최대 1시간)'; Got = (& $m $sec['external']); Ok = ($sec['external'] -ge 3540) } }
     return @($out | ForEach-Object { $_.Result = $(if ($_.Ok) { '충족' } else { '권장 미달' }); $_ })
 }
@@ -1919,7 +3155,7 @@ function Get-StageAt($Plan, [double]$Elapsed) {
 }
 
 # 별도 실행 공간(백그라운드 수집·블랙박스)에 넘겨야 하는 설정값 — 새 전역 설정을 만들면 여기에 추가
-$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs', 'NvLogFieldSets')   # 별도 실행 공간에서 쓰는 설정 (GPU 상시 기록 이어서 하기 포함)
+$script:SharedVars = @('AppName', 'AppVersion', 'LogFile', 'IsWin', 'WorkDir', 'GpuPerfSource', 'RamTestSource', 'NvmeSource', 'BlackboxCols', 'BlackboxColsV1', 'StagePlan', 'MemtestPinned', 'UiLang', 'EnPairs', 'NvLogFieldSets')   # 별도 실행 공간에서 쓰는 설정 (GPU 상시 기록 이어서 하기 포함)
 function New-PCRunspace {
     # 이 스크립트의 함수·설정을 그대로 가진 별도 실행 공간
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -1944,66 +3180,175 @@ function Write-DurableLine([string]$Path, [string]$Line) {
 $script:RamTestSource = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 public static class PCCheckRamTest {
+    // MemTest86 의 moving inversions 처럼 영역 전체에 쓴 뒤 오름·내림차순으로 확인 — 64MB 를 쓰고 바로 읽으면 CPU 캐시(최대 128MB)에서 읽혀 RAM 이 시험되지 않음
+    // TestMem5·Karhu 처럼 모든 코어가 각자 구역을 맡아 메모리 컨트롤러까지 부하 (XMP/EXPO 불안정이 드러남)
     public static volatile bool StopFlag;
     public static volatile bool Running;
-    public static long Errors, TestedMB, Passes;
+    public static long Errors, TestedMB, Passes, Progress, FailMask;
+    public static int Threads, RegionMB;
+    public static double FirstErrorSec = -1;
     public static string LastError = "";
-    public const int PatternCount = 7;   // MemTest86 처럼: 주소·반전 주소·교차·반전 교차·walking 1·walking 0·난수
-    public static long PatternValue(int p, long addr) { ulong x = 0x9E3779B97F4A7C15UL; return Pat(p, addr, ref x); }
-    static Thread worker;
-    public static void Start(int megabytes) {
+    public static long InjectIndex = -1, InjectMask;   // 시험용: 이 위치(영역 전체 순번)의 값을 B 단계 확인 직전에 한 번 바꿈
+    public const int BlockLongs = 64 * 1024 * 1024 / 8;   // 64MB 블록
+    public const int BaseCount = 4;      // 주소·교차·walking 1·난수 — 각각 반전과 함께 8가지
+    public const int PatternCount = 8;
+    static readonly object lk = new object();
+    static readonly List<string> samples = new List<string>();
+    static Thread main;
+    static int generation;
+    static Stopwatch clock = new Stopwatch();
+    public static string[] Samples { get { lock (lk) { return samples.ToArray(); } } }
+    public static ulong SplitMix64(ulong z) {
+        unchecked {
+            z += 0x9E3779B97F4A7C15UL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+            return z ^ (z >> 31);
+        }
+    }
+    public static long Base(int p, long gi, ulong seed) {
+        switch (p) {
+            case 0: return gi;                                    // 주소
+            case 1: return (gi & 1) == 0 ? 0x5555555555555555L : unchecked((long)0xAAAAAAAAAAAAAAAAUL);  // 교차 비트
+            case 2: return 1L << (int)(gi & 63);                  // walking 1 — 한 비트만 1 (반전하면 walking 0)
+            default: return unchecked((long)SplitMix64(seed ^ (ulong)gi));   // 난수 — 위치만으로 다시 계산 (상태 없음)
+        }
+    }
+    // 짝수 = 기본 패턴, 홀수 = 그 반전: 주소·반전 주소·교차·반전 교차·walking 1·walking 0·난수·반전 난수
+    public static long PatternValue(int p, long addr) { long v = Base(p / 2, addr, 0x9E3779B97F4A7C15UL); return (p % 2) == 1 ? ~v : v; }
+    public static int PlanThreads(int blocks, int requested, int cpus) {
+        int n = requested > 0 ? requested : cpus;
+        n = Math.Max(1, Math.Min(16, n));
+        return Math.Max(1, Math.Min(n, blocks / 4));   // 스레드마다 256MB(블록 4개) 이상
+    }
+    public static void Start(int megabytes) { Start(megabytes, 0); }
+    public static void Start(int megabytes, int threads) {
         if (Running) return;
-        StopFlag = false; Errors = 0; TestedMB = 0; Passes = 0; LastError = "";
-        worker = new Thread(() => Run(megabytes)); worker.IsBackground = true; worker.Priority = ThreadPriority.BelowNormal;
-        Running = true; worker.Start();
+        StopFlag = false; Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; FailMask = 0; FirstErrorSec = -1; LastError = ""; Threads = 0; RegionMB = 0;
+        lock (lk) { samples.Clear(); }
+        clock = Stopwatch.StartNew();
+        int mb = megabytes, th = threads, gen = Interlocked.Increment(ref generation);
+        main = new Thread(() => Run(mb, th, gen)); main.IsBackground = true; main.Priority = ThreadPriority.BelowNormal;
+        Running = true; main.Start();
     }
     public static void Stop() {
-        StopFlag = true; if (worker != null) worker.Join(15000); Running = false;
+        StopFlag = true;
+        Thread m = main; if (m != null) m.Join(15000);   // 스레드마다 블록(64MB) 하나 단위로 멈춤 — 함께 15초 안에
+        main = null; Running = false;
         // 다음 단계(GPU·전체 부하)가 메모리 부족 상태로 돌지 않도록 즉시 반환
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     }
-    static void Run(int megabytes) {
-        var blocks = new List<long[]>();
+    static bool Go(int gen) { return !StopFlag && gen == Volatile.Read(ref generation); }
+    static bool Current(int gen) { return gen == Volatile.Read(ref generation); }
+    // 새 기록을 시작할 때 지난 검사의 오류·반복 수가 넘어오지 않게 (검사가 돌고 있으면 그대로)
+    public static void ResetCounters() {
+        if (Running) return;
+        Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; FailMask = 0; FirstErrorSec = -1; LastError = ""; Threads = 0; RegionMB = 0;
+        lock (lk) { samples.Clear(); }
+    }
+    static void Run(int megabytes, int threads, int gen) {
+        var bl = new List<long[]>();
+        Thread[] ws = null;
         try {
-            const int blockLongs = 64 * 1024 * 1024 / 8;   // 64MB 블록
             int count = Math.Max(1, megabytes / 64);
-            for (int b = 0; b < count && !StopFlag; b++) {
-                try { blocks.Add(new long[blockLongs]); } catch (OutOfMemoryException) { break; }
+            for (int b = 0; b < count && Go(gen); b++) {
+                try { bl.Add(new long[BlockLongs]); } catch (OutOfMemoryException) { break; }
             }
             // 한 블록도 못 잡으면 아무것도 시험하지 않은 채 '오류 0' 으로 도는 것을 막음 (화면에서 RAMFAIL 로 기록)
-            if (blocks.Count == 0) { LastError = "memory allocation failed"; return; }
-            ulong seed = 0x9E3779B97F4A7C15UL;
-            while (!StopFlag) {
-                for (int p = 0; p < PatternCount && !StopFlag; p++) {
-                    for (int b = 0; b < blocks.Count && !StopFlag; b++) {
-                        long[] a = blocks[b]; long baseIx = (long)b * a.Length;
-                        ulong x = seed ^ (ulong)(b + 1) * 0xBF58476D1CE4E5B9UL ^ (ulong)p;
-                        for (int i = 0; i < a.Length; i++) a[i] = Pat(p, baseIx + i, ref x);
-                        x = seed ^ (ulong)(b + 1) * 0xBF58476D1CE4E5B9UL ^ (ulong)p;
+            if (!Current(gen)) return;   // 메모리를 잡는 사이 새 검사가 시작됨 → 새 검사의 상태를 건드리지 않음
+            if (bl.Count == 0) { LastError = "memory allocation failed"; return; }
+            long[][] r = bl.ToArray(); RegionMB = r.Length * 64;
+            int n = PlanThreads(r.Length, threads, Environment.ProcessorCount);
+            long[] tp = new long[n]; Threads = n;
+            ws = new Thread[n];
+            for (int k = 0; k < n; k++) {
+                int id = k, lo = (int)((long)r.Length * k / n), hi = (int)((long)r.Length * (k + 1) / n);
+                ws[k] = new Thread(() => Work(id, lo, hi, gen, r, tp)); ws[k].IsBackground = true; ws[k].Priority = ThreadPriority.BelowNormal;
+            }
+            foreach (Thread t in ws) t.Start();
+            foreach (Thread t in ws) t.Join();
+        } catch (Exception e) {
+            if (Current(gen)) { LastError = e.Message; StopFlag = true; }
+            if (ws != null) foreach (Thread t in ws) { try { if (t != null && t.IsAlive) t.Join(5000); } catch (Exception) { } }
+        }
+        finally { bl.Clear(); if (Current(gen)) Running = false; }   // 옛 실행이 끝날 때 새 검사의 Running 을 끄지 않음
+    }
+    static void Work(int id, int lo, int hi, int gen, long[][] r, long[] tp) {
+        long pass = 0;
+        try {
+            while (Go(gen)) {
+                ulong seed = SplitMix64(0xD1B54A32D192ED03UL ^ (ulong)(pass + 1));   // 반복마다 다른 난수
+                for (int p = 0; p < BaseCount && Go(gen); p++) {
+                    // A) 구역 전체에 P (오름차순)
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        for (int i = 0; i < a.Length; i++) a[i] = Base(p, g + i, seed);
+                        Interlocked.Add(ref Progress, 64);
+                    }
+                    // B) 오름차순: P 확인 → ~P
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        Inject(a, g);
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
                         for (int i = 0; i < a.Length; i++) {
-                            long want = Pat(p, baseIx + i, ref x);
-                            if (a[i] != want) { Interlocked.Increment(ref Errors); LastError = string.Format("block {0} index {1} pattern {2}", b, i, p); }
+                            long want = Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                            a[i] = ~want;
                         }
-                        Interlocked.Add(ref TestedMB, 64);
+                        Done(gen, id, b, g + first, p, 'B', errs, mask, fw, fg);
+                    }
+                    // C) 내림차순: ~P 확인 → P (주소 순서를 거꾸로 — 이웃 셀 간섭)
+                    for (int b = hi - 1; b >= lo && Go(gen); b--) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
+                        for (int i = a.Length - 1; i >= 0; i--) {
+                            long want = ~Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                            a[i] = ~want;
+                        }
+                        Done(gen, id, b, g + first, p, 'C', errs, mask, fw, fg);
+                    }
+                    // D) 오름차순: P 확인
+                    for (int b = lo; b < hi && Go(gen); b++) {
+                        long[] a = r[b]; long g = (long)b * BlockLongs;
+                        long errs = 0, mask = 0, fw = 0, fg = 0; int first = -1;
+                        for (int i = 0; i < a.Length; i++) {
+                            long want = Base(p, g + i, seed), got = a[i];
+                            if (got != want) { errs++; mask |= want ^ got; if (first < 0) { first = i; fw = want; fg = got; } }
+                        }
+                        Done(gen, id, b, g + first, p, 'D', errs, mask, fw, fg);
                     }
                 }
-                Interlocked.Increment(ref Passes);
-                seed = seed * 6364136223846793005UL + 1442695040888963407UL;
+                if (!Go(gen)) break;   // 중간에 멈춘 반복은 세지 않음
+                pass++;
+                lock (lk) {
+                    tp[id] = pass;
+                    long m = long.MaxValue; foreach (long x in tp) { if (x < m) m = x; }
+                    if (Current(gen)) Interlocked.Exchange(ref Passes, m);   // 영역 전체를 끝낸 횟수 = 가장 느린 스레드 기준
+                }
             }
-        } catch (Exception e) { LastError = e.Message; }
-        finally { blocks.Clear(); Running = false; }
+        } catch (Exception e) { if (Current(gen)) lock (lk) { LastError = e.Message; } }
     }
-    static long Pat(int p, long addr, ref ulong x) {
-        switch (p) {
-            case 0: return addr;                                  // 주소 패턴
-            case 1: return ~addr;                                 // 반전 주소
-            case 2: return (addr & 1) == 0 ? 0x5555555555555555L : unchecked((long)0xAAAAAAAAAAAAAAAAUL);  // 교차 비트
-            case 3: return (addr & 1) == 0 ? unchecked((long)0xAAAAAAAAAAAAAAAAUL) : 0x5555555555555555L;  // 반전 교차 (각 비트를 0·1 모두 시험)
-            case 4: return 1L << (int)(addr & 63);                // walking 1 — 한 비트만 1 (이웃 비트 간섭)
-            case 5: return ~(1L << (int)(addr & 63));             // walking 0 — 한 비트만 0
-            default: x ^= x << 13; x ^= x >> 7; x ^= x << 17; return unchecked((long)x);  // 난수
+    static void Inject(long[] a, long g) {
+        long ix = Interlocked.Read(ref InjectIndex);
+        if (ix < g || ix >= g + a.Length) return;
+        if (Interlocked.CompareExchange(ref InjectIndex, -1, ix) == ix) a[ix - g] ^= InjectMask;
+    }
+    static void Done(int gen, int t, int b, long gi, int p, char ph, long errs, long mask, long want, long got) {
+        if (!Current(gen)) return;   // 옛 실행의 마지막 블록은 새 검사의 진행·오류에 더하지 않음
+        Interlocked.Add(ref Progress, 64); Interlocked.Add(ref TestedMB, 64);
+        if (errs == 0) return;
+        Interlocked.Add(ref Errors, errs);
+        lock (lk) {
+            FailMask |= mask;
+            if (FirstErrorSec < 0) FirstErrorSec = clock.Elapsed.TotalSeconds;
+            // 사용자 모드에서는 물리 주소·슬롯을 알 수 없음 — 스레드·블록·순번·패턴·기대값·읽은 값만 남김
+            string x = string.Format("t{0} blk{1} idx{2} pat{3}{4} want {5:X16} got {6:X16} ({7} errors)", t, b, gi, p, ph, want, got, errs);
+            LastError = x;
+            if (samples.Count < 16) samples.Add(x);
         }
     }
 }
@@ -2017,15 +3362,21 @@ function Get-RamTestSizeMB {
         return [int][math]::Max(256, [math]::Min($freeMB * 0.7, $freeMB - 1536))   # int-ok: 정수 결과가 의도됨
     } catch { return 512 }
 }
-function Start-RamTest([int]$MB = 0) { Initialize-RamTest; if ($MB -le 0) { $MB = Get-RamTestSizeMB }; [PCCheckRamTest]::Start($MB) }
+function Start-RamTest([int]$MB = 0, [int]$Threads = 0) { Initialize-RamTest; if ($MB -le 0) { $MB = Get-RamTestSizeMB }; [PCCheckRamTest]::Start($MB, $Threads) }
 function Stop-RamTest { if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::Stop() } }
 function Test-RamTestStalled($State, [double]$ElapsedSec) {
-    # RAM 검사를 켠 지 20초가 지났는데 시험한 양이 0 이면 (메모리 확보 실패·중단) 시험되지 않은 것
-    return ($ElapsedSec -ge 20 -and [long]$State.TestedMB -le 0)
+    # RAM 검사를 켠 지 20초가 지났는데 진행한 양이 0 이면 (메모리 확보 실패·중단) 시험되지 않은 것
+    # 큰 영역은 처음 쓰기(A 단계)만 20초가 넘을 수 있으므로 확인한 양(TestedMB)이 아니라 진행량(Progress)으로 — 예전 상태 객체는 TestedMB
+    $p = Get-Prop $State 'Progress'; if ($null -eq $p) { $p = Get-Prop $State 'TestedMB' }
+    $n = Get-Num $p
+    return ($ElapsedSec -ge 20 -and ($null -eq $n -or $n -le 0))
 }
 function Get-RamTestState {
-    if (-not ('PCCheckRamTest' -as [type])) { return [pscustomobject]@{ Running = $false; Errors = 0; TestedMB = 0; Passes = 0 } }
-    return [pscustomobject]@{ Running = [PCCheckRamTest]::Running; Errors = [PCCheckRamTest]::Errors; TestedMB = [PCCheckRamTest]::TestedMB; Passes = [PCCheckRamTest]::Passes }
+    if (-not ('PCCheckRamTest' -as [type])) { return [pscustomobject]@{ Running = $false; Errors = 0; TestedMB = 0; Passes = 0; Progress = 0; Threads = 0; RegionMB = 0; FailMask = ''; FirstErrorSec = $null; LastError = ''; Samples = @() } }
+    $t = [PCCheckRamTest]; $fe = $t::FirstErrorSec; $fm = $t::FailMask
+    # FailMask = 기대값과 읽은 값이 달랐던 비트를 모두 OR (한 비트만이면 특정 셀, 여러 비트면 타이밍·전압 불안정 쪽)
+    return [pscustomobject]@{ Running = $t::Running; Errors = $t::Errors; TestedMB = $t::TestedMB; Passes = $t::Passes; Progress = $t::Progress; Threads = $t::Threads; RegionMB = $t::RegionMB
+        FailMask = $(if ($fm -ne 0) { '0x' + $fm.ToString('X16', [Globalization.CultureInfo]::InvariantCulture) } else { '' }); FirstErrorSec = $(if ($fe -ge 0) { [math]::Round($fe, 1) } else { $null }); LastError = [string]$t::LastError; Samples = @($t::Samples) }
 }
 
 function ConvertFrom-NvThrottle([string]$Hex) {
@@ -2107,7 +3458,7 @@ function Get-MonitorText($S, [hashtable]$Max) {
         if ($S.GpuThrottle) { $l += "$(& $w '그래픽카드 감속' 'GPU throttling'): $($S.GpuThrottle)" }
     } else { $l += (& $w '그래픽카드 온도: 읽을 수 없음 (가상 머신·구형 드라이버)' 'GPU temp: not available (virtual machine or old driver)') }
     if ($null -ne $S.MemPct) { $l += "$(& $w 'RAM 사용' 'RAM used') $(& $n $S.MemPct)%" }
-    if ($null -ne $S.BatteryPct) { $l += "$(& $w '배터리' 'battery') $(& $n $S.BatteryPct)% · $(if ($S.OnAC) { & $w '어댑터 연결' 'on AC adapter' } else { & $w '배터리로 사용 중' 'running on battery' })" }
+    if ($null -ne $S.BatteryPct) { $l += "$(& $w '배터리' 'battery') $(& $n $S.BatteryPct)%$(if ($S.OnAC -eq $true) { ' · ' + (& $w '어댑터 연결' 'on AC adapter') } elseif ($S.OnAC -eq $false) { ' · ' + (& $w '배터리로 사용 중' 'running on battery') })" }   # 모르면 잔량만
     return ($l -join "`n")
 }
 function Start-LiveSampleJob($Runspace) {
@@ -2257,6 +3608,11 @@ function Start-NvLogResumeJob {
         return @{ PS = $ps; Rs = $rs; Handle = $ps.BeginInvoke() }
     } catch { Write-PCLog "nvlog resume job: $($_.Exception.Message)"; return $null }
 }
+function Get-GpuPsuSignal([int]$nPB, [int]$nPure) {
+    # 그래픽카드 전원 이상 신호 (순수 함수, GPU 상시 기록·블랙박스 공통): 전원 브레이크(PBRAKE) 2번 이상
+    # 또는 과열·브레이크 없이 낮은 온도에서 켜진 하드웨어 감속(HWSLOW) 3번 이상 — 한두 번 순간 신호는 무시
+    return ($nPB -ge 2 -or $nPure -ge 3)
+}
 function Read-NvLogAnalysis([string]$Path) {
     # nvidia-smi 상시 기록 분석 (순수 함수): 최고 온도·전력, 감속 원인, GPU 끊김, 기록 공백, 마지막 상태
     #  - nvidia-smi 가 아직 쓰고 있는 파일도 열리게 쓰기 공유로 열고, 줄을 모아 두지 않고 읽으면서 집계 (며칠치 기록도 빠르게)
@@ -2326,8 +3682,9 @@ function Read-NvLogAnalysis([string]$Path) {
                 if ($null -eq $codes) { $codes = [string[]]@(((ConvertFrom-NvThrottle $hx.Trim()) -split '\+') | Where-Object { $_ -and $_ -ne 'PWRCAP' }); $thrMemo[$hx] = $codes }
                 foreach ($x in $codes) { $thr[$x] = 1 + [int]$thr[$x] }
                 if ($codes -contains 'PBRAKE') { $sPB = $true }; if ($codes -contains 'HWTHERM') { $sTH = $true }
-                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로
-                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE' -and ($null -eq $tc -or $tc -lt 85)) { $sPure = $true }
+                # 하드웨어 감속(HWSLOW)은 과열·전원 브레이크·클럭 변경 때도 함께 켜지므로 온도 감속 없이·낮은 온도에서 켜진 것만 전원 신호로,
+                # 85 °C 이상에서 켜진 것은 과열 신호로 셈 (블랙박스 분석과 같은 규칙)
+                if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') { if ($null -eq $tc -or $tc -lt 85) { $sPure = $true } else { $sTH = $true } }
             }
             if ($iW -ge 0 -and [double]::TryParse($v[$iW], $nsF, $inv, [ref]$d)) {
                 $mw = $maxWidth[$g]
@@ -2358,7 +3715,7 @@ function Read-NvLogAnalysis([string]$Path) {
     }
     $n = { param($x, $u) if ($null -eq $x) { '-' } else { "$x$u" } }
     $sum = "최고 $(& $n $mxT ' °C') · 최고 전력 $(& $n $mxP ' W') (평균 $(& $n $res.AvgPowerW ' W')) · 최고 사용률 $(& $n $mxU '%')"
-    $psuSig = ($nPB -ge 2 -or $nPure -ge 3)                                        # 한두 번 순간 신호는 무시 (측정 단위)
+    $psuSig = Get-GpuPsuSignal $nPB $nPure                                          # 한두 번 순간 신호는 무시 (측정 단위)
     $hotSig = ($null -ne $mxT -and ($mxT -ge 90 -or $nTH -ge 3))
     if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
@@ -2526,6 +3883,15 @@ function Get-CpuMHz($BaseMHz, $PerfPct) {
     if ($null -eq $b -or $null -eq $p -or $b -le 0 -or $p -le 0) { return $null }
     return [int][math]::Round($b * $p / 100.0)
 }
+function ConvertTo-OnAc($BatteryStatus, $PowerOnline) {
+    # 전원 어댑터 연결 여부 (순수 함수): root/wmi BatteryStatus.PowerOnline 이 있으면 그것, 없으면 Win32_Battery.BatteryStatus
+    #  1 방전 중·4 낮음·5 매우 낮음 = 배터리로 사용 / 2 AC 사용·3 완충·6~9 충전 중 = 어댑터 / 그 밖(10 미정의·11 부분 충전 등)은 알 수 없음($null)
+    if ($PowerOnline -is [bool]) { return $PowerOnline }
+    $s = Get-Num $BatteryStatus; if ($null -eq $s) { return $null }
+    if ($s -in 2, 3, 6, 7, 8, 9) { return $true }
+    if ($s -in 1, 4, 5) { return $false }
+    return $null
+}
 function Get-LiveSample {
     $s = [ordered]@{ Time = (Format-T (Get-Date)); CpuPct = $null; CpuPerfPct = $null; MemPct = $null; BoardTempC = $null; GpuTempC = $null; GpuUtilPct = $null; GpuPowerW = $null; GpuClockMHz = $null; GpuMemMB = $null; GpuThrottle = ''; GpuFanRPM = $null; CpuMHz = $null; BatteryPct = $null; OnAC = $null }
     try { $s.CpuPct = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop).PercentProcessorTime } catch {}
@@ -2533,8 +3899,15 @@ function Get-LiveSample {
     # HWiNFO 의 Core Clock 처럼 실제 클럭(MHz) ≈ 기준 클럭 × 성능 % (기준 클럭은 한 번만 읽음)
     if ($null -eq $script:CpuBaseMHz) { $script:CpuBaseMHz = 0; try { $script:CpuBaseMHz = [int](@(Get-CimInstance Win32_Processor -ErrorAction Stop)[0].MaxClockSpeed) } catch {} }
     $s.CpuMHz = Get-CpuMHz $script:CpuBaseMHz $s.CpuPerfPct
-    # 노트북 전원 상태 (BatteryInfoView 처럼): 잔량 %, 어댑터 연결 여부 (BatteryStatus 1 = 배터리로 사용 중)
-    try { $b = @(Get-CimInstance Win32_Battery -ErrorAction Stop) | Select-Object -First 1; if ($b) { $s.BatteryPct = Get-Num $b.EstimatedChargeRemaining; $s.OnAC = ([int]$b.BatteryStatus -ne 1) } } catch {}
+    # 노트북 전원 상태 (BatteryInfoView 처럼): 잔량 %, 어댑터 연결 여부 (배터리가 있을 때만 root/wmi 의 PowerOnline 도 읽음)
+    try {
+        $b = @(Get-CimInstance Win32_Battery -ErrorAction Stop) | Select-Object -First 1
+        if ($b) {
+            $s.BatteryPct = Get-Num $b.EstimatedChargeRemaining; $po = $null
+            try { $po = (@(Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction Stop) | Select-Object -First 1).PowerOnline } catch {}
+            $s.OnAC = ConvertTo-OnAc $b.BatteryStatus $po
+        }
+    } catch {}
     try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; $s.MemPct = [int](100 - 100 * $os.FreePhysicalMemory / $os.TotalVisibleMemorySize) } catch {}
     $bt = Get-BoardTemp; $s.BoardTempC = $bt.TempC
     $nv = $null
@@ -2568,14 +3941,19 @@ function Get-HwEventFilter([datetime]$Since) {
     # 위험·오류·경고만 (USB 를 꽂을 때 생기는 'Ntfs 98: 볼륨 정상' 같은 정보 이벤트를 오류로 세지 않도록)
     return @{ LogName = 'System'; StartTime = $Since; Level = @(1, 2, 3); ProviderName = @('Microsoft-Windows-WHEA-Logger', 'Display', 'nvlddmkm', 'amdkmdag', 'amdwddmg', 'igfx', 'igfxn', 'disk', 'Ntfs') }   # amdwddmg: 최신 AMD 드라이버 (보고서 수집과 같은 목록)
 }
-function Get-RecentHwEvents([datetime]$Since) {
+function Get-RecentHwEvents([datetime]$Since, [int[]]$SkipDisks = @(), $LetterMap = $null) {
     # 기록 중 새로 생긴 하드웨어/그래픽 오류 (짧은 코드로)
+    # $SkipDisks: USB·SD·MMC 디스크 번호 — 블랙박스 기록용 USB 자체의 재시도·오류는 PC 디스크 오류가 아님 (번호를 모르면 지금처럼 셈)
     $out = @()
     try {
         $ev = @(Get-WinEvent -FilterHashtable (Get-HwEventFilter $Since) -MaxEvents 20 -ErrorAction Stop)
         foreach ($e in $ev) {
             # disk 157 '장치가 갑자기 제거됨' 은 USB 를 뽑을 때 생기는 경고 — 디스크 오류로 세면 블랙박스가 디스크 탓으로 오판
             if ($e.ProviderName -eq 'disk' -and $e.Id -eq 157) { continue }
+            if ($e.ProviderName -in 'disk', 'Ntfs' -and @($SkipDisks).Count) {
+                $num = Resolve-EventDiskNumber @($e.Properties | ForEach-Object { $_.Value }) (Get-EventText $e) $LetterMap
+                if (Test-SkipLiveDiskEvent $num $SkipDisks) { continue }
+            }
             # AMD·Intel 드라이버의 '경고'는 흔한 정보성 기록 — 보고서 수집과 같게 오류(위험·오류)만
             if ($e.ProviderName -in 'amdkmdag', 'amdwddmg', 'igfx', 'igfxn' -and $e.Level -eq 3) { continue }
             $code = switch ($e.ProviderName) {
@@ -2611,6 +3989,9 @@ function Start-Blackbox {
     $pcName = $(if ($script:HideName) { Get-AnonName $env:COMPUTERNAME } else { $env:COMPUTERNAME })
     $path = Join-Path $Dir ("PCCheck_blackbox_{0}_{1}.csv" -f $pcName, (Get-FileStamp (Get-Date)))
     $sync = [hashtable]::Synchronized(@{ Stop = $false; Path = $path; Rows = 0; Last = $null; Stage = ''; CpuStress = $false; GpuStress = $false; Error = $null; Done = $false; Events = 0; GpuLog = ''; GpuSeen = ''; Pending = ''; Warn = '' })
+    # 기록용 USB·카드 리더 자체의 오류를 PC 디스크 오류로 세지 않도록 외장 디스크 번호·드라이브 문자 표를 한 번만 (실패하면 비움 — 지금처럼)
+    if (-not $NoEvents) { $sync.LetterMap = Get-DriveLetterDiskMap; $sync.SkipDisks = Get-ExternalDiskNumbers $sync.LetterMap }
+    if ('PCCheckRamTest' -as [type]) { [PCCheckRamTest]::ResetCounters() }   # 지난 RAM 검사의 오류·반복 수가 이 기록에 넘어오지 않게 (검사 중이면 그대로)
     Write-DurableLine $path ("# PCCheck blackbox,v2,{0},{1},{2}" -f $pcName, (Format-T (Get-Date)), $script:AppVersion)
     Write-DurableLine $path $script:BlackboxCols
     $rs = New-PCRunspace
@@ -2632,21 +4013,26 @@ function Start-Blackbox {
                 $ev = Get-BlackboxPending $sync   # 화면 쪽에서 알려 온 사건 (예: GPU 도구 실패)
                 $gpuErr = $null
                 if ($sync.GpuLog -and ($n % 3) -eq 0) {
-                    # memtest_vulkan 출력에서 VRAM 오류·장치 끊김·시작 실패를 읽어 기록
+                    # memtest_vulkan 출력에서 VRAM 오류·장치 끊김·시작 실패·중간 종료·표준 5분 테스트 판정·검사 장치를 읽어 기록
                     $g = Get-GpuLoadStatus $sync.GpuLog
                     $gpuErr = $g.Errors; $sync.GpuErrors = $g.Errors
-                    # memtest_vulkan 이 '표준 5분 테스트 PASSed' 를 내면 (제작사 기준 통과) 한 번 기록
-                    if ($g.Passed -and $sync.GpuSeen -notmatch 'VRAMPASS') { $sync.GpuSeen += ' VRAMPASS'; $ev = ($ev + ' ; VRAMPASS').Trim(' ;') }
-                    foreach ($k in 'GPUFAIL', 'GPULOST') {
-                        if ((($k -eq 'GPUFAIL' -and $g.InitFailed) -or ($k -eq 'GPULOST' -and $g.DeviceLost)) -and $sync.GpuSeen -notmatch $k) { $sync.GpuSeen += " $k"; $ev = ($ev + ' ; ' + $k).Trim(' ;') }
+                    # 표준 5분 테스트 판정(통과 VRAMPASS·오류 VRAMERR)과 도구 상태(시작 실패 GPUFAIL·장치 끊김 GPULOST·중간 종료 GPUSTOP)는 한 번씩만
+                    $add = @()
+                    if ($g.Passed) { $add += 'VRAMPASS' }; if ($g.Failed) { $add += 'VRAMERR' }
+                    if ($g.InitFailed) { $add += 'GPUFAIL' }; if ($g.DeviceLost) { $add += 'GPULOST' }; if ($g.Aborted) { $add += 'GPUSTOP' }
+                    # 검사 장치: 그래픽카드가 있는데 내장 그래픽·소프트웨어 장치를 검사하면 VRAMDEV (시작 줄을 처음 볼 때 한 번만 확인)
+                    if ($g.Testing -and $g.DevId -and $null -ne $sync.VideoIds -and $sync.GpuSeen -notmatch 'VRAMCHK') {
+                        $sync.GpuSeen += ' VRAMCHK'; if (-not (Test-VramDeviceMatch $g.DevId $g.DevName $sync.VideoIds)) { $add += 'VRAMDEV' }
                     }
+                    foreach ($k in $add) { if ($sync.GpuSeen -notmatch "\b$k\b") { $sync.GpuSeen += " $k"; $ev = ($ev + ' ; ' + $k).Trim(' ;') } }
                 } elseif ($null -ne $sync.GpuErrors) { $gpuErr = $sync.GpuErrors }
                 if (-not $noEvents -and ($n % 5) -eq 4) {
-                    $now = Get-Date; $codes = @(Get-RecentHwEvents $lastPoll); $lastPoll = $now
+                    $now = Get-Date; $codes = @(Get-RecentHwEvents $lastPoll $sync.SkipDisks $sync.LetterMap); $lastPoll = $now
                     if ($codes.Count) { $ev = (@($ev) + $codes | Where-Object { $_ }) -join ' ; '; $sync.Events += $codes.Count }
                 }
                 $vals = @($s.Time, $sync.Stage, $s.CpuPct, $s.CpuPerfPct, $s.MemPct, $s.BoardTempC, $s.GpuTempC, $s.GpuUtilPct, $s.GpuPowerW, $s.GpuClockMHz, $s.GpuMemMB, $s.GpuThrottle,
-                    [int][bool]$sync.CpuStress, [int][bool]$sync.GpuStress, [int][bool]$ram.Running, $ram.Errors, $gpuErr, ($ev -replace ',', ';'))
+                    [int][bool]$sync.CpuStress, [int][bool]$sync.GpuStress, [int][bool]$ram.Running, $ram.Errors, $gpuErr,
+                    $(if ($ram.Running -and $ram.RegionMB -gt 0) { $ram.RegionMB } else { '' }), $(if ($ram.Running -and $ram.Threads -gt 0) { $ram.Threads } else { '' }), ($ev -replace ',', ';'))
                 Write-DurableLine $sync.Path (($vals | ForEach-Object { ConvertTo-CsvField $_ }) -join ',')
                 $sync.Rows++; $sync.Last = $s; $n++; $fails = 0; $sync.Warn = ''
               } catch {
@@ -2877,21 +4263,66 @@ function Start-GpuLoad([string]$LogPath) {
     return (Start-Process -FilePath $p -WorkingDirectory (Split-Path $p) -PassThru)
 }
 function Get-GpuLoadStatus([string]$LogPath) {
-    # memtest_vulkan 출력 해석: 'Error found' 줄 수, ERROR_DEVICE_LOST, 'early exit during init'
-    $r = [pscustomobject]@{ Errors = 0; DeviceLost = $false; InitFailed = $false; Passed = $false; Testing = $false }
+    # memtest_vulkan 출력 파일(표준 출력 + .err)을 읽어 해석 (쓰는 중인 파일도 읽을 수 있게 공유 모드로)
     $txt = ''
     foreach ($f in @($LogPath, ($LogPath + '.err'))) {
         if ($f -and (Test-Path -LiteralPath $f)) { try { $fs = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite'); try { $txt += (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() } } catch {} }
     }
-    if (-not $txt) { return $r }
-    $r.Errors = ([regex]::Matches($txt, '(?im)^\s*Error found')).Count
-    $r.DeviceLost = $txt -match 'ERROR_DEVICE_LOST'
-    $r.InitFailed = $txt -match 'early exit during init'
-    $r.Passed = $txt -match 'PASSed'
-    $r.Testing = $txt -match '(?m)^\s*Testing\s+\d'
+    return (Get-MemtestStatus $txt)
+}
+function Get-MemtestStatus([string]$Text) {
+    # memtest_vulkan(v0.5.0) 출력 해석 (순수 함수). 대소문자를 구분 — 진행 줄마다 'Passed' 가 들어 있어 대소문자 무시로 'PASSed' 를 찾으면
+    # 시작하자마자 통과로 읽힘. 도구는 스스로 끝나지 않고(표준 5분 테스트 판정 뒤에도 계속 검사) 끝났다면 중간 종료·시작 실패
+    # Errors = 'Error found' 블록 수, Testing = 시작 줄('Standard 5-minute test of …', 예전 판 'Testing N:'), DevId·DevName = 검사하는 장치
+    # Passed·Failed = 표준 5분 테스트 판정, InitFailed = 시작 전에 도구가 끝남, Aborted = 시작 뒤에 도구가 끝남 (끝날 때 부모가 남기는 줄로 판단 —
+    # 시작 전 'Runtime error' 한 줄은 메모리를 줄여 다시 시도할 수 있어 끝난 것이 아님)
+    $r = [pscustomobject]@{ Errors = 0; DeviceLost = $false; InitFailed = $false; Aborted = $false; Passed = $false; Failed = $false; Testing = $false; DevId = ''; DevName = '' }
+    if (-not $Text) { return $r }
+    $o = [Text.RegularExpressions.RegexOptions]::Multiline
+    $r.Errors = [regex]::Matches($Text, '^\s*Error found\. Mode', $o).Count
+    $r.DeviceLost = $Text.Contains('ERROR_DEVICE_LOST')
+    $st = [regex]::Match($Text, '^Standard 5-minute test of \d+: Bus=0x[0-9A-F]+:[0-9A-F]+ DevId=0x([0-9A-F]{4,}) .*?\d+GB ([^\r\n]+)', $o)
+    $old = [regex]::Match($Text, '^\s*Testing\s+\d+:', $o)
+    $r.Testing = ($st.Success -or $old.Success)
+    if ($st.Success) { $r.DevId = $st.Groups[1].Value; $r.DevName = $st.Groups[2].Value.Trim() }
+    $r.Passed = [regex]::IsMatch($Text, '^Standard 5-minute test PASSed!', $o)
+    $r.Failed = [regex]::IsMatch($Text, '^Standard 5-minute test fail - ERRORS FOUND', $o)
+    $end = [regex]::Match($Text, '^(memtest_vulkan: |Seems child exited for no reason|Unexpected code )', $o)
+    if ($end.Success) { if ($r.Testing) { $r.Aborted = $true } else { $r.InitFailed = $true } }
     return $r
 }
-function Stop-GpuLoad($Proc) { if ($Proc) { try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {} } }
+function Get-VideoControllerIds {
+    # 그래픽 장치 경로 목록 (VRAM 검사 도구가 그래픽카드를 검사하는지 확인용). 실패하면 빈 목록
+    try { return @(Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { [string]$_.PNPDeviceID } | Where-Object { $_ }) } catch { return @() }
+}
+function Test-VramDeviceMatch([string]$DevId, [string]$Name, $PnpIds) {
+    # VRAM 검사 도구가 그래픽카드를 검사하는지 (순수 함수). Vulkan 이 그래픽카드를 못 보면(드라이버 문제) 내장 그래픽·소프트웨어 장치를 대신 검사함
+    # 그래픽카드(내장이 아닌 PCI 그래픽)가 있는데 소프트웨어 장치나 내장 그래픽을 검사하면 $false. 확인할 수 없으면 $true (넘겨짚지 않음)
+    $ids = @(@(Get-Arr $PnpIds) | ForEach-Object { Get-PnpIdInfo ([string]$_) } | Where-Object { $_.Bus -eq 'PCI' -and $_.Ids -match '^VEN_' })
+    $disc = @($ids | Where-Object { -not (Test-IntegratedGpuId $_.Ids) -and (Get-GpuVendorById $_.Ids) })   # NVIDIA·AMD·Intel 만 (가상 머신 화면·서버 관리 칩 ASPEED·Matrox 는 Vulkan 이 없어 그래픽카드 아님)
+    if (-not $disc.Count) { return $true }   # 그래픽카드가 없으면(내장 그래픽만) 내장 그래픽을 검사하는 것이 맞음
+    if ($Name -match 'Microsoft Direct3D12|Microsoft Basic Render|llvmpipe|SwiftShader|Dozen') { return $false }
+    if ($DevId -notmatch '^[0-9A-Fa-f]{4}$') { return $true }
+    $hit = @($ids | Where-Object { $_.Ids -match ('&DEV_' + $DevId.ToUpperInvariant() + '$') })
+    if (-not $hit.Count) { return $true }
+    return [bool](@($hit | Where-Object { -not (Test-IntegratedGpuId $_.Ids) }).Count)
+}
+function Get-GpuLoadChildren($Proc) {
+    # memtest_vulkan 창(부모)이 띄운 검사 프로세스(자식) 번호 (실패하면 빈 목록)
+    try { return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$([int]$Proc.Id)" -ErrorAction Stop | Where-Object { [string]$_.Name -like 'memtest*' } | ForEach-Object { [int]$_.ProcessId }) } catch { return @() }
+}
+function Test-GpuLoadExited($Proc) { try { return [bool]$Proc.HasExited } catch { return $false } }
+function Stop-GpuLoad($Proc) {
+    # memtest_vulkan 은 창(부모)이 실제로 GPU 를 돌리는 검사 프로세스(자식)를 따로 띄움 — 부모만 끝내면 자식이 남아 GPU 를 계속 돌리므로 자식도 끝냄
+    # (부모를 먼저 끝내야 부모가 '검사 중 끝남' 줄을 기록에 남기지 않음 — 일부러 멈춘 것을 중간 종료로 오판하지 않게)
+    # 끝내기 전 목록 + 끝낸 뒤 목록 (끝내는 사이 부모가 새로 띄운 검사 프로세스도 — 부모가 끝나도 자식의 ParentProcessId 는 남음)
+    if (-not $Proc) { return }
+    $kids = @(Get-GpuLoadChildren $Proc)
+    try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+    try { [void]$Proc.WaitForExit(2000) } catch {}
+    $kids = @(@($kids) + @(Get-GpuLoadChildren $Proc) | Select-Object -Unique)
+    foreach ($k in $kids) { try { Stop-Process -Id $k -Force -ErrorAction Stop } catch {} }
+}
 
 function Read-BlackboxAnalysis([string]$Path) {
     # 블랙박스 기록 분석 (순수 함수) — 마지막 상태와 '어느 단계'에서 끊겼는지로 원인 추정
@@ -2899,7 +4330,7 @@ function Read-BlackboxAnalysis([string]$Path) {
     $cols = $script:BlackboxColsV1 -split ','
     foreach ($l in $lines) { if ($l -and $l.StartsWith('Time,')) { $cols = $l.Trim() -split ','; break } }
     # 긴 기록(수 시간 = 수만 줄)에서 배열 += 는 줄 수의 제곱으로 느려지므로 List 에 모은 뒤 배열로 변환
-    $rowList = New-Object System.Collections.Generic.List[object]; $stopped = $false; $events = @{}
+    $rowList = New-Object System.Collections.Generic.List[object]; $stopped = $false; $events = @{}; $stopRow = $null
     foreach ($l in $lines) {
         if (-not $l -or $l.StartsWith('#') -or $l.StartsWith('Time,')) { continue }
         $v = $l -split ','
@@ -2907,7 +4338,7 @@ function Read-BlackboxAnalysis([string]$Path) {
         $r = @{}
         for ($i = 0; $i -lt $cols.Count; $i++) { $r[$cols[$i]] = $v[$i] }
         if ($r['Event'] -eq 'STOP') { $stopped = $true; continue }
-        if ($r['Event']) { foreach ($e in ($r['Event'] -split '\s*;\s*')) { if ($e) { $events[$e] = 1 + [int]$events[$e] } } }
+        if ($r['Event']) { foreach ($e in ($r['Event'] -split '\s*;\s*')) { if ($e) { $events[$e] = 1 + [int]$events[$e]; if ($e -eq 'GPUSTOP' -and $null -eq $stopRow) { $stopRow = $rowList.Count } } } }
         $rowList.Add($r)
     }
     $rows = $rowList.ToArray()
@@ -2915,11 +4346,13 @@ function Read-BlackboxAnalysis([string]$Path) {
     # 긴 기록에서도 빠르도록 스크립트 블록 호출 없이 바로 변환
     $maxOf = { param($set, $col) $m = $null; $d = 0.0; $inv = [Globalization.CultureInfo]::InvariantCulture; $fl = [Globalization.NumberStyles]::Float
         foreach ($r in $set) { if ([double]::TryParse([string]$r[$col], $fl, $inv, [ref]$d) -and ($null -eq $m -or $d -gt $m)) { $m = $d } }; $m }
+    $ramRegion = & $maxOf $rows 'RamRegionMB'; $ramThreads = & $maxOf $rows 'RamThreads'
     $res = [ordered]@{
         File = [IO.Path]::GetFileName($Path); Rows = $rows.Count; Stopped = $stopped; Abrupt = $false
         Start = $null; End = $null; Minutes = 0
         MaxGpuTempC = (& $maxOf $rows 'GpuTempC'); MaxGpuPowerW = (& $maxOf $rows 'GpuPowerW'); MaxCpuPct = (& $maxOf $rows 'CpuPct'); MaxBoardTempC = (& $maxOf $rows 'BoardTempC')
-        RamErrors = [int](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
+        RamErrors = [long](& $maxOf $rows 'RamErrors'); GpuTestErrors = [int](& $maxOf $rows 'GpuTestErr'); LastStage = ''; Stages = @(); Throttle = @(); Notes = @()
+        RamRegionMB = $(if ($null -ne $ramRegion) { [int]$ramRegion }); RamThreads = $(if ($null -ne $ramThreads) { [int]$ramThreads })
         Last = $null; Events = $events; Level = 'ok'; Cause = ''; Title = ''; Detail = ''
     }
     if ($rows.Count -eq 0) { $res.Title = '블랙박스 기록이 비어 있음'; $res.Level = 'info'; return $res }
@@ -2949,47 +4382,78 @@ function Read-BlackboxAnalysis([string]$Path) {
     }
     $thr = @{}; foreach ($r in $rows) { foreach ($x in ([string]$r['GpuThrottle'] -split '\+')) { if ($x -and $x -ne 'PWRCAP') { $thr[$x] = 1 + [int]$thr[$x] } } }
     $res.Throttle = @($thr.Keys | Sort-Object)
+    # 감속 신호는 줄(측정 한 번) 단위로 셈 — GPU 상시 기록 분석과 같은 규칙 (한두 번 순간 신호는 무시, 과열과 함께·85 °C 이상에서 켜진 HWSLOW 는 전원이 아닌 과열 신호)
+    $nPB = 0; $nPure = 0; $nTH = 0
+    foreach ($r in $rows) {
+        $tc = [string]$r['GpuThrottle']; if (-not $tc) { continue }
+        $codes = $tc -split '\+'
+        if ($codes -contains 'PBRAKE') { $nPB++ }
+        if ($codes -contains 'HWTHERM' -or $codes -contains 'SWTHERM') { $nTH++ }
+        if ($codes -contains 'HWSLOW' -and $codes -notcontains 'HWTHERM' -and $codes -notcontains 'PBRAKE') {
+            $gt = & $num $r['GpuTempC']
+            if ($null -eq $gt -or $gt -lt 85) { $nPure++ } elseif ($codes -notcontains 'SWTHERM') { $nTH++ }   # SWTHERM 이 함께 있으면 위에서 이미 셈
+        }
+    }
+    $psuSig = Get-GpuPsuSignal $nPB $nPure; $thermSig = ($nTH -ge 3)
 
     # 직전 상태 (마지막 5줄)
     $tail = @($rows | Select-Object -Last 5)
-    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false
+    $lastLoad = 0.0; $lastTemp = $null; $lastPow = $null; $stress = $false; $ramTail = $false
     foreach ($r in $tail) {
         $c = & $num $r['CpuPct']; $g = & $num $r['GpuUtilPct']; $t = & $num $r['GpuTempC']; $p = & $num $r['GpuPowerW']
         if ($null -ne $c -and $c -gt $lastLoad) { $lastLoad = $c }; if ($null -ne $g -and $g -gt $lastLoad) { $lastLoad = $g }
         if ($null -ne $t -and ($null -eq $lastTemp -or $t -gt $lastTemp)) { $lastTemp = $t }
         if ($null -ne $p -and ($null -eq $lastPow -or $p -gt $lastPow)) { $lastPow = $p }
         if ($r['CpuStress'] -eq '1' -or $r['GpuStress'] -eq '1') { $stress = $true }
+        if ($r['RamTest'] -eq '1') { $ramTail = $true }
     }
     $res.Last = [ordered]@{ Time = $res.End; LoadPct = $lastLoad; GpuTempC = $lastTemp; GpuPowerW = $lastPow; Stress = $stress; Stage = $res.LastStage }
-    # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS = memtest_vulkan 통과)는 오류가 아니므로 오류 목록에서 뺌
-    $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = $events.ContainsKey('VRAMPASS')
-    $evText = (($events.Keys | Where-Object { $_ -notin 'RAMPASS', 'VRAMPASS', 'EXTSTART' } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
+    # 진행 표시(RAMPASS = RAM 검사 1회 반복 끝, VRAMPASS·VRAMERR = memtest_vulkan 표준 5분 테스트 판정, GPUSTART = VRAM 검사 도구 시작)와
+    # 도구 상태(GPUSTOP = 도구 중간 종료, VRAMDEV = 그래픽카드가 아닌 장치를 검사)는 오류가 아니므로 오류 목록에서 뺌 (VRAM 오류 수는 GpuTestErr 칸)
+    # VRAM 판정은 새 형식 기록(GPUSTART)에서만 믿음 — 예전 판은 진행 줄의 'Passed' 를 통과로 읽어 시작하자마자 VRAMPASS 를 남겼음
+    $gpuStart = $events.ContainsKey('GPUSTART')
+    $res.RamPasses = [int]$events['RAMPASS']; $res.VramPassed = ($gpuStart -and $events.ContainsKey('VRAMPASS'))
+    $res.VramVerdict = ($gpuStart -and ($events.ContainsKey('VRAMPASS') -or $events.ContainsKey('VRAMERR')))
+    $infoKeys = @('RAMPASS', 'VRAMPASS', 'VRAMERR', 'EXTSTART', 'GPUSTART', 'GPUSTOP', 'VRAMDEV')
+    $evText = (($events.Keys | Where-Object { $_ -notin $infoKeys } | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     # 도구 상태 표시(GPUFAIL·RAMFAIL·LOGERR)는 하드웨어 오류가 아님 — '테스트 중 오류'로 세어 디스크 등으로 오판하지 않게
-    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin 'GPUFAIL', 'RAMFAIL', 'LOGERR', 'RAMPASS', 'VRAMPASS', 'EXTSTART' })
+    $hwEvKeys = @($events.Keys | Where-Object { $_ -notin (@('GPUFAIL', 'RAMFAIL', 'LOGERR') + $infoKeys) })
     $hwEvText = (($hwEvKeys | Sort-Object | ForEach-Object { "$_ ×$($events[$_])" }) -join ', ')
     $ramFail = $events.ContainsKey('RAMFAIL')
 
     # 부가 신호
-    if ($res.RamErrors -gt 0) { $res.Notes += "RAM 검사 오류 $($res.RamErrors) 건 (RAM 불량이 거의 확실)" }
-    if ($res.GpuTestErrors -gt 0) { $res.Notes += "VRAM 검사 오류 $($res.GpuTestErrors) 건 (그래픽카드 메모리 불량 의심)" }
+    if ($res.RamErrors -gt 0) { $res.Notes += "RAM 검사 오류 $($res.RamErrors) 건 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정)" }
+    $vramDev = $events.ContainsKey('VRAMDEV'); $gpuLost = $events.ContainsKey('GPULOST'); $vramBad = ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('VRAMERR'))
+    if ($res.GpuTestErrors -gt 0) { $res.Notes += $(if ($vramDev) { "VRAM 검사 오류 $($res.GpuTestErrors) 건 (내장 그래픽이 쓰는 시스템 RAM 불안정 의심)" } else { "VRAM 검사 오류 $($res.GpuTestErrors) 건 (그래픽카드 메모리 불량 의심)" }) }
     $res.CpuErrors = [int]$events['CPUERR']
     if ($res.CpuErrors -gt 0) { $res.Notes += "CPU 연산 오류 $($res.CpuErrors) 건 (같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심)" }
     if ($events.ContainsKey('LOGERR')) { $res.Notes += '기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)' }
-    if ($events.ContainsKey('GPULOST')) { $res.Notes += '그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' }
-    $gpuFail = $events.ContainsKey('GPUFAIL')
+    if ($gpuLost) { $res.Notes += $(if ($vramDev) { '검사하던 장치 연결 끊김 (ERROR_DEVICE_LOST — 그래픽카드가 아닌 장치)' } else { '그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' }) }
+    $gpuFail = $events.ContainsKey('GPUFAIL'); $gpuStop = $events.ContainsKey('GPUSTOP')
     if ($gpuFail) { $res.Notes += 'GPU 부하 도구가 시작되지 못해 GPU 단계는 시험되지 않음 (Vulkan 드라이버 확인)' }
+    if ($gpuStop) { $res.Notes += 'VRAM 검사 도구가 테스트 중에 끝나 그 뒤 GPU 부하·VRAM 은 시험되지 않음 (그래픽 드라이버 확인)' }
+    if ($vramDev) { $res.Notes += 'VRAM 검사 도구가 그래픽카드가 아닌 내장 그래픽(또는 소프트웨어 장치)을 검사함 — 그래픽카드 Vulkan 드라이버 확인' }
     if ($events.ContainsKey('RAMFAIL')) { $res.Notes += 'RAM 검사가 메모리를 확보하지 못해 RAM 단계는 시험되지 않음 (다른 프로그램을 닫고 다시)' }
     if ($thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) { $res.Notes += '그래픽카드 하드웨어 감속 신호 (전원 공급 불안정 또는 과열)' }
     if ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM')) { $res.Notes += '그래픽카드 온도 제한 동작' }
     $cpuSet = @($(if ($byStage.ContainsKey('cpu')) { $byStage['cpu'].ToArray() }) | Where-Object { $null -ne $_ -and (& $num $_['CpuPct']) -ge 80 })
     $perf = @($cpuSet | ForEach-Object { & $num $_['CpuPerfPct'] } | Where-Object { $null -ne $_ -and $_ -gt 0 })
-    if ($perf.Count -ge 5 -and ($perf | Measure-Object -Minimum).Minimum -lt 60) { $res.Notes += "CPU 부하 중 클럭이 $([int]($perf | Measure-Object -Minimum).Minimum)% 까지 떨어짐 (과열·전력 제한)" }
+    # 한 번 순간 하락은 무시 — 부하 측정 5번 이상 중 max(5번, 20%) 이상 60% 아래일 때만 (기록 한 줄 = 측정 한 번, 간격은 1초보다 김 — 초로 표시하지 않음)
+    $lowPerf = @($perf | Where-Object { $_ -lt 60 }); $clockNote = $false
+    if ($perf.Count -ge 5 -and $lowPerf.Count -ge [math]::Max(5, [math]::Ceiling($perf.Count * 0.2))) {   # int-ok: 정수 개수 비교
+        $clockNote = $true; $res.Notes += "CPU 부하 중 측정 $($lowPerf.Count)번에서 클럭이 60% 아래 (최저 $([int]($lowPerf | Measure-Object -Minimum).Minimum)%) (과열·전력 제한)"
+    }
     $noteText = $(if ($res.Notes.Count) { ' ' + (($res.Notes | ForEach-Object { "[$_]" }) -join ' ') } else { '' })
 
     # GPU 도구가 돌지 않았다면 GPU 가 들어간 단계는 실제 부하 기준으로 다시 해석 (GPU 단독 → 대기, 전체·출렁임 → CPU 단독)
+    # 그래픽카드가 아닌 장치를 검사했거나 도구가 일찍(끝나기 30줄 이상 전에) 끝났어도 같음 — 꺼지기 직전에 끝난 것은 꺼짐과 함께 생긴 일일 수 있어 그대로
+    # (그래픽카드 연결 끊김(GPULOST)으로 끝났으면 그래픽카드 쪽 근거이므로 대기로 바꾸지 않음)
     $effStage = $res.LastStage
-    if ($events.ContainsKey('GPUFAIL')) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
+    $gpuIdle = ($gpuFail -or $vramDev -or ($gpuStop -and -not $gpuLost -and $null -ne $stopRow -and ($rows.Count - $stopRow) -ge 30))
+    if ($gpuIdle) { if ($effStage -eq 'gpu') { $effStage = 'idle' } elseif ($effStage -in 'full', 'pulse') { $effStage = 'cpu' } }
     if ($events.ContainsKey('RAMFAIL') -and $effStage -eq 'ram') { $effStage = 'idle' }   # RAM 검사가 돌지 않았으면 RAM 단계는 사실상 대기
+    # 직접 설정에서 RAM 검사만 돌던 중 꺼짐 → RAM 단계처럼 (RAM 검사 v2 는 모든 코어를 써서 CPU 사용률만 보면 '고부하' 로 보임)
+    if ($effStage -eq 'manual' -and $ramTail -and -not $stress) { $effStage = 'ram' }
     if (-not $stopped) {
         $res.Abrupt = $true; $res.Level = 'bad'
         $stName = $(if ($res.LastStage -and $stageNames.ContainsKey($res.LastStage)) { $stageNames[$res.LastStage] } else { '' })
@@ -3030,19 +4494,30 @@ function Read-BlackboxAnalysis([string]$Path) {
             $res.Cause = 'CPU_OC'; $res.Title = "블랙박스: CPU 연산 오류 $($res.CpuErrors) 건 뒤 꺼짐 (CPU 불안정 의심)"
         } elseif ($res.RamErrors -gt 0) {
             $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사 오류 $($res.RamErrors) 건 뒤 꺼짐 (RAM 불량 의심)"
+        } elseif ($res.GpuTestErrors -gt 0 -and $vramDev) {
+            # 내장 그래픽(시스템 RAM 을 씀)·소프트웨어 장치를 검사하다 나온 오류 — 그래픽카드가 아니라 시스템 RAM 쪽 근거
+            $res.Cause = 'RAM'; $res.Title = "블랙박스: 내장 그래픽 메모리 검사 오류 $($res.GpuTestErrors) 건 뒤 꺼짐 (시스템 RAM 의심)"
         } elseif ($res.GpuTestErrors -gt 0) {
             $res.Cause = 'GPU_HW'; $res.Title = "블랙박스: VRAM 검사 오류 $($res.GpuTestErrors) 건 뒤 꺼짐 (그래픽카드 불량 의심)"
+        } elseif ($gpuLost -and -not $vramDev) {
+            $res.Cause = 'GPU_HW'; $res.Title = '블랙박스: 그래픽카드 연결 끊김 뒤 꺼짐 (그래픽카드·보조전원 의심)'
         }
     } elseif ($events.ContainsKey('OVERHEAT_STOP')) {
         $res.Level = 'bad'; $res.Cause = 'THERMAL'; $res.Title = '블랙박스: 과열 보호로 테스트 중지 (과열 의심)'
         $res.Detail = "테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 (최고 $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' })). 팬·먼지·써멀을 점검한 뒤 다시 시험하세요.$noteText"
-    } elseif ($res.GpuTestErrors -gt 0 -or $events.ContainsKey('GPULOST')) {
-        $res.Level = 'bad'; $res.Cause = 'GPU_HW'; $res.Title = "블랙박스: VRAM 검사에서 오류 $($res.GpuTestErrors) 건"
+    } elseif ($vramDev -and $vramBad) {
+        # 그래픽카드 대신 내장 그래픽·소프트웨어 장치를 검사하다 나온 오류 — 이 장치는 시스템 RAM 을 그래픽 메모리로 씀 (그래픽카드 A/S 대상 아님)
+        $res.Level = 'bad'; $res.Cause = 'RAM'
+        $res.Title = $(if ($res.GpuTestErrors -gt 0) { "블랙박스: 내장 그래픽 메모리 검사에서 오류 $($res.GpuTestErrors) 건 (시스템 RAM 의심)" } else { '블랙박스: 내장 그래픽 메모리 검사에서 오류 발견 (시스템 RAM 의심)' })
+        $res.Detail = "VRAM 검사 도구가 그래픽카드 대신 내장 그래픽(또는 소프트웨어 장치)을 검사했고, 이 장치는 시스템 RAM 을 그래픽 메모리로 씁니다. RAM·XMP/EXPO 불안정이 의심됩니다 — XMP/EXPO 를 끄고 RAM 검사로 다시 확인하세요. 그래픽카드 자체는 검사되지 않았습니다.$noteText"
+    } elseif (-not $vramDev -and ($vramBad -or $gpuLost)) {
+        $res.Level = 'bad'; $res.Cause = 'GPU_HW'
+        $res.Title = $(if ($res.GpuTestErrors -gt 0) { "블랙박스: VRAM 검사에서 오류 $($res.GpuTestErrors) 건" } elseif ($events.ContainsKey('VRAMERR')) { '블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)' } else { '블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)' })
         $res.Detail = "그래픽카드 메모리 검사(memtest_vulkan)에서 오류가 나왔습니다. 오버클럭을 끄고 다시 시험해도 나오면 그래픽카드 A/S 대상입니다.$noteText"
     } elseif ($res.RamErrors -gt 0) {
         $res.Level = 'bad'; $res.Cause = 'RAM'; $res.Title = "블랙박스: RAM 검사에서 오류 $($res.RamErrors) 건"
-        $res.Detail = "Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다. RAM 불량 가능성이 매우 높습니다. XMP/EXPO 를 끄고 한 개씩 꽂아 불량 모듈을 찾으세요.$noteText"
-    } elseif ($hwEvKeys.Count -or $thr.ContainsKey('HWSLOW') -or $thr.ContainsKey('PBRAKE')) {
+        $res.Detail = "Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정). XMP/EXPO 를 끄고 다시 시험하세요 — 그래도 오류가 나오면 RAM 을 한 개씩 꽂아 불량 모듈을 찾으세요.$noteText"
+    } elseif ($hwEvKeys.Count -or $psuSig) {
         $res.Level = 'warn'; $res.Title = "블랙박스: 테스트 중 오류 기록 ($([math]::Round($res.Minutes)) 분)"
         $res.Detail = "꺼지지는 않았지만 테스트 중 이상 신호가 기록되었습니다$(if ($hwEvText) { ": $hwEvText" })."
         if ($hwEvText -match 'Xid|TDR|NVIDIA|AMD|INTEL') { $res.Cause = 'GPU_HW' } elseif ($hwEvText -match 'WHEA|CPUERR') { $res.Cause = 'CPU_OC' } elseif ($hwEvText) { $res.Cause = 'DISK' } else { $res.Cause = 'PSU' }
@@ -3050,10 +4525,14 @@ function Read-BlackboxAnalysis([string]$Path) {
     } else {
         $res.Level = 'ok'
         $done = @($order | Where-Object { $_ -in 'idle', 'cpu', 'ram', 'gpu', 'full', 'pulse' }).Count
-        if ($gpuFail -or $ramFail) { $done = 0 }   # 시험되지 않은 단계가 있으면 '전 단계 통과' 아님
+        if ($gpuFail -or $ramFail -or $gpuStop -or $vramDev) { $done = 0 }   # 시험되지 않은 단계가 있으면 '전 단계 통과' 아님
         $res.Title = $(if ($done -ge 6) { "블랙박스: 단계별 정밀 테스트 전 단계 통과 ($([math]::Round($res.Minutes)) 분)" } else { "블랙박스: 테스트 $([math]::Round($res.Minutes)) 분 동안 이상 없음" })
         $res.Detail = "최고 GPU $(if ($null -ne $res.MaxGpuTempC) { "$($res.MaxGpuTempC) °C" } else { '-' }) · CPU 최고 $(if ($null -ne $res.MaxCpuPct) { "$($res.MaxCpuPct)%" } else { '-' }).$noteText"
-        if ($res.Notes.Count) { $res.Level = 'warn'; $res.Cause = $(if ($gpuFail -or $ramFail) { '' } elseif ($thr.ContainsKey('HWTHERM') -or $thr.ContainsKey('SWTHERM') -or ($res.Notes -match '클럭')) { 'THERMAL' } else { 'PSU' }) }
+        # 지속된 온도 제한·클럭 하락은 과열 경고, 도구·기록 문제(GPU 도구 시작 실패·RAM 확보 실패·기록 오류)는 원인 없는 경고,
+        # 그 밖의 참고 메모(한 번 순간 감속 신호 등)만 있으면 '이상 없음' 그대로 (GPU 상시 기록 분석과 같게, 파워로 넘겨짚지 않음)
+        # 경고가 되면 제목도 '이상 없음·전 단계 통과' 대신 경고 내용으로 (통과 확인서·이전 실패 해결 처리는 Level ok 만)
+        if ($thermSig -or $clockNote) { $res.Level = 'warn'; $res.Cause = 'THERMAL'; $res.Title = "블랙박스: 테스트 중 온도 제한·클럭 하락 ($([math]::Round($res.Minutes)) 분)" }
+        elseif ($gpuFail -or $ramFail -or $gpuStop -or $vramDev -or $events.ContainsKey('LOGERR')) { $res.Level = 'warn'; $res.Cause = ''; $res.Title = "블랙박스: 일부 단계를 확인하지 못함 ($([math]::Round($res.Minutes)) 분)" }
     }
     return $res
 }
@@ -3156,7 +4635,12 @@ function Show-BlackboxDialog {
         param([bool]$cpu, [bool]$gpu, [bool]$ram)
         if ($cpu) { if (-not $st.Cpu) { $st.Cpu = Start-CpuStress }; $st.Cpu.Sync.Pause = $false } elseif ($st.Cpu) { $st.Cpu.Sync.Pause = $true }
         if ($gpu -and -not $st.Gpu -and -not $st.GpuFailed) {
-            try { $gl = $null; if ($st.Box) { $gl = Get-GpuLogPath $st.Box.Path; $st.Box.Sync.GpuLog = $gl }; $st.Gpu = Start-GpuLoad -LogPath $gl }
+            try {
+                # 검사 장치 확인용 그래픽 장치 목록은 도구를 띄우기 전에 (기록기가 시작 줄을 먼저 읽어도 확인할 수 있게)
+                $gl = $null; if ($st.Box) { $st.Box.Sync.VideoIds = @(Get-VideoControllerIds); $gl = Get-GpuLogPath $st.Box.Path; $st.Box.Sync.GpuLog = $gl }; $st.Gpu = Start-GpuLoad -LogPath $gl
+                # GPUSTART = VRAM 판정을 대소문자 구분으로 읽는 새 형식 기록 (예전 기록의 VRAMPASS 는 믿지 않음)
+                if ($st.Box -and $st.Gpu -and $st.Box.Sync.GpuSeen -notmatch 'GPUSTART') { Add-BlackboxEvent $st.Box.Sync 'GPUSTART'; $st.Box.Sync.GpuSeen += ' GPUSTART' }
+            }
             catch {
                 # 다운로드·실행 실패: 기록에 남겨 'GPU 단계 미시험'으로 판정되게 함 (조용히 통과 처리 방지)
                 Write-PCLog "gpu load: $($_.Exception.Message)"; $st.Gpu = $null; $st.GpuFailed = $true
@@ -3186,6 +4670,15 @@ function Show-BlackboxDialog {
             if (-not $st.Box) { return }
             $sy = $st.Box.Sync; $l = $sy.Last
             $el = ((Get-Date) - $st.Start).TotalSeconds
+            if ($st.Gpu -and (Test-GpuLoadExited $st.Gpu)) {
+                # VRAM 검사 도구는 스스로 끝나지 않음 — 테스트 중에 끝났으면 시작 전이면 시작 실패, 시작 뒤면 중간 종료로 기록하고 다시 띄우지 않음
+                # (그 뒤 GPU 단계는 시험되지 않은 것으로 판정 — 조용히 통과 처리 방지)
+                $code = $null; try { $code = $st.Gpu.ExitCode } catch {}
+                $gs = Get-GpuLoadStatus $sy.GpuLog; $gk = $(if ($gs.Testing) { 'GPUSTOP' } else { 'GPUFAIL' })
+                Write-PCLog "gpu load exited during the test: code $code ($gk)"
+                if ($sy.GpuSeen -notmatch "\b$gk\b") { Add-BlackboxEvent $sy $gk; $sy.GpuSeen += " $gk" }
+                Stop-GpuLoad $st.Gpu; $st.Gpu = $null; $st.GpuFailed = $true; $sy.GpuStress = $false
+            }
             if ($l -and (Test-OverheatGuard $st $l.GpuTempC)) {
                 # 하드웨어 보호: 부하를 즉시 멈추고 기록에 남김
                 Add-BlackboxEvent $sy 'OVERHEAT_STOP'; Start-Sleep -Milliseconds 1500
@@ -3230,7 +4723,11 @@ function Show-BlackboxDialog {
             $ce = Get-CpuStressErrors $st.Cpu
             if ($st.Box -and $ce -gt [long]$st.CpuErrSeen) { Add-BlackboxEvent $st.Box.Sync 'CPUERR'; $st.CpuErrSeen = $ce }
             if ($st.Ram -and $st.Box -and $st.Box.Sync.GpuSeen -notmatch 'RAMFAIL' -and (Test-RamTestStalled $rt ((Get-Date) - $st.RamStart).TotalSeconds)) { Add-BlackboxEvent $st.Box.Sync 'RAMFAIL'; $st.Box.Sync.GpuSeen += ' RAMFAIL' }
-            if ($rt.TestedMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.TestedMB / 1024, 1)) GB, 반복 $($rt.Passes) 회, 오류 $($rt.Errors) 건" }
+            if ([long]$rt.Errors -gt 0 -and [long]$rt.Errors -ge 2 * [long]$st.RamErrSeen -and [long]$rt.Errors -ne [long]$st.RamErrSeen) {
+                # 오류 표본(스레드·블록·순번·패턴·기대값·읽은 값)은 로그에 — 1·2·4·8… 건째에만 남겨 로그가 넘치지 않게
+                Write-PCLog "ram test errors $($rt.Errors) bits $($rt.FailMask) first $($rt.FirstErrorSec)s: $(@($rt.Samples) -join ' | ')"; $st.RamErrSeen = [long]$rt.Errors
+            }
+            if ($rt.RegionMB -gt 0) { $txt += " · RAM 검사 $([math]::Round($rt.RegionMB / 1024.0, 1)) GB · $($rt.Threads) 스레드 · 반복 $($rt.Passes) 회 · 오류 $($rt.Errors) 건$(if ($rt.FailMask) { " (오류 비트 $($rt.FailMask))" })" }
             if ($ce -gt 0) { $txt += " · CPU 연산 오류 $ce 건" }
             if ($sy.Events) { $txt += " · 오류 $($sy.Events) 건" }
             $txt += Get-BlackboxWarnText $sy
@@ -3246,8 +4743,8 @@ function Show-BlackboxDialog {
         try {
             # VRAM 단독 설정을 그대로 두었으면 정해진 시간 테스트로 (바꿨으면 직접 설정대로)
             $useVram = ($st.PresetPlan -and $manR.Checked -and $gpuChk.Checked -and -not $cpuChk.Checked -and -not $ramChk.Checked)
-            $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.Hold = 0.0
-            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = 0
+            $st.Auto = ($autoR.Checked -or $useVram); $st.GpuFailed = $false; $st.Hot = 0; $st.CpuErrSeen = 0; $st.RamErrSeen = 0; $st.Hold = 0.0
+            $st.Plan = $(if ($useVram) { $st.PresetPlan } else { Get-TestPlan $lenBox.SelectedIndex }); $st.RamPassSeen = [long](Get-RamTestState).Passes
             if ($st.Auto -or $gpuChk.Checked) {
                 # GPU 부하 도구를 미리 준비 (노하드는 재부팅마다 지워지므로 매번 받음). 실패하면 바로 알림
                 $live.Text = Tr 'GPU 부하 도구 준비 중...'; [Windows.Forms.Application]::DoEvents()
@@ -3369,7 +4866,6 @@ function Install-MemtestVulkan {
     if (-not $exe) { throw '실행 파일을 찾지 못했습니다.' }
     return $exe.FullName
 }
-function Start-MemtestVulkan { $p = Install-MemtestVulkan; Start-Process -FilePath $p -WorkingDirectory (Split-Path $p) }
 
 function Install-BlueScreenView {
     $dir = Join-Path $script:WorkDir 'BlueScreenView'
@@ -3461,16 +4957,19 @@ $script:ExternalTools = @(
 function Get-RecommendedTool($Dx) {
     # 1순위 원인(점수 30 이상)에 맞는 다음 정밀 검사. 원인이 없지만 노하드면 원클릭 정밀 검사(자동 기록)
     $top = @($Dx.Causes) | Select-Object -First 1
+    # 장치 관리자에서 코드 43 으로 멈춘 그래픽은 VRAM 검사 도구(Vulkan)가 열 수 없음 — 다른(내장) 그래픽만 검사해 통과로 보일 수 있어 드라이버 재설치가 먼저
+    $stopped = [bool](@($Dx.Findings) | Where-Object { [string]$_.Title -match 'Windows 에 의해 중지됨 \(코드 43\)' })
     if ($top -and $top.Score -ge 30) {
         switch ($top.Key) {
             # BlueScreenView 는 블루스크린 덤프가 있어야 의미가 있음 (절전 중 꺼짐·TDR 만 있으면 추천하지 않음)
-            'GPU_HW' { return 'vram' } 'RAM' { return 'ram' }
-            'GPU_DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return 'vram' } }
+            'GPU_HW' { if (-not $stopped) { return 'vram' } } 'RAM' { return 'ram' }
+            'GPU_DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } elseif (-not $stopped) { return 'vram' } }
             'DRIVER' { if ([int]$Dx.Counts.Bsod -gt 0) { return 'bsv' } else { return '' } }
             'PSU' { return 'auto' } 'THERMAL' { return 'auto' } 'CPU_OC' { return 'auto' } 'DISK' { return '' }
         }
     }
     if (@($Dx.Findings) | Where-Object { $_.Title -match '노하드' }) { return 'auto' }
+    if ([string]$Dx.Grade -match '^판단 보류') { return 'auto' }   # 기록이 지워져 판단 보류 → 블랙박스로 직접 확인해야 풀림
     return ''
 }
 function Get-RecommendedToolLabel($Dx) {
@@ -3634,6 +5133,7 @@ function Show-Gui {
             if ($script:ShopText) { $data.Meta.Shop = $script:ShopText }
             if ($script:HideName) { $data = Hide-ComputerName $data }
             $rdir = Get-ReportDir $data $OutDir $script:OutDirDefault (Get-UsbRoot)
+            try { Add-DiskBaseline $data (Read-History) } catch { Write-PCLog "disk baseline failed: $($_.Exception.Message)" }   # 지난 검사의 불량 섹터 수 (증가 추적)
             $dx = Invoke-SafeDiagnosis $data $rdir
             $bar.Value = $bar.Maximum - 1
             $state.Result = Save-Results -Data $data -Dx $dx -Dir $rdir -Track
@@ -3906,8 +5406,79 @@ $script:EnPairs = @(
     @('RE:디스크 읽기 오류 \((.+?)\)', 'Disk read errors ($1)'),
     @('RE:복구 불가 쓰기 오류 (\d+)', 'Uncorrectable write errors: $1'), @('RE:디스크 쓰기 오류 \((.+?)\)', 'Disk write errors ($1)'), @('RE:복구되지 않은 쓰기 오류 (\d+) 회\.', 'Uncorrected write errors: $1.'),
     @('RE:오래 사용한 하드디스크 \((.+?), 약 ([\d\.]+) 년\)', 'Long-used hard disk ($1, about $2 years)'), @('고장률이 높아지는 시기입니다. 중요한 자료를 백업하고 교체를 계획하세요.', 'Failure rates rise at this age. Back up important data and plan a replacement.'),
-    @('RE:디스크 기록상 최고 온도 높음 \((.+?) ([\d\.]+) °C\)', 'Disk lifetime max temperature high ($1 $2 °C)'), @('과거에 매우 뜨거웠던 적이 있습니다. 공기 흐름·방열판을 확인하세요.', 'It has run very hot in the past. Check airflow and the heatsink.'),
-    @('최고온도', 'Max temp'), @('쓰기오류', 'Write errors'),
+    # ---- SATA SMART 속성 (CrystalDiskInfo 기준·이름, MIT)
+    @('RE:디스크 SMART 항목이 임계값 아래 \((.+?)\)', 'Disk SMART attribute below threshold ($1)'),
+    @('RE:SMART 임계값 아래: ', 'SMART attribute below threshold: '),
+    @('RE:디스크가 스스로 고장을 예측함 \(SMART\) — 즉시 백업 \((.+?)\)', 'The drive predicts its own failure (SMART) — back up now ($1)'),
+    @('RE:불량 섹터가 늘어나는 중 \((.+?)\)', 'Bad sectors are increasing ($1)'),
+    @('RE:불량 섹터 증가: ', 'Bad sectors increasing: '),
+    @('RE:지난 검사 \(([^)]*)\) 뒤 늘어남: ', 'Increased since the last scan ($1): '), @('RE:지난 검사 뒤 늘어남: ', 'Increased since the last scan: '),
+    @('RE:불량 섹터 기록 \((.+?)\): 재할당 (\d+) · 대기 (\d+) · 복구 불가 (\d+)', 'Bad sectors recorded ($1): reallocated $2 · pending $3 · uncorrectable $4'),
+    @('RE:불량 섹터 기록: ', 'Bad sectors recorded: '),
+    @('RE:\(재할당 (\d+) · 대기 (\d+) · 복구 불가 (\d+)\)', '(reallocated $1 · pending $2 · uncorrectable $3)'),
+    @('RE:SMART 값 줄어듦 \((.+?)\)', 'SMART values decreased ($1)'),
+    @('RE:지난 검사 \(([^)]*)\) 뒤 줄어듦: ', 'Decreased since the last scan ($1): '), @('RE:지난 검사 뒤 줄어듦: ', 'Decreased since the last scan: '),
+    @('RE:SATA 케이블·포트 오류 증가 \((.+?)\)', 'SATA cable/port errors increasing ($1)'),
+    @('RE:SATA 케이블 오류 증가: ', 'SATA cable errors increasing: '),
+    @('RE:UltraDMA CRC 오류가 지난 검사 뒤 (\d+) 회 늘었습니다\.', 'UltraDMA CRC errors rose by $1 since the last scan.'),
+    @('RE:SMART 속성: ', 'SMART attributes: '),
+    @('드라이브가 정한 한계를 넘었습니다 — 즉시 백업하고 디스크를 교체하세요.', 'The drive has crossed its own failure limit — back up now and replace the disk.'),
+    @('드라이브가 SMART 로 곧 고장 날 수 있다고 알렸습니다. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요.', 'The drive reported via SMART that it may fail soon. Back up important data now and prepare to replace the disk.'),
+    @('하드디스크가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요.', 'The hard disk keeps getting worse — back up now and replace it.'),
+    @('CrystalDiskInfo 기준 주의 상태입니다. 지금은 작동해도 숫자가 늘면 고장으로 이어집니다. 중요한 자료를 백업하고, 다음 검사에서 숫자가 늘었는지 확인하세요.', 'Warning status by CrystalDiskInfo rules. The disk still works, but rising counts lead to failure. Back up important data and check at the next scan whether the numbers went up.'),
+    @('드라이브가 값을 다시 계산하면(대기 섹터가 정상으로 확인되는 경우 등) 줄어들 수 있습니다. 참고용입니다.', 'Values can drop when the drive re-evaluates them (for example, pending sectors that turn out fine). For reference only.'),
+    @('디스크 자체보다 SATA 케이블·포트 문제일 때가 많습니다 — 케이블을 새것으로 바꾸거나 다른 SATA 포트에 꽂아 보세요.', 'This is usually the SATA cable or port rather than the disk itself — replace the cable or try another SATA port.'),
+    @('나쁨 드라이브 자체 판정: 고장 예측 (SMART)', 'Bad — the drive predicts its own failure (SMART)'),
+    @('판정 기준: CrystalDiskInfo (하드디스크의 재할당·대기·복구 불가 섹터가 1 이상이면 주의, 현재값이 임계값보다 낮으면 나쁨). 원시값의 뜻은 제조사마다 다를 수 있음.', 'Judged by CrystalDiskInfo rules (Warning when a hard disk has 1 or more reallocated, pending or uncorrectable sectors; Bad when a current value falls below its threshold). Raw values can mean different things for each maker.'),
+    @('속성 이름', 'Attribute'), @('현재값', 'Current'), @('최악값', 'Worst'), @('임계값', 'Threshold'), @('원시값', 'Raw values'),
+    @('읽기 오류율', 'Read Error Rate'), @('스핀 업 시간', 'Spin-Up Time'), @('시작/정지 횟수', 'Start/Stop Count'), @('재할당된 섹터 수', 'Reallocated Sectors Count'),
+    @('탐색 오류율', 'Seek Error Rate'), @('(09) 사용 시간', '(09) Power-On Hours'), @('스핀 재시도 횟수', 'Spin Retry Count'), @('(0C) 사용 횟수', '(0C) Power Cycle Count'),
+    @('회복 불가능 오류 횟수', 'Reported Uncorrectable Errors'), @('명령 시간 초과', 'Command Timeout'), @('헬륨 잔량', 'Current Helium Level'), @('공기 흐름 온도', 'Airflow Temperature'), @('재할당된 이벤트 수', 'Reallocation Event Count'),
+    @('보류 중인 섹터 수', 'Current Pending Sector Count'), @('회복 불가능 섹터 수', 'Uncorrectable Sector Count'), @('울트라 DMA CRC 오류 횟수', 'UltraDMA CRC Error Count'), @('제조사 고유 항목', 'Vendor Specific'),
+    # ---- NVMe 건강 로그 (CrystalDiskInfo 기준)
+    @('RE:NVMe 가 스스로 위험 경고 \((.+?)\): ', 'NVMe drive raised a critical warning ($1): '),
+    @('RE:NVMe 위험 경고: ', 'NVMe critical warning: '),
+    @('RE:드라이브가 보낸 위험 경고입니다 \(CrystalDiskInfo 판정 나쁨 · 예비 공간 (\d+)% · 교체 기준 (\d+)% · 수명 사용률 (\d+)%\)\. ', 'The drive itself raised a critical warning (CrystalDiskInfo: Bad · available spare $1% · threshold $2% · percentage used $3%). '),
+    @('즉시 백업하고 SSD 교체를 준비하세요.', 'Back up now and prepare to replace the SSD.'),
+    @('RE:NVMe 예비 공간이 교체 기준에 닿음 \((.+?)\): (\d+)%', 'NVMe available spare reached its threshold ($1): $2%'),
+    @('RE:NVMe 예비 공간 기준 도달: ', 'NVMe spare at threshold: '),
+    @('불량 블록을 대신할 예비 공간이 드라이브가 정한 기준까지 줄었습니다 (CrystalDiskInfo 판정 주의). 중요한 자료를 백업하고 교체를 준비하세요.', 'The spare space that replaces bad blocks has dropped to the threshold the drive set (CrystalDiskInfo: Warning). Back up important data and prepare a replacement.'),
+    @('RE:NVMe 온도 경고 상태 \((.+?)\)', 'NVMe temperature warning active ($1)'),
+    @('드라이브가 지금 온도 기준을 벗어났다고 알립니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (온도가 내려가면 경고가 풀림).', 'The drive reports that it is outside its temperature limits right now. Check the NVMe heatsink and case airflow (the warning clears when it cools down).'),
+    @('NVMe 온도 경고', 'NVMe temperature warning'),
+    @('RE:NVMe 미디어 오류가 늘어나는 중 \((.+?)\)', 'NVMe media errors are increasing ($1)'),
+    @('RE:NVMe 미디어 오류 증가: ', 'NVMe media errors increasing: '),
+    @('RE:미디어 오류 \[(\d+)->(\d+)\]', 'media errors [$1->$2]'),
+    @('SSD 가 계속 나빠지고 있습니다 — 바로 백업하고 교체하세요.', 'The SSD keeps getting worse — back up now and replace it.'),
+    @('RE:NVMe 미디어 오류 기록 \((.+?)\): (\d+) 회', 'NVMe media errors recorded ($1): $2'),
+    @('RE:NVMe 미디어 오류: ', 'NVMe media errors: '),
+    @('드라이브가 복구하지 못한 데이터 무결성 오류를 기록했습니다. 중요한 자료를 백업하고, 다음 검사에서 늘었는지 확인하세요.', 'The drive recorded data integrity errors it could not recover. Back up important data and check at the next scan whether the count went up.'),
+    @('RE:NVMe 가 지난 검사 뒤 고온으로 동작함 \((.+?)\): 경고 온도 이상 (\d+) 분 · 위험 온도 이상 (\d+) 분', 'NVMe ran hot since the last scan ($1): $2 min above warning · $3 min above critical temperature'),
+    @('NVMe 고온 동작 (지난 검사 뒤)', 'NVMe ran hot (since the last scan)'),
+    @('드라이브가 스스로 기록한 시간입니다. NVMe 방열판·케이스 공기 흐름을 확인하세요 (뜨거우면 속도가 떨어지고 수명이 줄어듦).', 'The drive recorded this time itself. Check the NVMe heatsink and case airflow (heat slows the drive and shortens its life).'),
+    @('RE:NVMe 고온 동작 기록 \((.+?)\): 경고 온도 이상 (\d+) 분 · 위험 온도 이상 (\d+) 분', 'NVMe high-temperature time on record ($1): $2 min above warning · $3 min above critical temperature'),
+    @('드라이브가 지금까지 쌓아 온 시간입니다 (언제였는지는 알 수 없음). 다음 검사에서 늘었으면 냉각을 확인하세요.', 'This is the total the drive has accumulated so far (when it happened is unknown). If it grows by the next scan, check the cooling.'),
+    @('RE:NVMe 건강 정보: ', 'NVMe health information: '),
+    @('RE: · 누적 쓰기 ([\d\.]+) TB', ' · $1 TB written'),
+    @('RE:\(수명 (\d+)%\)', '($1% life left)'),
+    @('RE:\(예비 공간 (\d+)% · 교체 기준 (\d+)%\)', '(available spare $1% · threshold $2%)'),
+    @('알 수 없음 (드라이버가 NVMe 건강 정보를 알려 주지 않음)', 'Unknown (the driver does not provide NVMe health data)'), @('알 수 없음 (NVMe 건강 정보를 읽지 못함)', 'Unknown (could not read the NVMe health data)'),
+    @('판정 기준: CrystalDiskInfo (위험 경고가 있거나 예비 공간이 교체 기준보다 적으면 나쁨, 예비 공간이 기준과 같거나 남은 수명이 10% 이하이면 주의). 1 TB = 10^12 바이트.', 'Judged by CrystalDiskInfo rules (Bad with a critical warning or available spare below its threshold; Warning when the spare equals the threshold or 10% or less life is left). 1 TB = 10^12 bytes.'),
+    @('예비 공간 부족', 'spare low'), @('온도 이상', 'temperature'), @('신뢰성 저하', 'reliability degraded'), @('읽기 전용 전환', 'read-only'), @('백업 장치 고장', 'backup device failed'), @('영구 메모리 읽기 전용', 'persistent memory read-only'),
+    @('RE:기타 경고 0x', 'other warning 0x'),
+    @('위험 경고', 'Critical warning'), @('정상 (0x00)', 'OK (0x00)'), @('현재 온도', 'Temperature'), @('경고·위험 온도 기준 (드라이브)', 'Warning / critical temperature (drive)'),
+    @('예비 공간 (교체 기준)', 'Available spare (threshold)'), @('수명 사용률 (남은 수명)', 'Percentage used (life left)'), @('읽은 양', 'Data read'), @('쓴 양', 'Data written'),
+    @('전원 켠 횟수', 'Power cycles'), @('전원 켜진 시간', 'Power-on hours'), @('비정상 종료 (전원 끊김)', 'Unsafe shutdowns (power lost)'), @('미디어·무결성 오류', 'Media and data integrity errors'), @('오류 기록 수', 'Error log entries'),
+    @('경고 온도 이상 동작', 'Time above warning temperature'), @('위험 온도 이상 동작', 'Time above critical temperature'),
+    @('최고 허용(드라이브 보고)', 'Rated max (drive-reported)'), @('쓰기오류', 'Write errors'),
+    @('최고 허용: 드라이브가 알려 준 경고·허용 온도입니다 (실제로 그 온도까지 올라갔다는 뜻이 아님).', 'Rated max: the warning/limit temperature the drive reports (not a temperature it actually reached).'),
+    @('제조사 보증 쓰기량에 거의 도달 — 고장이라는 뜻은 아니지만 백업·교체를 준비하세요.', 'Close to the rated write endurance — not a failure by itself; back up and plan a replacement.'),
+    @('RE:CPU 부하 중 측정 (\d+)번에서 클럭이 60% 아래 \(최저 (\d+)%\) \(과열·전력 제한\)', 'CPU clock below 60% in $1 readings under load (lowest $2%) (overheating or power limit)'),
+    @(' · 시작 실패', ' · failed to start'), @(' · GPU 미시험', ' · GPU not tested'), @(' · GPU 도구 중간 종료', ' · GPU tool stopped early'),
+    @(' · 도구 중간 종료', ' · tool stopped early'), @(' · 그래픽카드가 아닌 장치를 검사', ' · tested a device other than the graphics card'), @(' · 표준 5분 테스트 미완료', ' · standard 5-minute test not finished'),
+    @('VRAM 검사 도구가 테스트 중에 끝나 그 뒤 GPU 부하·VRAM 은 시험되지 않음 (그래픽 드라이버 확인)', 'The VRAM test tool ended during the test, so GPU load and VRAM were not tested after that (check the graphics driver)'),
+    @('VRAM 검사 도구가 그래픽카드가 아닌 내장 그래픽(또는 소프트웨어 장치)을 검사함 — 그래픽카드 Vulkan 드라이버 확인', "The VRAM test tool tested integrated graphics (or a software device) instead of the graphics card — check the graphics card's Vulkan driver"),
+    @('블랙박스: VRAM 검사에서 오류 발견 (ERRORS FOUND)', 'Black box: the VRAM test found errors (ERRORS FOUND)'), @('블랙박스: VRAM 검사 중 그래픽카드 연결 끊김 (ERROR_DEVICE_LOST)', 'Black box: graphics card lost during the VRAM test (ERROR_DEVICE_LOST)'),
     @('RE:복구되지 않은 읽기 오류 (\d+) 회\.', 'Uncorrected read errors: $1.'),
     @('RE:SSD 온도 높음 \(([\d\.]+) °C\)', 'SSD temperature high ($1 °C)'),
     @('RE:HDD 온도 높음 \(([\d\.]+) °C\)', 'HDD temperature high ($1 °C)'),
@@ -3923,7 +5494,42 @@ $script:EnPairs = @(
     @('RE: 드라이버를 최신 안정 버전으로 업데이트하세요\.', ': update the driver to the latest stable version.'),
     @('RE:메인보드 BIOS 가 오래됨 \((\d{4}-\d{2}-\d{2})\)', 'Motherboard BIOS is old ($1)'),
     @('RE:일부 항목 수집 실패 (\d+) 건', 'Some items could not be collected: $1'),
-    @('RE:최근 (\d+) ?일간 심각한 문제 기록 없음', 'No serious problems recorded in the last $1 days'),
+    @('RE:최근 (\d+) ?일간 심각한 문제 기록 없음', 'No serious problems recorded in the last $1 days'), @(' (남아 있는 기록 기준)', ' (based on the remaining records)'),
+    @('RE:Windows 기록이 최근 (\d+) 일 분량만 남아 있음 \(요청 (\d+) 일\)', 'Windows logs only cover the last $1 days (requested $2)'),
+    @('RE:Windows 기록이 최근 하루도 안 되는 분량만 남아 있음 \(요청 (\d+) 일\)', 'Windows logs cover less than a day (requested $1)'),
+    @('RE:([\d\-]+ [\d:]+) 에 기록이 지워짐 \(정리 프로그램 등\)\. ', 'Logs were cleared on $1 (cleanup tool etc.). '),
+    @('RE:Windows 설치·대형 업데이트\(([\d\-]+ [\d:]+)\) 이후 기록만 있음\. ', 'Only records since Windows was installed or feature-updated ($1). '),
+    @('RE:기록 크기 한도\(([\d.]+) MB\)로 오래된 기록이 덮어써짐\. ', 'Older records were overwritten by the log size limit ($1 MB). '),
+    @('그 이전의 꺼짐·블루스크린·하드웨어 오류는 확인할 수 없습니다. 증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.', 'Shutdowns, blue screens and hardware errors before that cannot be checked. If symptoms continue, confirm them directly with a detailed test (blackbox).'),
+    @('판단 보류 (Windows 기록이 지워짐)', 'On hold (Windows logs were cleared)'),
+    @('RE:프로그램 기록\(Application\)이 ([\d\- :]+) 에 지워짐', 'The application log (Application) was cleared at $1'),
+    @('프로그램 충돌과 그래픽 드라이버 오류 보고(LiveKernelEvent)는 그 뒤 것만 셉니다. 꺼짐·블루스크린·하드웨어 오류(System 기록)는 그대로 남아 있습니다.', 'App crashes and graphics driver error reports (LiveKernelEvent) are counted only from then on. Shutdowns, blue screens and hardware errors (System log) are still intact.'),
+    @('RE:ID ([\d,]+) 제외', 'excluding ID $1'),
+    @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음', 'Cannot compare with the last scan ($1 · score $2): some records since then are missing'),
+    @('RE:지난 검사\(([\d\- :]+)\) 이후 기록 일부가 남아 있지 않아 비교할 수 없음', 'Cannot compare with the last scan ($1): some records since then are missing'),
+    @('RE:Windows 기록이 ([\d\- :]+) 부터만 남아 있어\(지워졌거나 덮어써짐\) 그 전에 생긴 문제는 알 수 없습니다\.', 'Windows logs only go back to $1 (cleared or overwritten), so problems before that cannot be known.'),
+    @('증상이 계속되면 정밀 검사(블랙박스)로 직접 확인하세요.', 'If symptoms continue, confirm them directly with a detailed test (blackbox).'),
+    @('RE:일부 Windows 기록을 읽지 못함 \((\d+) 건\)', 'Some Windows logs could not be read ($1)'), @('권한 없음', 'access denied'), @('읽기 오류', 'read error'),
+    @(' — 이 기록에 남는 문제는 보고서에 빠졌을 수 있습니다.', ' — problems recorded in these logs may be missing from the report.'),
+    @('RE:일부 기록은 최근 것만 읽음 \((\d+) 종류\)', 'Only the most recent records were read for some logs ($1 kinds)'), @('RE:: 최근 (\d+) 건까지', ': latest $1 only'),
+    @(' — 그보다 오래된 같은 종류 기록은 세지 않았습니다.', ' — older records of the same kind were not counted.'),
+    @('Windows 기록 범위', 'Windows log coverage'), @('RE:가장 오래된 기록 ([\d\-]+ [\d:]+)', 'oldest record $1'), @('RE: · 기록 (\d+) 건', ' · $1 records'), @(' · 가득 참', ' · full'), @('RE: · ([\d\-]+ [\d:]+) 에 지워짐', ' · cleared on $1'),
+    @('BitLocker 복구 키(숫자 암호) 없음 — BIOS 작업 전에 복구 키를 만들어 백업하세요', 'No BitLocker recovery password - create and back up a recovery key before any BIOS work'),
+    @('BitLocker 암호화 켜짐 — BIOS 업데이트·초기화·메인보드 교체 전에 복구 키(48자리)를 확인하세요', 'BitLocker is on - confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
+    @('BitLocker 일시 중단 상태', 'BitLocker is suspended'),
+    @('BitLocker 켜짐: BIOS 업데이트·초기화·메인보드 교체 전에 48자리 복구 키를 먼저 확인하세요', 'BitLocker is on: confirm the 48-digit recovery key before BIOS updates, CMOS resets or board replacement'),
+    @('BitLocker 켜짐 · 복구 키 없음: BIOS 업데이트·초기화·메인보드 교체 전에 복구 키를 만들어 백업하세요', 'BitLocker is on with no recovery key: create and back up a recovery key before BIOS updates, CMOS resets or board replacement'),
+    @(' (복구 키가 있는지는 확인하지 못함)', ' (whether a recovery key exists could not be checked)'),
+    @('켜짐 (복구 키 확인 못 함)', 'On (recovery key not checked)'), @(' · 암호화 진행 중', ' · encryption in progress'),
+    @('시스템 드라이브가 BitLocker 로 암호화돼 있는데 48자리 복구 키가 없습니다.', 'The system drive is encrypted with BitLocker but has no 48-digit recovery key.'),
+    @('시스템 드라이브가 BitLocker 로 암호화돼 있습니다.', 'The system drive is encrypted with BitLocker.'),
+    @('BIOS 업데이트·설정 초기화(CMOS)·메인보드나 CPU 교체 뒤에는 복구 키를 묻는 화면이 뜰 수 있고, 키가 없으면 데이터를 잃습니다.', 'After a BIOS update, a settings reset (CMOS) or a board or CPU swap, Windows may ask for the recovery key, and without it the data is lost.'),
+    @('RE:관리자 명령 프롬프트에서 ''manage-bde -protectors -add ([A-Za-z]:) -RecoveryPassword'' 로 복구 키를 만들고 Microsoft 계정·USB·종이에 백업하세요 \(이 프로그램은 설정을 바꾸지 않습니다\)\.', 'Create one from an administrator command prompt with ''manage-bde -protectors -add $1 -RecoveryPassword'' and back it up to your Microsoft account, a USB stick or paper (this program changes no settings).'),
+    @('복구 키는 Microsoft 계정(account.microsoft.com → 장치 → 복구 키)이나 회사 계정·인쇄본·USB 에 있습니다.', 'The recovery key is in your Microsoft account (account.microsoft.com -> Devices -> Recovery keys), a work account, a printout or a USB stick.'),
+    @(' (관리자 권한 없이 확인해 복구 키가 있는지는 확인하지 못함)', ' (checked without administrator rights, so whether a recovery key exists is unknown)'),
+    @('드라이브는 암호화돼 있지만 보호가 잠시 꺼져 있어 지금은 BIOS 작업으로 복구 화면이 뜨지 않습니다. 보호가 다시 켜지면(재부팅·Microsoft 계정 로그인 뒤) 같은 주의가 필요하니 복구 키를 미리 확인해 두세요.', 'The drive is encrypted but protection is paused, so BIOS work will not trigger recovery right now. Once protection resumes (after a reboot or a Microsoft account sign-in) the same care is needed, so confirm the recovery key in advance.'),
+    @('켜짐 (복구 키 있음)', 'On (recovery key present)'), @('켜짐 (복구 키 없음)', 'On (no recovery key)'), @('켜짐 (복구 키 확인은 관리자 권한 필요)', 'On (checking the recovery key needs administrator rights)'),
+    @('일시 중단', 'Suspended'), @('알 수 없음 (관리자 권한 필요)', 'Unknown (administrator rights needed)'), @('알 수 없음', 'Unknown'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새로 생긴 문제 없음 ✓', 'No new problems since the last scan ($1 · score $2) ✓'),
     @('RE:지난 검사\(([\d\- :]+) · (\d+)점\) 이후 새 문제 (\d+) 건', '$3 new problem(s) since the last scan ($1 · score $2)'),
     @('RE:지난 검사\(([\d\- :]+)\) 이후 새 문제 (\d+) 건', '$2 new problem(s) since the last scan ($1)'),
@@ -4031,7 +5637,27 @@ $script:EnPairs = @(
     @('그래픽 드라이버가 1년 이상 오래됨', 'Graphics driver is over a year old'),
     @('Intel 13·14세대 CPU + 크래시 (알려진 불안정 이슈)', 'Intel 13th/14th gen CPU + crashes (known instability issue)'),
     @('Intel 13·14세대 CPU', 'Intel 13th/14th gen CPU'),
-    @('BIOS 를 최신(마이크로코드 0x12B 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.', 'Update the BIOS to the latest version (microcode 0x12B or newer). Older BIOS versions have known CPU instability/degradation issues.'),
+    @('BIOS 를 최신(마이크로코드 0x12F 이상 포함)으로 업데이트하세요. 구버전 BIOS 는 CPU 불안정/열화 문제가 알려져 있습니다.', 'Update the BIOS to the latest version (microcode 0x12F or newer). Older BIOS versions have known CPU instability/degradation issues.'),
+    @('RE:Intel 13·14세대 전압 문제: BIOS 업데이트 필요 \(마이크로코드 (0x[0-9A-F]+) → (0x[0-9A-F]+) 이상\)', 'Intel 13th/14th gen voltage issue: BIOS update needed (microcode $1 → $2 or later)'),
+    @('RE:Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 (0x[0-9A-F]+) \(근본 수정 적용, (0x[0-9A-F]+) 이상 권장\)', 'Intel 13th/14th gen CPU affected by the voltage issue — microcode $1 (root-cause fix applied, $2 or later recommended)'),
+    @('RE:Intel 13·14세대 전압 문제 대상 CPU — 마이크로코드 (0x[0-9A-F]+) \(보호 적용됨\)', 'Intel 13th/14th gen CPU affected by the voltage issue — microcode $1 (protection applied)'),
+    @('RE:마이크로코드 (0x[0-9A-F]+) 인데도 CPU 오류 — Intel 13·14세대 CPU 가 이미 열화됐을 수 있음', 'CPU errors despite microcode $1 — the Intel 13th/14th gen CPU may already be degraded'),
+    @('RE:메인보드 제조사 사이트에서 마이크로코드 (0x[0-9A-F]+) 이상이 들어간 최신 BIOS 로 업데이트하고, BIOS 에서 ''Intel 기본 설정\(Intel Default Settings\)''을 쓰세요\.', 'Update to the latest BIOS with microcode $1 or later from the motherboard maker''s website, and use ''Intel Default Settings'' in the BIOS.'),
+    @('RE:Intel 은 지금 며칠씩 켜 두고 가벼운 작업만 할 때를 보완한 마이크로코드 (0x[0-9A-F]+) 이상을 권장합니다\.', 'Intel now recommends microcode $1 or later, which adds a fix for systems left on for days under light work.'),
+    @('RE:Intel 이 권장하는 마이크로코드\((0x[0-9A-F]+) 이상\)가 적용되어 있습니다\.', 'The microcode Intel recommends ($1 or later) is applied.'),
+    @('RE: \(BIOS 가 넣은 것은 (0x[0-9A-F]+) — Windows 가 더 새 마이크로코드를 넣음\)', ' (BIOS provided $1 — Windows loaded newer microcode)'),
+    @('이 CPU 는 Intel 이 인정한 전압(Vmin) 불안정 문제 대상인데, 지금 마이크로코드에는 근본 수정(0x12B)이 없습니다.', 'This CPU is covered by the voltage (Vmin) instability issue Intel acknowledged, and its current microcode lacks the root-cause fix (0x12B).'),
+    @('마이크로코드는 더 나빠지는 것을 막을 뿐 이미 열화된 CPU 를 고치지는 못합니다.', 'Microcode only stops further damage; it cannot repair a CPU that has already degraded.'),
+    @(' 이미 CPU 오류가 기록되어 있으니, 업데이트 뒤에도 계속되면 ', ' CPU errors are already recorded; if they continue after the update, '),
+    @('CPU 보증(RMA) 문의: 정품 박스 CPU 는 Intel 고객지원, 벌크(트레이) CPU 는 구입처, 완제품 PC 는 제조사. Intel 은 이 CPU 들의 보증을 2년 연장했습니다(구입일로부터 최대 5년).', 'contact CPU warranty (RMA) support: Intel Customer Support for boxed CPUs, the seller for tray CPUs, the PC maker for prebuilt PCs. Intel extended the warranty on these CPUs by 2 years (up to 5 years from purchase).'),
+    @('전압 문제 보호는 적용되어 있지만 CPU 오류(WHEA 18·19, 블루스크린 0x124·0x101, 잘못된 CPU 명령, 연산 검증 오류)가 기록되었습니다. 이미 열화된 CPU 는 마이크로코드로 고쳐지지 않습니다.', 'The voltage-issue protection is applied, but CPU errors were recorded (WHEA 18/19, blue screen 0x124/0x101, illegal CPU instruction, compute check errors). Microcode cannot repair a CPU that has already degraded.'),
+    @('RE:먼저 마이크로코드 (0x[0-9A-F]+) 이상이 들어간 BIOS 로 업데이트하세요\.', 'First update to a BIOS with microcode $1 or later.'),
+    @(' BIOS 를 기본값으로 초기화(XMP 끄기)하고 다시 시험해도 계속되면 ', ' If errors continue after resetting the BIOS to defaults (XMP off) and retesting, '),
+    @('근본 수정(0x12B)은 적용되어 있습니다.', 'The root-cause fix (0x12B) is applied.'),
+    @("BIOS 에서 'Intel 기본 설정(Intel Default Settings)'을 쓰면 더 안전합니다.", "Using 'Intel Default Settings' in the BIOS is safer."),
+    @(' BitLocker 가 켜져 있으니 BIOS 업데이트 전에 48자리 복구 키를 먼저 확인하세요.', ' BitLocker is on, so check the 48-digit recovery key before updating the BIOS.'),
+    @('잘못된 CPU 명령(Illegal instruction) — CPU 불안정(전압·오버클럭) 또는 드라이버', 'Illegal CPU instruction — CPU instability (voltage/overclock) or a driver'),
+    @('CPU 서명 / 마이크로코드', 'CPU signature / microcode'), @(' · 마이크로코드 ', ' · microcode '),
     @('안정성 개선이 포함된 최신 BIOS 를 확인하세요.', 'Check for a newer BIOS with stability fixes.'),
     @('빠른 시작(Fast Startup) 켜짐', 'Fast Startup is on'),
     @('종료/부팅 관련 문제가 있으면 제어판 > 전원 옵션에서 "빠른 시작 켜기"를 꺼 보세요.', 'If you have shutdown/boot problems, turn off "Fast startup" in Control Panel > Power Options.'),
@@ -4084,7 +5710,6 @@ $script:EnPairs = @(
     @('온도·전압 모니터링', 'Temperature monitor'), @('파워·GPU 부하 테스트', 'PSU/GPU load test'),
     @('memtest_vulkan (GitHub 오픈소스) · NVIDIA/AMD/Intel', 'memtest_vulkan (GitHub open source) · NVIDIA/AMD/Intel'), @('Windows 메모리 진단 (기본 내장)', 'Windows Memory Diagnostic (built in)'),
     @('HWiNFO 공식 사이트', 'HWiNFO official site'), @('OCCT 공식 사이트', 'OCCT official site'),
-    @("새 창에서 엔터를 누르면 시작합니다.`n최소 5~10분 실행 후 'PASSed' 가 나오면 정상, 'error' 가 보이면 VRAM 불량 의심입니다.`n끝내려면 그 창에서 Ctrl+C.`n테스트 중 PC 가 꺼지면 파워/그래픽카드 전원 문제일 가능성이 큽니다.", "Press Enter in the new window to start.`nRun at least 5–10 minutes: 'PASSed' means OK, any 'error' suggests faulty VRAM.`nPress Ctrl+C in that window to stop.`nIf the PC turns off during the test, the PSU/graphics power is the likely cause."),
     @("아래쪽 목록에서 빨간색으로 표시된 파일이 원인 후보입니다.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=하드웨어/RAM 가능성.", "Files highlighted in red in the lower list are the suspects.`nnvlddmkm.sys=NVIDIA, amdkmdag.sys=AMD, ntoskrnl.exe=possibly hardware/RAM."),
     @("작업을 저장한 뒤 '지금 다시 시작하여 문제 확인'을 선택하세요.`n결과는 재부팅 후 이 프로그램을 다시 실행하면 보고서에 표시됩니다.", "Save your work, then choose 'Restart now and check for problems'.`nAfter rebooting, run this program again to see the result in the report."),
     @('공식 사이트에서 받아 "Sensors-only" 로 실행하세요.', 'Download it from the official site and run it in "Sensors-only" mode.'),
@@ -4109,6 +5734,10 @@ $script:EnPairs = @(
     @('RE: \(클럭 (\d+)%\)', ' (clock $1%)'),
     @('RE: · RAM 검사 ([\d\.]+) GB, 오류 (\d+) 건', ' · RAM test $1 GB, errors $2'),
     @('RE: · RAM 검사 ([\d\.]+) GB, 반복 (\d+) 회, 오류 (\d+) 건', ' · RAM test $1 GB, $2 passes, errors $3'),
+    @('RE: · RAM 검사 ([\d\.]+) GB · (\d+) 스레드 · 반복 (\d+) 회 · 오류 (\d+) 건', ' · RAM test $1 GB · $2 threads · $3 passes · $4 errors'), @('RE: \(오류 비트 (0x[0-9A-F]+)\)', ' (error bits $1)'),
+    @('RE:RAM 검사 오류 (\d+) 건 \(메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정\)', 'RAM test errors: $1 (memory errors confirmed - faulty RAM or unstable XMP/EXPO / memory controller)'),
+    @('RE: · ([\d\.]+) GB · (\d+) 스레드', ' · $1 GB · $2 threads'), @(' · 여유 메모리 부족 — 다른 프로그램을 닫고 다시', ' · not enough free memory - close other programs and retry'),
+    @('Windows 안에서 메모리에 쓴 값과 다시 읽은 값이 달랐습니다 (메모리 오류 확인 — RAM 불량 또는 XMP/EXPO·메모리 컨트롤러 불안정). XMP/EXPO 를 끄고 다시 시험하세요 — 그래도 오류가 나오면 RAM 을 한 개씩 꽂아 불량 모듈을 찾으세요.', 'Values written to memory read back differently (memory errors confirmed - faulty RAM or unstable XMP/EXPO / memory controller). Disable XMP/EXPO and test again - if errors remain, test one stick at a time to find the bad module.'),
     @('RE:^표준 \(약 (\d+)분\)$', 'Standard (~$1 min)'), @('RE:^빠른 \(약 (\d+)분\)$', 'Quick (~$1 min)'), @('RE:^장시간 \(약 (\d+)분\)$', 'Long (~$1 min)'),
     @('RE:VRAM 단독 검사 \(memtest_vulkan, 약 (\d+) 분\)', 'VRAM-only test (memtest_vulkan, ~$1 min)'),
     @('RE:GPU 상시 기록: (\d+) 분 동안 이상 없음', 'GPU continuous log: no problems in $1 min'), @('RE:GPU 상시 기록: 그래픽카드 고온 \(최고 ([\d.]+) °C\)', 'GPU continuous log: graphics card running hot (max $1 °C)'),
@@ -4170,10 +5799,17 @@ $script:EnPairs = @(
     @('RE:블랙박스: CPU 연산 오류 (\d+) 건 뒤 꺼짐 \(CPU 불안정 의심\)', 'Black box: shut off after $1 CPU calculation errors (unstable CPU suspected)'),
     @('RE:CPU 연산 오류 (\d+) 건 \(같은 계산의 결과가 달라짐 — 오버클럭·언더볼트·CPU 전압·불량 의심\)', 'CPU calculation errors: $1 (the same calculation gave different results — suspect overclock, undervolt, CPU voltage or a faulty CPU)'),
     @('RE: · CPU 연산 오류 (\d+) 건', ' · CPU calculation errors $1'),
+    @('RE:블랙박스: 내장 그래픽 메모리 검사에서 오류 (\d+) 건 \(시스템 RAM 의심\)', 'Black box: the integrated graphics memory test found $1 errors (system RAM suspected)'),
+    @('블랙박스: 내장 그래픽 메모리 검사에서 오류 발견 (시스템 RAM 의심)', 'Black box: the integrated graphics memory test found errors (system RAM suspected)'),
+    @('RE:블랙박스: 내장 그래픽 메모리 검사 오류 (\d+) 건 뒤 꺼짐 \(시스템 RAM 의심\)', 'Black box: shut off after $1 integrated graphics memory test errors (system RAM suspected)'),
+    @('블랙박스: 그래픽카드 연결 끊김 뒤 꺼짐 (그래픽카드·보조전원 의심)', 'Black box: shut off after the graphics card dropped off (graphics card or its power cables suspected)'),
+    @('RE:VRAM 검사 오류 (\d+) 건 \(내장 그래픽이 쓰는 시스템 RAM 불안정 의심\)', 'VRAM test errors: $1 (unstable system RAM used by the integrated graphics suspected)'),
+    @('검사하던 장치 연결 끊김 (ERROR_DEVICE_LOST — 그래픽카드가 아닌 장치)', 'The tested device dropped off (ERROR_DEVICE_LOST — not the graphics card)'),
+    @('VRAM 검사 도구가 그래픽카드 대신 내장 그래픽(또는 소프트웨어 장치)을 검사했고, 이 장치는 시스템 RAM 을 그래픽 메모리로 씁니다. RAM·XMP/EXPO 불안정이 의심됩니다 — XMP/EXPO 를 끄고 RAM 검사로 다시 확인하세요. 그래픽카드 자체는 검사되지 않았습니다.', 'The VRAM test checked the integrated graphics (or a software device) instead of the graphics card, and that device uses system RAM as graphics memory. Unstable RAM or XMP/EXPO is suspected — disable XMP/EXPO and check again with the RAM test. The graphics card itself was not tested.'),
     @('RE:블랙박스: VRAM 검사에서 오류 (\d+) 건', 'Black box: VRAM test found $1 errors'),
     @(' (이후 테스트 통과)', ' (later test passed)'),
     @('GPU 부하 도구 준비 중...', 'Preparing the GPU load tool...'),
-    @('가장 최근 기록 그래프', 'Latest record chart'), @('단계별 정밀 테스트를 모두 마쳤습니다.', 'All test stages are complete.'), @('결과: ', 'Result: '), @('(검사 시작을 누르면 보고서에도 반영됩니다)', '(Press Start scan to include it in the report)'), @('요약 복사 (메신저에 붙여 넣기)', 'Copy summary (paste into a chat)'), @('RE:약 (\d\d:\d\d) 종료', 'ends ~$1'), @('빠른 테스트 (약 10분)', 'Quick test (~10 min)'), @('RE:보고서를 만들지 못했습니다 \(원자료는 저장됨: (.+?)\): ', 'Could not build the report (raw data saved: $1): '), @('RE:검사 소요 ([\d.]+)초', 'Scan took $1 s'), @('RE:\(가장 오래 걸린 단계: (.+?) ([\d.]+)초\)', '(slowest step: $1 $2 s)'), @('RE:그래픽 오류 뒤 멈춰 전원 버튼으로 끔 (\d+) 회', 'Froze after a graphics error and was turned off with the power button: $1'), @('RE:그래픽 오류 뒤 멈춤 → 강제 종료 (\d+) 회', 'Freeze after graphics error → forced shutdown: $1'), @('그래픽 드라이버가 멈춘 뒤 화면이 돌아오지 않아 전원 버튼으로 끈 것으로 보입니다. 드라이버를 깨끗이 다시 설치(DDU)하고, 계속되면 VRAM 검사를 하세요.', 'The graphics driver appears to have frozen and the screen did not come back, so the PC was turned off with the power button. Do a clean driver reinstall (DDU), and run the VRAM test if it keeps happening.'), @('판단 보류 (노하드: 블랙박스 기록 필요)', 'On hold (diskless PC: blackbox recording needed)'), @('RE:최근 들어 문제가 잦아짐 \(최근 7일 (\d+) 건\)', 'Problems are getting more frequent ($1 in the last 7 days)'), @('RE:그 전 (\d+)일 동안은 (\d+) 건이었습니다\. 부품 상태가 나빠지는 중일 수 있으니 1순위 원인부터 빨리 점검하세요\.', 'There were $2 in the $1 days before. A part may be deteriorating, so check the top cause soon.'), @('RE:USB·카드 리더 디스크 오류 (\d+) 건', 'USB / card-reader disk errors: $1'), @('PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).', 'These errors came from a USB stick, external disk or card reader, not an internal disk. Unplug or replace that device (not treated as a PC fault).'), @('RE:과열 보호: (?:그래픽카드|Graphics card) ([\d.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'), @('예상하지 못한 오류가 발생했습니다.', 'An unexpected error occurred.'), @('점검: ', 'Checked by: '), @('블랙박스 이상', 'Blackbox failure'), @('다음 정밀 검사 추천: ', 'Recommended next test: '), @("프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.", "Run it from 'Detailed tests' in the program to confirm the cause."), @('RE:블랙박스: RAM 검사 오류 (\d+) 건 뒤 꺼짐 \(RAM 불량 의심\)', 'Blackbox: shut down after $1 RAM test error(s) (faulty RAM suspected)'), @('RE:블랙박스: VRAM 검사 오류 (\d+) 건 뒤 꺼짐 \(그래픽카드 불량 의심\)', 'Blackbox: shut down after $1 VRAM test error(s) (faulty graphics card suspected)'), @('점수 변화: ', 'Score history: '), @('RE: → 지금 (\d+)', ' → now $1'), @('Windows 메모리 진단 오류 (이후 검사 통과)', 'Windows Memory Diagnostic errors (passed a later test)'), @('RE:예전 검사에서 오류가 있었지만 ([\d\- :]+) 검사는 오류 없이 통과했습니다\.', 'An earlier test found errors, but the test on $1 passed with no errors.'), @('블랙박스(최근): ', 'Blackbox (latest): '), @('요약 복사', 'Copy summary'), @('요약을 복사했습니다 — 메신저 대화창에 붙여 넣으세요 (Ctrl+V)', 'Summary copied - paste it into your chat (Ctrl+V)'), @('복사하지 못했습니다: ', 'Could not copy: '), @('RE:Windows 안정성 지수 낮음 \(([\d.]+)/10\)', 'Low Windows stability index ($1/10)'), @('신뢰성 모니터가 최근 충돌·오류를 많이 기록했습니다. 시작 메뉴에서 "안정성 기록 보기"로 날짜별 오류를 확인할 수 있습니다.', 'Reliability Monitor recorded many recent crashes and errors. Open "View reliability history" from the Start menu to see errors by date.'), @('Windows 안정성 지수', 'Windows stability index'), @('RE:최근 ([\d.]+) / 10 · 최저 ([\d.]+) · 평균 ([\d.]+)', 'latest $1 / 10 · min $2 · avg $3'), @('RE:블랙박스 기록 중입니다 \((\d+) 줄\)\.', 'Blackbox recording in progress ($1 rows).'), @('기록을 멈추고 창을 닫을까요?', 'Stop recording and close the window?'), @('기록 쓰기 실패 — 다시 시도 중 (USB 연결·여유 공간 확인)', 'Write failed - retrying (check the USB connection and free space)'), @('기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)', 'Recording stopped midway due to a write error (check the USB connection and free space)'), @('점검자 서명', 'Technician signature'), @('고객 확인 서명', 'Customer signature'), @('점검일', 'Date'), @('추천: 이 검사로 원인을 확인하세요', 'Recommended: confirm the cause with this test'),
+    @('가장 최근 기록 그래프', 'Latest record chart'), @('단계별 정밀 테스트를 모두 마쳤습니다.', 'All test stages are complete.'), @('결과: ', 'Result: '), @('(검사 시작을 누르면 보고서에도 반영됩니다)', '(Press Start scan to include it in the report)'), @('요약 복사 (메신저에 붙여 넣기)', 'Copy summary (paste into a chat)'), @('RE:약 (\d\d:\d\d) 종료', 'ends ~$1'), @('빠른 테스트 (약 10분)', 'Quick test (~10 min)'), @('RE:보고서를 만들지 못했습니다 \(원자료는 저장됨: (.+?)\): ', 'Could not build the report (raw data saved: $1): '), @('RE:검사 소요 ([\d.]+)초', 'Scan took $1 s'), @('RE:\(가장 오래 걸린 단계: (.+?) ([\d.]+)초\)', '(slowest step: $1 $2 s)'), @('RE:그래픽 오류 뒤 멈춰 전원 버튼으로 끔 (\d+) 회', 'Froze after a graphics error and was turned off with the power button: $1'), @('RE:그래픽 오류 뒤 멈춤 → 강제 종료 (\d+) 회', 'Freeze after graphics error → forced shutdown: $1'), @('그래픽 드라이버가 멈춘 뒤 화면이 돌아오지 않아 전원 버튼으로 끈 것으로 보입니다. 드라이버를 깨끗이 다시 설치(DDU)하고, 계속되면 VRAM 검사를 하세요.', 'The graphics driver appears to have frozen and the screen did not come back, so the PC was turned off with the power button. Do a clean driver reinstall (DDU), and run the VRAM test if it keeps happening.'), @('판단 보류 (노하드: 블랙박스 기록 필요)', 'On hold (diskless PC: blackbox recording needed)'), @('RE:최근 들어 문제가 잦아짐 \(최근 7일 (\d+) 건\)', 'Problems are getting more frequent ($1 in the last 7 days)'), @('RE:그 전 (\d+)일 동안은 (\d+) 건이었습니다\. 부품 상태가 나빠지는 중일 수 있으니 1순위 원인부터 빨리 점검하세요\.', 'There were $2 in the $1 days before. A part may be deteriorating, so check the top cause soon.'), @('RE:USB·카드 리더 디스크 오류 (\d+) 건', 'USB / card-reader disk errors: $1'), @('PC 내부 디스크가 아니라 USB 메모리·외장 디스크·카드 리더에서 난 오류입니다. 해당 장치를 빼거나 바꿔 보세요 (PC 고장 원인으로 보지 않음).', 'These errors came from a USB stick, external disk or card reader, not an internal disk. Unplug or replace that device (not treated as a PC fault).'), @('RE:과열 보호: (?:그래픽카드|Graphics card) ([\d.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'), @('예상하지 못한 오류가 발생했습니다.', 'An unexpected error occurred.'), @('점검: ', 'Checked by: '), @('블랙박스 이상', 'Blackbox failure'), @('디스크 SMART 오류 증가', 'Disk SMART errors increased'), @('다음 정밀 검사 추천: ', 'Recommended next test: '), @("프로그램의 '정밀 검사'에서 실행해 원인을 확인하세요.", "Run it from 'Detailed tests' in the program to confirm the cause."), @('RE:블랙박스: RAM 검사 오류 (\d+) 건 뒤 꺼짐 \(RAM 불량 의심\)', 'Blackbox: shut down after $1 RAM test error(s) (faulty RAM suspected)'), @('RE:블랙박스: VRAM 검사 오류 (\d+) 건 뒤 꺼짐 \(그래픽카드 불량 의심\)', 'Blackbox: shut down after $1 VRAM test error(s) (faulty graphics card suspected)'), @('점수 변화: ', 'Score history: '), @('RE: → 지금 (\d+)', ' → now $1'), @('Windows 메모리 진단 오류 (이후 검사 통과)', 'Windows Memory Diagnostic errors (passed a later test)'), @('RE:예전 검사에서 오류가 있었지만 ([\d\- :]+) 검사는 오류 없이 통과했습니다\.', 'An earlier test found errors, but the test on $1 passed with no errors.'), @('블랙박스(최근): ', 'Blackbox (latest): '), @('요약 복사', 'Copy summary'), @('요약을 복사했습니다 — 메신저 대화창에 붙여 넣으세요 (Ctrl+V)', 'Summary copied - paste it into your chat (Ctrl+V)'), @('복사하지 못했습니다: ', 'Could not copy: '), @('RE:Windows 안정성 지수 낮음 \(([\d.]+)/10\)', 'Low Windows stability index ($1/10)'), @('신뢰성 모니터가 최근 충돌·오류를 많이 기록했습니다. 시작 메뉴에서 "안정성 기록 보기"로 날짜별 오류를 확인할 수 있습니다.', 'Reliability Monitor recorded many recent crashes and errors. Open "View reliability history" from the Start menu to see errors by date.'), @('Windows 안정성 지수', 'Windows stability index'), @('RE:최근 ([\d.]+) / 10 · 최저 ([\d.]+) · 평균 ([\d.]+)', 'latest $1 / 10 · min $2 · avg $3'), @('RE:블랙박스 기록 중입니다 \((\d+) 줄\)\.', 'Blackbox recording in progress ($1 rows).'), @('기록을 멈추고 창을 닫을까요?', 'Stop recording and close the window?'), @('기록 쓰기 실패 — 다시 시도 중 (USB 연결·여유 공간 확인)', 'Write failed - retrying (check the USB connection and free space)'), @('기록 오류로 기록이 중간에 멈춤 (USB 연결·여유 공간 확인)', 'Recording stopped midway due to a write error (check the USB connection and free space)'), @('점검자 서명', 'Technician signature'), @('고객 확인 서명', 'Customer signature'), @('점검일', 'Date'), @('추천: 이 검사로 원인을 확인하세요', 'Recommended: confirm the cause with this test'),
     @('RE:과열 보호: 그래픽카드 ([\d\.]+) °C 가 이어져 테스트를 멈췄습니다\. 쿨링을 점검하세요\.', 'Overheat protection: the graphics card stayed at $1 °C, so the test was stopped. Check the cooling.'),
     @('블랙박스: 과열 보호로 테스트 중지 (과열 의심)', 'Black box: test stopped by overheat protection (overheating suspected)'),
     @('RE:테스트 중 그래픽카드 온도가 95°C 이상으로 이어져 하드웨어 보호를 위해 부하를 멈췄습니다 \(최고 (.+?)\)\. 팬·먼지·써멀을 점검한 뒤 다시 시험하세요\.', 'The graphics card stayed at 95 °C or more during the test, so the load was stopped to protect the hardware (max $1). Check fans, dust and thermal paste, then test again.'),
@@ -4207,6 +5843,76 @@ $script:EnPairs = @(
     @('잘못된 메모리 주소 참조 — 드라이버 또는 RAM', 'Invalid memory address reference — driver or RAM'),
     @('잘못된 메모리 접근(Access violation) — 드라이버 또는 RAM', 'Invalid memory access (access violation) — driver or RAM'),
     @('디버그 중단점 — 드라이버 오류', 'Debug breakpoint — driver error'),
+    @('디스크 불량 섹터 (읽기 실패) — 디스크 검사·교체', 'Disk bad sector (read failed) — check or replace the disk'),
+    @('입출력 장치 오류 — SATA 케이블·포트·컨트롤러', 'I/O device error — SATA cable, port or controller'),
+    @('디스크 연결 끊김 — 케이블·전원', 'Disk disconnected — cable or power'),
+    @('장치 없음 (디스크가 사라짐) — 연결·전원', 'Device not present (disk vanished) — connection or power'),
+    @('메모리 자원 부족 (디스크 고장 아님)', 'Out of memory resources (not a disk fault)'),
+    @('디스크가 스스로 고장을 예측함 (SMART) — 즉시 백업', 'The drive predicts its own failure (SMART) — back up now'),
+    @('디스크가 스스로 고장을 예측함 (SMART)', 'The drive predicts its own failure (SMART)'),
+    # 장치 관리자 문제 장치
+    @('장치 관리자 문제 장치', 'Device Manager problem devices'), @('의미', 'Meaning'),
+    @('장치 관리자(devmgmt.msc)에서 노란 느낌표로 보이는 장치와, 제조사 드라이버 없이 기본 드라이버로 동작하는 그래픽카드입니다. 연결되지 않은 장치는 뺐습니다.', 'Devices shown with a yellow mark in Device Manager (devmgmt.msc), and graphics cards running on the basic driver without the vendor driver. Disconnected devices are left out.'),
+    @('그래픽카드가 Windows 에 의해 중지됨 (코드 43)', 'Graphics card stopped by Windows (Code 43)'),
+    @('그래픽 드라이버를 완전히 지우고(DDU 등) 다시 설치하세요. 계속되면 다른 슬롯이나 다른 PC 에서 확인하세요 — 깨끗하게 설치한 드라이버로도 코드 43 이면 하드웨어 고장일 때가 많습니다.', 'Remove the graphics driver completely (e.g. with DDU) and reinstall it. If it continues, test in another slot or another PC — Code 43 with a clean driver is often a hardware fault.'),
+    @('그래픽카드 코드 43 (Windows 가 중지함)', 'Graphics card Code 43 (stopped by Windows)'),
+    @('RE:그래픽 드라이버 문제 \(코드 (\d+)\)', 'Graphics driver problem (Code $1)'),
+    @('그래픽 드라이버를 완전히 지우고 그래픽카드 제조사의 최신 드라이버를 다시 설치하세요.', 'Remove the graphics driver completely and reinstall the latest driver from the graphics card maker.'),
+    @('그래픽카드가 기본 디스플레이 드라이버로 동작 중 (제조사 드라이버 없음)', 'Graphics card running on the Microsoft Basic Display Adapter (no vendor driver)'),
+    @('그래픽카드 제조사(NVIDIA·AMD·Intel) 사이트에서 드라이버를 설치하세요. 설치해도 다시 기본 드라이버로 돌아가면 드라이버 충돌이나 그래픽카드 고장을 의심하세요.', 'Install the driver from the graphics card maker (NVIDIA, AMD or Intel). If it falls back to the basic driver again, suspect a driver conflict or a faulty graphics card.'),
+    @('제조사 그래픽 드라이버 없음 (기본 디스플레이 드라이버)', 'No vendor graphics driver (basic display driver)'),
+    @('그래픽 장치가 사용 안 함으로 설정됨 (코드 22)', 'Graphics device disabled (Code 22)'),
+    @("일부러 끈 것이 아니면 장치 관리자에서 이 장치를 '디바이스 사용'으로 바꾸세요.", "If you did not disable it on purpose, choose 'Enable device' in Device Manager."),
+    @('그래픽카드가 자원 부족으로 작동하지 않음 (코드 12)', 'Graphics card not working: not enough resources (Code 12)'),
+    @('BIOS 에서 Above 4G decoding(4G 이상 디코딩)을 켜거나 다른 슬롯에 꽂아 보세요. 그래픽카드를 여러 장 쓸 때 자주 생깁니다.', 'Turn on Above 4G decoding in the BIOS or try another slot. This is common with several graphics cards.'),
+    @('RE:저장장치가 작동하지 않음 \(코드 (\d+)\)', 'Storage device not working (Code $1)'),
+    @('자료를 먼저 백업하고, 메인보드 칩셋·저장장치(Intel RST·NVMe) 드라이버를 다시 설치한 뒤 디스크 연결(SATA 케이블·M.2 슬롯)을 확인하세요.', 'Back up your data first, reinstall the chipset and storage (Intel RST, NVMe) drivers, then check the disk connection (SATA cable, M.2 slot).'),
+    @('RE:작동하지 않는 장치 (\d+) 개', 'Devices not working: $1'),
+    @('장치 드라이버를 다시 설치하세요. USB 장치는 다른 포트·케이블로 연결해 보세요 (코드 43 USB 장치는 장치·케이블 불량이나 전원 부족일 때가 많음).', 'Reinstall the device drivers. Connect USB devices to another port or cable (a USB device with Code 43 is often a faulty device or cable, or not enough power).'),
+    @('RE:드라이버가 설치되지 않은 장치 (\d+) 개', 'Devices without drivers: $1'),
+    @('메인보드(노트북) 제조사 사이트에서 칩셋·관리 엔진(MEI) 등 드라이버를 설치하세요.', 'Install the chipset, Management Engine (MEI) and other drivers from the motherboard (laptop) maker.'),
+    @('RE:그 밖의 문제 장치 (\d+) 개', 'Other problem devices: $1'),
+    @("보고서의 '장치 관리자 문제 장치' 표를 참고하세요.", "See the 'Device Manager problem devices' table in the report."),
+    @('RE: 외 (\d+) 개', ' and $1 more'), @('(장치: ', '(device: '),
+    @(' (기본 드라이버)', ' (basic driver)'), @('제조사 드라이버 없음 (Microsoft 기본 디스플레이 드라이버)', 'No vendor driver (Microsoft Basic Display driver)'),
+    @('블루투스 연결 장치', 'Bluetooth device'), @('(이름 없음)', '(no name)'),
+    @('네트워크', 'Network'), @('블루투스', 'Bluetooth'), @('소리·영상', 'Sound/video'), @('소리 입출력', 'Audio input/output'), @('카메라', 'Camera'), @('카메라·스캐너', 'Camera/scanner'),
+    @('저장장치 컨트롤러', 'Storage controller'), @('시스템 장치', 'System device'), @('입력 장치', 'Input device'), @('키보드', 'Keyboard'), @('마우스', 'Mouse'), @('모니터', 'Monitor'),
+    @('보안 장치(TPM)', 'Security device (TPM)'), @('프린터', 'Printer'),
+    @('설정이 잘못됨', 'Not configured correctly'), @('드라이버 손상 또는 메모리 부족', 'Driver corrupted or low memory'), @('장치를 시작할 수 없음', 'Device cannot start'),
+    @('쓸 수 있는 자원이 부족함', 'Not enough free resources'), @('다시 시작해야 작동함', 'Works after a restart'), @('드라이버를 다시 설치해야 함', 'Driver needs reinstalling'),
+    @('레지스트리 설정이 손상됨', 'Registry settings damaged'), @('Windows 가 장치를 제거하는 중', 'Windows is removing the device'), @('사용 안 함으로 설정됨', 'Disabled'),
+    @('장치가 없거나 드라이버가 일부만 설치됨', 'Device missing or drivers partly installed'), @('드라이버가 설치되지 않음', 'Driver not installed'),
+    @('펌웨어(BIOS)가 자원을 주지 않아 꺼짐', 'Disabled because the firmware (BIOS) gave it no resources'), @('드라이버를 불러오지 못함', 'Driver could not be loaded'),
+    @('드라이버(서비스)가 꺼져 있음', 'Driver (service) disabled'), @('드라이버 초기화 실패', 'Driver failed to initialize'),
+    @('이전 드라이버가 아직 메모리에 있음 (다시 시작 필요)', 'A previous driver is still in memory (restart needed)'), @('드라이버가 손상되었거나 없음', 'Driver corrupted or missing'),
+    @('드라이버 서비스 정보가 잘못됨', 'Driver service information is wrong'), @('드라이버는 불러왔지만 장치를 찾지 못함', 'Driver loaded but the device was not found'),
+    @('장치가 문제를 보고해 Windows 가 중지함', 'Stopped by Windows after the device reported problems'), @('프로그램·서비스가 장치를 끔', 'Turned off by an app or service'),
+    @('연결되어 있지 않음', 'Not connected'), @('안전 제거 준비 상태 (다시 연결 필요)', 'Prepared for safe removal (reconnect it)'),
+    @('문제가 알려진 드라이버라 차단됨', 'Blocked: driver with known problems'), @('레지스트리(시스템 하이브) 크기 초과', 'Registry (system hive) too large'),
+    @('드라이버 디지털 서명을 확인할 수 없음', 'Driver digital signature cannot be verified'), @('RE:오류 코드 (\d+)', 'Error code $1'),
+    # 한국어 Windows 의 흔한 장치 이름
+    @('알 수 없는 USB 장치(장치 설명자 요청 실패)', 'Unknown USB Device (Device Descriptor Request Failed)'), @('알 수 없는 USB 장치(포트 재설정 실패)', 'Unknown USB Device (Port Reset Failed)'),
+    @('알 수 없는 USB 장치(장치 주소 설정 실패)', 'Unknown USB Device (Set Address Failed)'), @('알 수 없는 장치', 'Unknown device'),
+    @('Microsoft 기본 디스플레이 어댑터', 'Microsoft Basic Display Adapter'), @('PCI 단순 통신 컨트롤러', 'PCI Simple Communications Controller'), @('SM 버스 컨트롤러', 'SM Bus Controller'),
+    @('기본 시스템 장치', 'Base System Device'), @('PCI 데이터 수집 및 신호 처리 컨트롤러', 'PCI Data Acquisition and Signal Processing Controller'), @('PCI 메모리 컨트롤러', 'PCI Memory Controller'),
+    @('이더넷 컨트롤러', 'Ethernet Controller'), @('네트워크 컨트롤러', 'Network Controller'), @('멀티미디어 오디오 컨트롤러', 'Multimedia Audio Controller'),
+    @('멀티미디어 비디오 컨트롤러', 'Multimedia Video Controller'), @('고화질 오디오 버스의 오디오 장치', 'Audio Device on High Definition Audio Bus'),
+    @('High Definition Audio 장치', 'High Definition Audio Device'), @('고화질 오디오 장치', 'High Definition Audio Device'),
+    @('PCI 암호화/암호 해독 컨트롤러', 'PCI Encryption/Decryption Controller'), @('비디오 컨트롤러(VGA 호환)', 'Video Controller (VGA Compatible)'),
+    @('3D 비디오 컨트롤러', '3D Video Controller'), @('비디오 컨트롤러', 'Video Controller'), @('USB 대용량 저장 장치', 'USB Mass Storage Device'),
+    @('PCI 직렬 포트', 'PCI Serial Port'), @('일반 USB 허브', 'Generic USB Hub'), @('USB 루트 허브', 'USB Root Hub'), @('USB 복합 장치', 'USB Composite Device'),
+    @('USB 입력 장치', 'USB Input Device'), @('USB 직렬 장치', 'USB Serial Device'), @('표준 SATA AHCI 컨트롤러', 'Standard SATA AHCI Controller'),
+    @('표준 NVM Express 컨트롤러', 'Standard NVM Express Controller'), @('HID 규격 마우스', 'HID-compliant mouse'), @('HID 키보드 장치', 'HID Keyboard Device'),
+    @('HID 규격 공급업체 정의 장치', 'HID-compliant vendor-defined device'), @('HID 규격 소비자 제어 장치', 'HID-compliant consumer control device'),
+    @('HID 규격 시스템 컨트롤러', 'HID-compliant system controller'), @('컨트롤러', 'Controller'),
+    @('소리 입출력 장치', 'Audio input/output device'), @('휴대 장치(휴대폰·카메라 등)', 'Portable device (phone, camera, etc.)'), @('휴대 장치', 'Portable device'),
+    @('내장 그래픽이 Windows 에 의해 중지됨 (코드 43)', 'Integrated graphics stopped by Windows (Code 43)'), @('내장 그래픽 코드 43 (Windows 가 중지함)', 'Integrated graphics Code 43 (stopped by Windows)'),
+    @('그래픽 드라이버를 완전히 지우고(DDU 등) PC(노트북)·메인보드 제조사나 Intel·AMD 사이트의 그래픽 드라이버를 다시 설치하고, BIOS 업데이트도 확인하세요.', 'Fully remove the graphics driver (DDU, etc.) and reinstall it from the PC (laptop) or motherboard maker or from Intel/AMD, and check for a BIOS update.'),
+    @('그래픽 드라이버를 완전히 지우고(DDU 등) 노트북 제조사 사이트의 그래픽 드라이버를 다시 설치하세요. 깨끗하게 설치한 드라이버로도 코드 43 이면 그래픽 칩 고장일 때가 많으니 제조사 서비스센터에서 점검받으세요.', "Fully remove the graphics driver (DDU, etc.) and reinstall the one from the laptop maker's site. If Code 43 remains after a clean driver install, the graphics chip has often failed, so have it checked at the maker's service center."),
+    @('노트북 제조사 사이트에서 그래픽 드라이버·BIOS 업데이트', "Update the graphics driver and BIOS from the laptop maker's site"),
+    @('그래도 반복되면 노트북 제조사 서비스센터 점검 (진단 보고서 첨부)', "If it keeps happening, have it checked at the laptop maker's service center (attach the diagnosis report)"),
+    @('RE:드라이브가 SMART 로 곧 고장 날 수 있다고 Windows 에 알렸습니다 \((\d+) 건\)\. 중요한 자료를 바로 백업하고 디스크 교체를 준비하세요\.', 'The drive told Windows via SMART that it may fail soon ($1 events). Back up important data now and prepare to replace the disk.'),
     @('RE:시스템 디스크 읽기가 매우 느림 \(([\d\.]+) MB/s\)', 'System disk reads very slowly ($1 MB/s)'), @('RE:디스크 읽기 ([\d\.]+) MB/s', 'Disk read $1 MB/s'),
     @('정상 SSD 는 수백 MB/s 이상, 하드디스크도 100 MB/s 안팎입니다. 다른 작업(업데이트·백신 검사)이 없을 때 다시 검사해도 느리면 디스크 노후·불량을 의심하세요.', 'A healthy SSD reads hundreds of MB/s and even a hard disk about 100 MB/s. If it is still slow when nothing else is running (updates, antivirus scans), suspect an aging or failing disk.'),
     @('RE: · 읽기 ([\d\.]+) MB/s', ' · read $1 MB/s'),
@@ -4235,6 +5941,8 @@ $script:EnPairs = @(
     @('RE:마지막 기록 ([\d\- :]+) · 부하 (\d+)% · GPU ', 'Last record $1 · load $2% · GPU '),
     @('RE:블랙박스: 테스트 중 오류 기록 \((\d+) 분\)', 'Black box: errors recorded during test ($1 min)'),
     @('RE:블랙박스: 테스트 (\d+) 분 동안 이상 없음', 'Black box: no problems during a $1-minute test'),
+    @('RE:블랙박스: 테스트 중 온도 제한·클럭 하락 \((\d+) 분\)', 'Black box: thermal limiting or clock drop during the test ($1 min)'),
+    @('RE:블랙박스: 일부 단계를 확인하지 못함 \((\d+) 분\)', 'Black box: some stages could not be checked ($1 min)'),
     @('RE:기록 중 · (\d+) 분 · (\d+) 줄', 'Recording · $1 min · $2 rows'),
     @('RE:오류 (\d+) 건', 'errors $1'),
     @('RE:(\d+(?:\.\d+)?) 분', '$1 min'),
@@ -4362,6 +6070,7 @@ if ($script:ShopText) { $data.Meta.Shop = $script:ShopText }
 if ($script:HideName) { $data = Hide-ComputerName $data }
 $rdir = Get-ReportDir $data $OutDir $script:OutDirDefault (Get-UsbRoot)
 try {
+    try { Add-DiskBaseline $data (Read-History) } catch { Write-PCLog "disk baseline failed: $($_.Exception.Message)" }   # 지난 검사의 불량 섹터 수 (증가 추적)
     $dx = Invoke-SafeDiagnosis $data $rdir
     $res = Save-Results -Data $data -Dx $dx -Dir $rdir -Track
 } catch { if ($ExitCode) { Write-Error $_ -ErrorAction Continue; exit 3 }; throw }   # 1(주의)과 헷갈리지 않게 실행 실패는 3
